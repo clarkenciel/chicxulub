@@ -1,50 +1,58 @@
-//! The server side of the app: a control task, and one stream task per visible
-//! terminal block.
+//! The server side of the app: one control task, and one stream task per
+//! visible terminal block.
 //!
 //! The UI never talks to the server directly. It sends [`Command`]s and
-//! receives [`Event`]s, and reads the grid through [`Shared`].
+//! receives [`Event`]s, and reads each block's grid through its [`Shared`].
 
 use crate::control::{ControlClient, ControlConnection};
 use crate::data::DataConnection;
 use crate::keymap::KeyEvent;
-use crate::proto::{self, ClientInfo};
+use crate::proto::{self, ClientInfo, EventMessage};
+use crate::session::SessionView;
 use crate::stream::{RexMessage, TerminalItem, TerminalStream};
 use crate::terminal::{Palette, Terminal};
-use crate::transport::UnixTransport;
+use crate::transport::{Transport, UnixTransport};
 use anyhow::{Context, Result, anyhow};
 use futures_util::SinkExt;
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
+use tokio::task::JoinHandle;
 
-/// How much of the screen to ask `format` for when seeding the grid.
+/// How much of the screen to ask `format` for when seeding a grid.
 const SEED_MAX_BYTES: u64 = 256 * 1024;
 
 /// What the UI asks the server to do.
 #[derive(Debug, Clone)]
 pub enum Command {
+    /// A key for the focused block.
     Key(KeyEvent),
     Paste(String),
-    /// The pane's new size. Applied once this client owns the block.
-    Resize { cols: u16, rows: u16, cell_width_px: u32, cell_height_px: u32 },
+    FocusBlock(String),
+    FocusWindow(String),
+    /// A pane's new size. Applied once this client owns the block.
+    Resize { block_id: String, cols: u16, rows: u16, cell_width_px: u32, cell_height_px: u32 },
 }
 
 /// What the backend tells the UI.
 #[derive(Debug, Clone)]
 pub enum Event {
-    /// The first event: how to reach the backend and read the grid.
-    Ready { commands: mpsc::UnboundedSender<Command>, shared: Arc<Shared> },
-    Attached { block_id: String, label: String },
-    /// The grid changed. Sent once until the UI clears `Shared::dirty`.
-    Redraw,
-    /// The server's authoritative size for the block.
-    Resized { cols: u16, rows: u16 },
-    ChildExited { exit_code: i32 },
+    /// The first event: how to reach the backend.
+    Ready { commands: mpsc::UnboundedSender<Command> },
+    /// The session's structure, whenever it changes.
+    View(Arc<SessionView>),
+    /// A block that is now drawn, and the grid to read it from.
+    Block { block_id: String, shared: Arc<Shared> },
+    /// A block that is no longer drawn. Its grid can be dropped.
+    BlockGone { block_id: String },
+    /// A block's grid changed. Sent once until the UI clears its dirty flag.
+    Redraw { block_id: String },
     Failed(String),
 }
 
-/// State the UI reads and the stream task writes.
+/// One block's grid: written by its stream task, read by the UI.
 ///
 /// Each stream task is the only writer of its block's grid and the UI only
 /// reads it, so the lock is held briefly by one writer and one reader.
@@ -76,9 +84,9 @@ impl std::fmt::Debug for Shared {
 
 type Output = iced::futures::channel::mpsc::Sender<Event>;
 
-/// Connects, attaches to one terminal, and serves the UI until it stops.
+/// Connects, attaches to a session, and serves the UI until it stops.
 ///
-/// Any failure is reported as [`Event::Failed`] rather than returned, because
+/// Failures are reported as [`Event::Failed`] rather than returned, because
 /// this runs as an iced subscription with nowhere to hand an error.
 pub async fn run(endpoint: String, mut output: Output) {
     if let Err(error) = serve(endpoint, &mut output).await {
@@ -87,10 +95,10 @@ pub async fn run(endpoint: String, mut output: Output) {
 }
 
 async fn serve(endpoint: String, output: &mut Output) -> Result<()> {
-    let transport = UnixTransport::new(&endpoint)?;
+    let transport: Arc<dyn Transport> = Arc::new(UnixTransport::new(&endpoint)?);
 
     let connection = ControlConnection::open(
-        &transport,
+        transport.as_ref(),
         ClientInfo::app("chicxulub", env!("CARGO_PKG_VERSION")),
         None,
     )
@@ -112,149 +120,407 @@ async fn serve(endpoint: String, output: &mut Output) -> Result<()> {
         .await?
         .payload;
 
-    let attach = Attachment::from_bootstrap(&bootstrap)?;
+    let view: SessionView = serde_json::from_value(
+        bootstrap
+            .get("selected_session")
+            .and_then(|selected| selected.get("view"))
+            .cloned()
+            .ok_or_else(|| {
+                anyhow!(
+                    "the server has no session to show. Create one with `rex new`."
+                )
+            })?,
+    )
+    .context("reading the session's view")?;
 
-    // The block a person is typing in is taken, not requested: when clients
-    // disagree about a size, the block follows its owner.
-    control
-        .call(
-            "session.own_block",
-            json!({
-                "session_id": attach.session_id,
-                "block_ids": [attach.block_id],
-                "mode": "take",
-            }),
-        )
-        .await
-        .context("taking ownership of the block")?;
-
-    // Seed the grid before the stream opens. The stream's own opening snapshot
-    // is in Ghostty's format, which rio-vt can't read.
-    let mut terminal = Terminal::new(80, 24);
-    seed_grid(&control, &attach, &mut terminal).await?;
-
-    let shared = Arc::new(Shared::new(terminal));
-    let (command_tx, command_rx) = mpsc::unbounded_channel::<Command>();
-
+    let (command_tx, mut commands) = mpsc::unbounded_channel::<Command>();
     output
-        .send(Event::Ready { commands: command_tx, shared: Arc::clone(&shared) })
+        .send(Event::Ready { commands: command_tx })
         .await
         .map_err(|_| anyhow!("the UI stopped listening"))?;
-    output
-        .send(Event::Attached {
-            block_id: attach.block_id.clone(),
-            label: attach.label.clone(),
-        })
-        .await
-        .ok();
 
-    let data = DataConnection::open(&transport, proto::TERMINAL_SUBPROTOCOL, &attach.ticket)
+    let mut state = Backend {
+        transport,
+        control,
+        session_id: view.session_id.clone(),
+        revision: view.revision,
+        view: Arc::new(view),
+        // Bootstrap already issued a ticket for every visible terminal; using
+        // them saves a `data.connect` round trip each.
+        tickets: bootstrap_tickets(&bootstrap),
+        streams: HashMap::new(),
+    };
+
+    state.apply_view(output).await?;
+
+    loop {
+        tokio::select! {
+            event = events.recv() => {
+                let Some(event) = event else { break };
+                state.on_server_event(event, output).await?;
+            }
+            command = commands.recv() => {
+                let Some(command) = command else { break };
+                state.on_command(command).await;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The tickets `session.bootstrap` issued, by block.
+fn bootstrap_tickets(bootstrap: &Value) -> HashMap<String, String> {
+    bootstrap
+        .get("data_tickets")
+        .and_then(Value::as_array)
+        .map(|tickets| {
+            tickets
+                .iter()
+                .filter_map(|ticket| {
+                    Some((
+                        ticket.get("block_id")?.as_str()?.to_owned(),
+                        ticket.get("ticket")?.as_str()?.to_owned(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+struct Stream {
+    shared: Arc<Shared>,
+    task: JoinHandle<()>,
+}
+
+struct Backend {
+    transport: Arc<dyn Transport>,
+    control: ControlClient,
+    session_id: String,
+    revision: u64,
+    view: Arc<SessionView>,
+    tickets: HashMap<String, String>,
+    streams: HashMap<String, Stream>,
+}
+
+impl Backend {
+    async fn on_server_event(&mut self, event: EventMessage, output: &mut Output) -> Result<()> {
+        let Some(session_event) = event.payload.as_session_event() else {
+            return Ok(());
+        };
+        if session_event.session_id != self.session_id {
+            return Ok(());
+        }
+
+        // Every structural change is followed by `session_view_changed`, so
+        // that one event is enough to keep the view current. It can arrive out
+        // of order, so only a higher revision is worth a fetch.
+        if session_event.event.name == "session_view_changed" {
+            let revision = session_event
+                .event
+                .payload
+                .as_ref()
+                .and_then(|payload| payload.get("revision"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if revision > self.revision {
+                self.refresh_view(output).await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn refresh_view(&mut self, output: &mut Output) -> Result<()> {
+        let view = self
+            .control
+            .call("session.view", json!({ "session_id": self.session_id }))
+            .await?
+            .payload;
+        let view: SessionView =
+            serde_json::from_value(view).context("reading the session's view")?;
+
+        // A slow response can land after a newer one; keep the newest.
+        if view.revision < self.revision {
+            return Ok(());
+        }
+        self.revision = view.revision;
+        self.view = Arc::new(view);
+        self.apply_view(output).await
+    }
+
+    /// Starts and stops streams so that exactly the drawn blocks have one,
+    /// claims them, and hands the UI the new view.
+    async fn apply_view(&mut self, output: &mut Output) -> Result<()> {
+        let visible: Vec<String> = self
+            .view
+            .visible_blocks()
+            .into_iter()
+            .filter(|block_id| {
+                self.view
+                    .active_window()
+                    .and_then(|window| window.block(block_id))
+                    // Only terminals have a rio-vt grid and a terminal stream.
+                    .is_some_and(|block| block.is_terminal())
+            })
+            .collect();
+
+        // Stop the streams of blocks that are no longer drawn.
+        let gone: Vec<String> = self
+            .streams
+            .keys()
+            .filter(|block_id| !visible.contains(block_id))
+            .cloned()
+            .collect();
+        for block_id in gone {
+            if let Some(stream) = self.streams.remove(&block_id) {
+                stream.task.abort();
+            }
+            let _ = output.send(Event::BlockGone { block_id }).await;
+        }
+
+        for block_id in &visible {
+            if self.streams.contains_key(block_id) {
+                continue;
+            }
+            match self.start_stream(block_id, output.clone()).await {
+                Ok(stream) => {
+                    let shared = Arc::clone(&stream.shared);
+                    self.streams.insert(block_id.clone(), stream);
+                    let _ = output
+                        .send(Event::Block { block_id: block_id.clone(), shared })
+                        .await;
+                }
+                Err(error) => {
+                    let _ = output
+                        .send(Event::Failed(format!("{block_id}: {error:#}")))
+                        .await;
+                }
+            }
+        }
+
+        self.claim_blocks(&visible).await;
+        let _ = output.send(Event::View(Arc::clone(&self.view))).await;
+        Ok(())
+    }
+
+    /// Takes the focused block and asks for the rest.
+    ///
+    /// When clients disagree about a block's size, the block follows its owner,
+    /// so the one a person is typing in is taken outright and the others are
+    /// only requested.
+    async fn claim_blocks(&self, visible: &[String]) {
+        let focused = self
+            .view
+            .active_window()
+            .and_then(|window| window.focused_block_id.clone());
+
+        if let Some(focused) = &focused {
+            let _ = self
+                .control
+                .call(
+                    "session.own_block",
+                    json!({
+                        "session_id": self.session_id,
+                        "block_ids": [focused],
+                        "mode": "take",
+                    }),
+                )
+                .await;
+        }
+
+        let others: Vec<&String> = visible
+            .iter()
+            .filter(|block_id| Some(*block_id) != focused.as_ref())
+            .collect();
+        if !others.is_empty() {
+            let _ = self
+                .control
+                .call(
+                    "session.own_block",
+                    json!({
+                        "session_id": self.session_id,
+                        "block_ids": others,
+                        "mode": "request",
+                    }),
+                )
+                .await;
+        }
+    }
+
+    /// Seeds a grid and starts reading its stream.
+    async fn start_stream(&mut self, block_id: &str, output: Output) -> Result<Stream> {
+        // The stream's own opening snapshot is in Ghostty's format, which
+        // rio-vt can't read, so the grid is seeded from `format` instead.
+        let mut terminal = Terminal::new(80, 24);
+        let seed = self
+            .control
+            .call_block(
+                "com.superlogical.terminal.format",
+                &self.session_id,
+                block_id,
+                json!({
+                    "format": "vt",
+                    "extra_cursor": true,
+                    "extra_modes": true,
+                    "extra_palette": true,
+                    "extra_scrolling_region": true,
+                    "extra_style": true,
+                    "extra_tabstops": true,
+                    "max_bytes": SEED_MAX_BYTES,
+                }),
+            )
+            .await
+            .context("reading the screen to seed the grid")?
+            .payload;
+        if let Some(content) = seed.get("content").and_then(Value::as_str) {
+            terminal.feed(content.as_bytes());
+        }
+
+        let ticket = match self.tickets.remove(block_id) {
+            Some(ticket) => ticket,
+            None => self.connect_ticket(block_id).await?,
+        };
+
+        let data = DataConnection::open(
+            self.transport.as_ref(),
+            proto::TERMINAL_SUBPROTOCOL,
+            &ticket,
+        )
         .await
         .context("opening the terminal's data stream")?;
 
-    tokio::spawn(stream_task(data, Arc::clone(&shared), output.clone()));
+        let shared = Arc::new(Shared::new(terminal));
+        let task = tokio::spawn(stream_task(
+            data,
+            block_id.to_owned(),
+            Arc::clone(&shared),
+            output,
+        ));
+        Ok(Stream { shared, task })
+    }
 
-    // Drain server events so the connection never falls behind. Milestone 3
-    // turns these into the session model.
-    tokio::spawn(async move { while events.recv().await.is_some() {} });
+    /// A fresh single-use ticket. Tickets work once and expire.
+    async fn connect_ticket(&self, block_id: &str) -> Result<String> {
+        let reply = self
+            .control
+            .call(
+                "data.connect",
+                json!({
+                    "session_id": self.session_id,
+                    "block_id": block_id,
+                    "data_ref_id": "terminal",
+                    "subprotocol": proto::TERMINAL_SUBPROTOCOL,
+                }),
+            )
+            .await
+            .context("asking for a data ticket")?
+            .payload;
+        reply
+            .get("ticket")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .ok_or_else(|| anyhow!("data.connect returned no ticket"))
+    }
 
-    command_task(control, attach, command_rx, Arc::clone(&shared)).await;
-    Ok(())
-}
+    async fn on_command(&mut self, command: Command) {
+        let focused = self
+            .view
+            .active_window()
+            .and_then(|window| window.focused_block_id.clone());
 
-/// The block this client shows, and how to reach it.
-#[derive(Debug, Clone)]
-struct Attachment {
-    session_id: String,
-    block_id: String,
-    label: String,
-    ticket: String,
-}
+        let result = match command {
+            Command::Key(key) => {
+                let mut payload = json!({ "session_id": self.session_id, "key": key });
+                // Without a block_id the server uses the session's focused
+                // block, which is what we want anyway; naming it keeps the two
+                // from disagreeing mid-change.
+                if let Some(block_id) = focused {
+                    payload["block_id"] = json!(block_id);
+                }
+                self.control.call("client.key", payload).await.map(|_| ())
+            }
 
-impl Attachment {
-    fn from_bootstrap(bootstrap: &Value) -> Result<Self> {
-        let ticket = bootstrap
-            .get("data_tickets")
-            .and_then(Value::as_array)
-            .and_then(|tickets| tickets.first())
-            .ok_or_else(|| {
-                anyhow!(
-                    "no session has a visible terminal, so the server issued no data ticket. \
-                     Create one with `rex new`."
+            Command::Paste(text) => match focused {
+                Some(block_id) => self
+                    .control
+                    .call(
+                        "block.event",
+                        json!({
+                            "session_id": self.session_id,
+                            "block_id": block_id,
+                            "event": { "type": "paste", "payload": { "text": text } },
+                        }),
+                    )
+                    .await
+                    .map(|_| ()),
+                None => Ok(()),
+            },
+
+            Command::FocusBlock(block_id) => self
+                .control
+                .call(
+                    "session.focus_block",
+                    json!({ "session_id": self.session_id, "block_id": block_id }),
                 )
-            })?;
+                .await
+                .map(|_| ()),
 
-        let field = |name: &str| -> Result<String> {
-            ticket
-                .get(name)
-                .and_then(Value::as_str)
-                .map(str::to_owned)
-                .ok_or_else(|| anyhow!("the data ticket has no {name}"))
+            Command::FocusWindow(window_id) => self
+                .control
+                .call(
+                    "session.focus_window",
+                    json!({ "session_id": self.session_id, "window_id": window_id }),
+                )
+                .await
+                .map(|_| ()),
+
+            Command::Resize { block_id, cols, rows, cell_width_px, cell_height_px } => {
+                // Resize our own grid at once so the view doesn't lag; the
+                // server confirms with a `resize` on the block's stream.
+                if let Some(stream) = self.streams.get(&block_id)
+                    && let Ok(mut terminal) = stream.shared.terminal.lock()
+                {
+                    terminal.resize(cols as usize, rows as usize);
+                }
+                self.control
+                    .call_block(
+                        "com.superlogical.terminal.resize",
+                        &self.session_id,
+                        &block_id,
+                        json!({
+                            "columns": cols,
+                            "rows": rows,
+                            "cell_width_px": cell_width_px,
+                            "cell_height_px": cell_height_px,
+                        }),
+                    )
+                    .await
+                    .map(|_| ())
+            }
         };
 
-        let block_id = field("block_id")?;
-        let label = find_block_label(bootstrap, &block_id).unwrap_or_else(|| "shell".to_owned());
-
-        Ok(Self {
-            session_id: field("session_id")?,
-            block_id,
-            label,
-            ticket: field("ticket")?,
-        })
-    }
-}
-
-/// Finds a block's label in the bootstrap's view, wherever it sits.
-fn find_block_label(value: &Value, block_id: &str) -> Option<String> {
-    match value {
-        Value::Object(map) => {
-            if map.get("block_id").and_then(Value::as_str) == Some(block_id)
-                && let Some(label) = map.get("label").and_then(Value::as_str)
-            {
-                return Some(label.to_owned());
-            }
-            map.values().find_map(|child| find_block_label(child, block_id))
+        // A failed key isn't worth tearing the app down for; the control task
+        // reports a lost connection on its own.
+        if let Err(error) = result {
+            eprintln!("chicxulub: command failed: {error:#}");
         }
-        Value::Array(items) => items.iter().find_map(|item| find_block_label(item, block_id)),
-        _ => None,
     }
 }
 
-/// Fills the grid from `format` with `format: "vt"`, which returns escape
-/// sequences that redraw the screen with its colours, styles and cursor.
-async fn seed_grid(
-    control: &ControlClient,
-    attach: &Attachment,
-    terminal: &mut Terminal,
-) -> Result<()> {
-    let seed = control
-        .call_block(
-            "com.superlogical.terminal.format",
-            &attach.session_id,
-            &attach.block_id,
-            json!({
-                "format": "vt",
-                "extra_cursor": true,
-                "extra_modes": true,
-                "extra_palette": true,
-                "extra_scrolling_region": true,
-                "extra_style": true,
-                "extra_tabstops": true,
-                "max_bytes": SEED_MAX_BYTES,
-            }),
-        )
-        .await
-        .context("reading the screen to seed the grid")?
-        .payload;
-
-    if let Some(content) = seed.get("content").and_then(Value::as_str) {
-        terminal.feed(content.as_bytes());
+impl Drop for Backend {
+    fn drop(&mut self) {
+        for (_, stream) in self.streams.drain() {
+            stream.task.abort();
+        }
     }
-    Ok(())
 }
 
-/// Reads the stream, keeps the grid current, and nudges the UI.
-async fn stream_task(mut data: DataConnection, shared: Arc<Shared>, mut output: Output) {
+/// Reads one block's stream, keeps its grid current, and nudges the UI.
+async fn stream_task(
+    mut data: DataConnection,
+    block_id: String,
+    shared: Arc<Shared>,
+    mut output: Output,
+) {
     let mut splitter = TerminalStream::new(data.channel_nonce());
 
     loop {
@@ -262,20 +528,17 @@ async fn stream_task(mut data: DataConnection, shared: Arc<Shared>, mut output: 
             Ok(Some(chunk)) => chunk,
             Ok(None) => break,
             Err(error) => {
-                let _ = output.send(Event::Failed(format!("{error:#}"))).await;
+                let _ = output
+                    .send(Event::Failed(format!("{block_id}: {error:#}")))
+                    .await;
                 break;
             }
         };
 
         let mut changed = false;
-        let mut notices = Vec::new();
-
         {
             // Held only to apply bytes: never across an await.
-            let mut terminal = match shared.terminal.lock() {
-                Ok(terminal) => terminal,
-                Err(_) => break,
-            };
+            let Ok(mut terminal) = shared.terminal.lock() else { break };
             for item in splitter.feed(&chunk) {
                 match item {
                     // Ghostty's format, which rio-vt can't read.
@@ -287,7 +550,6 @@ async fn stream_task(mut data: DataConnection, shared: Arc<Shared>, mut output: 
                     TerminalItem::Rex(RexMessage::Resize(resize)) => {
                         terminal.resize(resize.cols as usize, resize.rows as usize);
                         changed = true;
-                        notices.push(Event::Resized { cols: resize.cols, rows: resize.rows });
                     }
                     TerminalItem::Rex(RexMessage::Theme(theme)) => {
                         let mut palette = *terminal.palette();
@@ -295,22 +557,17 @@ async fn stream_task(mut data: DataConnection, shared: Arc<Shared>, mut output: 
                         terminal.set_palette(palette);
                         changed = true;
                     }
-                    TerminalItem::Rex(RexMessage::ChildExited(exited)) => {
-                        notices.push(Event::ChildExited { exit_code: exited.exit_code });
-                    }
+                    // The program ended, but the stream stays open.
+                    TerminalItem::Rex(RexMessage::ChildExited(_)) => {}
                     TerminalItem::Rex(RexMessage::Unknown) => {}
                 }
             }
         }
 
-        for notice in notices {
-            let _ = output.send(notice).await;
-        }
-
         // One redraw in flight at a time, so a busy program can't outrun the
         // UI or make this task wait on it.
         if changed && !shared.dirty.swap(true, Ordering::AcqRel) {
-            let _ = output.send(Event::Redraw).await;
+            let _ = output.send(Event::Redraw { block_id: block_id.clone() }).await;
         }
     }
 }
@@ -343,71 +600,6 @@ fn parse_hex(text: &str) -> Option<[u8; 3]> {
     }
     let channel = |range: std::ops::Range<usize>| u8::from_str_radix(&text[range], 16).ok();
     Some([channel(0..2)?, channel(2..4)?, channel(4..6)?])
-}
-
-/// Sends the UI's commands to the server, one at a time and in order.
-async fn command_task(
-    control: ControlClient,
-    attach: Attachment,
-    mut commands: mpsc::UnboundedReceiver<Command>,
-    shared: Arc<Shared>,
-) {
-    while let Some(command) = commands.recv().await {
-        let result = match command {
-            Command::Key(key) => control
-                .call(
-                    "client.key",
-                    json!({
-                        "session_id": attach.session_id,
-                        "block_id": attach.block_id,
-                        "key": key,
-                    }),
-                )
-                .await
-                .map(|_| ()),
-
-            Command::Paste(text) => control
-                .call(
-                    "block.event",
-                    json!({
-                        "session_id": attach.session_id,
-                        "block_id": attach.block_id,
-                        "event": { "type": "paste", "payload": { "text": text } },
-                    }),
-                )
-                .await
-                .map(|_| ()),
-
-            Command::Resize { cols, rows, cell_width_px, cell_height_px } => {
-                // Resize our own grid at once so the view doesn't lag, then
-                // tell the server, which confirms with a `resize` on the
-                // stream.
-                if let Ok(mut terminal) = shared.terminal.lock() {
-                    terminal.resize(cols as usize, rows as usize);
-                }
-                control
-                    .call_block(
-                        "com.superlogical.terminal.resize",
-                        &attach.session_id,
-                        &attach.block_id,
-                        json!({
-                            "columns": cols,
-                            "rows": rows,
-                            "cell_width_px": cell_width_px,
-                            "cell_height_px": cell_height_px,
-                        }),
-                    )
-                    .await
-                    .map(|_| ())
-            }
-        };
-
-        // A failed key isn't worth tearing the app down for; the control task
-        // reports a lost connection on its own.
-        if let Err(error) = result {
-            eprintln!("chicxulub: command failed: {error:#}");
-        }
-    }
 }
 
 #[cfg(test)]
@@ -444,29 +636,22 @@ mod tests {
     }
 
     #[test]
-    fn the_attachment_comes_out_of_the_bootstrap_result() {
+    fn bootstrap_tickets_are_collected_by_block() {
         let bootstrap = json!({
-            "data_tickets": [{
-                "session_id": "session:s", "block_id": "block:b",
-                "data_ref_id": "terminal", "ticket": "1KYSKn4Ti_Wcf8EjynjkuA",
-                "subprotocol": "rex.data.terminal.v1", "expires_in_ms": 60000
-            }],
-            "selected_session": { "view": { "windows": [{ "layers": [{
-                "blocks": [{ "block_id": "block:b", "label": "shell" }]
-            }] }] } }
+            "data_tickets": [
+                { "block_id": "block:a", "ticket": "1KYSKn4Ti_Wcf8EjynjkuA" },
+                { "block_id": "block:b", "ticket": "2KYSKn4Ti_Wcf8EjynjkuB" },
+                { "block_id": "block:c" }
+            ]
         });
-
-        let attach = Attachment::from_bootstrap(&bootstrap).unwrap();
-        assert_eq!(attach.session_id, "session:s");
-        assert_eq!(attach.block_id, "block:b");
-        assert_eq!(attach.ticket, "1KYSKn4Ti_Wcf8EjynjkuA");
-        assert_eq!(attach.label, "shell");
+        let tickets = bootstrap_tickets(&bootstrap);
+        assert_eq!(tickets.len(), 2);
+        assert_eq!(tickets["block:a"], "1KYSKn4Ti_Wcf8EjynjkuA");
+        assert!(!tickets.contains_key("block:c"), "an entry with no ticket is skipped");
     }
 
     #[test]
-    fn no_ticket_explains_what_to_do() {
-        let error = Attachment::from_bootstrap(&json!({ "data_tickets": [] })).unwrap_err();
-        assert!(format!("{error}").contains("rex new"));
+    fn a_bootstrap_without_tickets_is_fine() {
+        assert!(bootstrap_tickets(&json!({})).is_empty());
     }
 }
-

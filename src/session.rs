@@ -1,0 +1,509 @@
+//! The client's copy of one session's structure: windows, layers, splits and
+//! blocks, as `session.view` reports them.
+//!
+//! The server does the layout arithmetic. Every node carries a `rect` of
+//! `[x, y, w, h]` fractions of the **window** — not of its layer — so turning
+//! the tree into pixel rectangles needs no split maths here.
+
+use serde::Deserialize;
+
+/// A rectangle in fractions of the window's width and height.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(from = "[f32; 4]")]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl From<[f32; 4]> for Rect {
+    fn from([x, y, w, h]: [f32; 4]) -> Self {
+        Self { x, y, w, h }
+    }
+}
+
+impl Rect {
+    pub const FULL: Rect = Rect { x: 0.0, y: 0.0, w: 1.0, h: 1.0 };
+
+    /// This rectangle in pixels, inside a pane of `width` by `height`.
+    pub fn scale(&self, width: f32, height: f32) -> (f32, f32, f32, f32) {
+        (self.x * width, self.y * height, self.w * width, self.h * height)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SessionView {
+    pub session_id: String,
+    #[serde(default)]
+    pub label: String,
+    /// Goes up by one with every change, and jumps ahead after a server
+    /// restart. Only ever compare revisions within one session.
+    pub revision: u64,
+    #[serde(default)]
+    pub active_window_id: Option<String>,
+    #[serde(default)]
+    pub windows: Vec<Window>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Window {
+    pub window_id: String,
+    #[serde(default)]
+    pub label: String,
+    /// Receives typing while the window is active.
+    #[serde(default)]
+    pub focused_block_id: Option<String>,
+    #[serde(default)]
+    pub zoomed_block_id: Option<String>,
+    #[serde(default)]
+    pub tiled_zoomed_block_id: Option<String>,
+    /// Back to front. The first is the tiled layer, which fills the window.
+    #[serde(default)]
+    pub layers: Vec<Layer>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Layer {
+    pub layer_id: String,
+    #[serde(default)]
+    pub kind: LayerKind,
+    pub bounds: Rect,
+    #[serde(default)]
+    pub state: Option<LayerState>,
+    /// Null when the layer is empty.
+    #[serde(default)]
+    pub layout: Option<Node>,
+    #[serde(default)]
+    pub blocks: Vec<BlockInfo>,
+}
+
+impl Layer {
+    /// A minimized layer keeps its blocks running but isn't drawn.
+    pub fn is_minimized(&self) -> bool {
+        self.state == Some(LayerState::Minimized)
+    }
+}
+
+/// `tiled` fills the window; anything else is drawn as floating.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerKind {
+    Tiled,
+    #[default]
+    #[serde(other)]
+    Floating,
+}
+
+/// A state we don't know is drawn as normal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LayerState {
+    Minimized,
+    #[default]
+    #[serde(other)]
+    Normal,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BlockInfo {
+    pub block_id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub creator_name: Option<String>,
+    #[serde(default)]
+    pub flavor: Option<String>,
+    #[serde(default)]
+    pub host_id: Option<String>,
+    /// The client that owns the block, if any.
+    #[serde(default)]
+    pub owner: Option<String>,
+}
+
+impl BlockInfo {
+    /// Only terminals get a rio-vt grid and a terminal data stream.
+    pub fn is_terminal(&self) -> bool {
+        self.creator_name.as_deref() == Some("com.superlogical.terminal")
+    }
+}
+
+/// A node of a layer's layout tree: either a block or a split.
+#[derive(Debug, Clone)]
+pub struct Node {
+    pub rect: Rect,
+    pub kind: NodeKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum NodeKind {
+    Block(String),
+    Split(Box<Split>),
+    /// A node that is neither, which a newer server might send.
+    Empty,
+}
+
+#[derive(Debug, Clone)]
+pub struct Split {
+    pub split_id: String,
+    pub direction: Direction,
+    pub ratio: f32,
+    pub before: Node,
+    pub after: Node,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Direction {
+    /// Side by side.
+    #[default]
+    Horizontal,
+    /// One above the other.
+    Vertical,
+}
+
+// `layout` is `{rect, block_id}` or `{rect, split}`, so it is read through a
+// shape that allows both and then narrowed.
+#[derive(Deserialize)]
+struct RawNode {
+    rect: Rect,
+    #[serde(default)]
+    block_id: Option<String>,
+    #[serde(default)]
+    split: Option<RawSplit>,
+}
+
+#[derive(Deserialize)]
+struct RawSplit {
+    #[serde(default)]
+    split_id: String,
+    #[serde(default)]
+    direction: Direction,
+    #[serde(default)]
+    ratio: f32,
+    before: Box<RawNode>,
+    after: Box<RawNode>,
+}
+
+impl From<RawNode> for Node {
+    fn from(raw: RawNode) -> Self {
+        let kind = match (raw.block_id, raw.split) {
+            (Some(block_id), _) => NodeKind::Block(block_id),
+            (None, Some(split)) => NodeKind::Split(Box::new(Split {
+                split_id: split.split_id,
+                direction: split.direction,
+                ratio: split.ratio,
+                before: Node::from(*split.before),
+                after: Node::from(*split.after),
+            })),
+            (None, None) => NodeKind::Empty,
+        };
+        Node { rect: raw.rect, kind }
+    }
+}
+
+impl<'de> Deserialize<'de> for Node {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        RawNode::deserialize(deserializer).map(Node::from)
+    }
+}
+
+impl Node {
+    /// The block at each leaf, with the rectangle it sits in.
+    pub fn leaves(&self) -> Vec<(&str, Rect)> {
+        let mut out = Vec::new();
+        self.collect(&mut out);
+        out
+    }
+
+    fn collect<'a>(&'a self, out: &mut Vec<(&'a str, Rect)>) {
+        match &self.kind {
+            NodeKind::Block(block_id) => out.push((block_id.as_str(), self.rect)),
+            NodeKind::Split(split) => {
+                split.before.collect(out);
+                split.after.collect(out);
+            }
+            NodeKind::Empty => {}
+        }
+    }
+}
+
+/// One pane to draw, in window fractions.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pane {
+    pub block_id: String,
+    pub rect: Rect,
+    pub layer_id: String,
+    pub focused: bool,
+    /// True for the pane a zoom draws over the whole window.
+    pub zoomed: bool,
+}
+
+impl Window {
+    /// The panes to draw, back to front.
+    ///
+    /// Zoom follows the two fields the server sends. `tiled_zoomed_block_id`
+    /// fills the window behind the floating layers. `zoomed_block_id` is the
+    /// focused block when it is zoomed: when it differs, it sits in a floating
+    /// layer and is drawn over everything. Other layouts keep their normal
+    /// sizes either way.
+    pub fn panes(&self) -> Vec<Pane> {
+        let mut panes = Vec::new();
+
+        for layer in &self.layers {
+            if layer.is_minimized() {
+                continue;
+            }
+
+            let tiled = layer.kind == LayerKind::Tiled;
+            if tiled && let Some(zoomed) = &self.tiled_zoomed_block_id {
+                panes.push(self.pane(zoomed, Rect::FULL, &layer.layer_id, true));
+                continue;
+            }
+
+            if let Some(layout) = &layer.layout {
+                for (block_id, rect) in layout.leaves() {
+                    panes.push(self.pane(block_id, rect, &layer.layer_id, false));
+                }
+            }
+        }
+
+        // A zoomed floating block goes over every layer. When it is the same
+        // block the tiled layer already zoomed, that drawing already covers
+        // the window and there is nothing to add.
+        if let Some(zoomed) = &self.zoomed_block_id
+            && self.tiled_zoomed_block_id.as_deref() != Some(zoomed.as_str())
+        {
+            let layer_id = self
+                .layer_of(zoomed)
+                .map(|layer| layer.layer_id.clone())
+                .unwrap_or_default();
+            panes.push(self.pane(zoomed, Rect::FULL, &layer_id, true));
+        }
+
+        panes
+    }
+
+    fn pane(&self, block_id: &str, rect: Rect, layer_id: &str, zoomed: bool) -> Pane {
+        Pane {
+            block_id: block_id.to_owned(),
+            rect,
+            layer_id: layer_id.to_owned(),
+            focused: self.focused_block_id.as_deref() == Some(block_id),
+            zoomed,
+        }
+    }
+
+    /// The layer holding a block, whether or not it is drawn.
+    pub fn layer_of(&self, block_id: &str) -> Option<&Layer> {
+        self.layers
+            .iter()
+            .find(|layer| layer.blocks.iter().any(|block| block.block_id == block_id))
+    }
+
+    pub fn block(&self, block_id: &str) -> Option<&BlockInfo> {
+        self.layers
+            .iter()
+            .flat_map(|layer| &layer.blocks)
+            .find(|block| block.block_id == block_id)
+    }
+}
+
+impl SessionView {
+    pub fn window(&self, window_id: &str) -> Option<&Window> {
+        self.windows.iter().find(|window| window.window_id == window_id)
+    }
+
+    /// The window the session shows, or the first one.
+    pub fn active_window(&self) -> Option<&Window> {
+        self.active_window_id
+            .as_deref()
+            .and_then(|id| self.window(id))
+            .or_else(|| self.windows.first())
+    }
+
+    /// Every block that is drawn right now, without repeats. These are the
+    /// blocks that need a data stream.
+    pub fn visible_blocks(&self) -> Vec<String> {
+        let mut seen = Vec::new();
+        if let Some(window) = self.active_window() {
+            for pane in window.panes() {
+                if !seen.contains(&pane.block_id) {
+                    seen.push(pane.block_id);
+                }
+            }
+        }
+        seen
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A real `session.view`: two windows, a tiled layer split three ways, a
+    /// floating layer, and a zoomed block.
+    fn fixture() -> SessionView {
+        serde_json::from_str(include_str!("../tests/fixtures/view.json"))
+            .expect("the captured session.view")
+    }
+
+    #[test]
+    fn the_captured_view_parses() {
+        let view = fixture();
+        assert_eq!(view.revision, 11);
+        assert_eq!(view.windows.len(), 2);
+        assert_eq!(view.windows[1].label, "Second");
+        assert!(view.active_window().is_some());
+    }
+
+    #[test]
+    fn the_layout_tree_flattens_to_its_leaves() {
+        let view = fixture();
+        let tiled = &view.windows[0].layers[0];
+        assert_eq!(tiled.kind, LayerKind::Tiled);
+
+        let leaves = tiled.layout.as_ref().unwrap().leaves();
+        // Rects come straight from the server: no split arithmetic here.
+        let rects: Vec<Rect> = leaves.iter().map(|(_, rect)| *rect).collect();
+        assert_eq!(
+            rects,
+            vec![
+                Rect { x: 0.0, y: 0.0, w: 0.5, h: 1.0 },
+                Rect { x: 0.5, y: 0.0, w: 0.5, h: 0.5 },
+                Rect { x: 0.5, y: 0.5, w: 0.5, h: 0.5 },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_floating_layers_rects_are_window_fractions_too() {
+        let view = fixture();
+        let floating = &view.windows[0].layers[1];
+        assert_eq!(floating.kind, LayerKind::Floating);
+        assert_eq!(floating.bounds, Rect { x: 0.2, y: 0.2, w: 0.5, h: 0.4 });
+
+        // The layout rect equals the layer's bounds, so it is relative to the
+        // window and not to the layer.
+        let leaves = floating.layout.as_ref().unwrap().leaves();
+        assert_eq!(leaves.len(), 1);
+        assert_eq!(leaves[0].1, floating.bounds);
+    }
+
+    #[test]
+    fn a_tiled_zoom_fills_the_window_behind_the_floating_layers() {
+        let view = fixture();
+        let window = &view.windows[0];
+        let zoomed = window.tiled_zoomed_block_id.clone().expect("a tiled zoom");
+
+        let panes = window.panes();
+        // The three tiled panes collapse to one, and the floating layer stays.
+        assert_eq!(panes.len(), 2);
+        assert_eq!(panes[0].block_id, zoomed);
+        assert_eq!(panes[0].rect, Rect::FULL);
+        assert!(panes[0].zoomed);
+        // The floating layer is drawn in front, at its own place.
+        assert!(!panes[1].zoomed);
+        assert_eq!(panes[1].rect, Rect { x: 0.2, y: 0.2, w: 0.5, h: 0.4 });
+    }
+
+    #[test]
+    fn without_a_zoom_every_tiled_pane_is_drawn() {
+        let mut view = fixture();
+        view.windows[0].tiled_zoomed_block_id = None;
+        view.windows[0].zoomed_block_id = None;
+
+        let panes = view.windows[0].panes();
+        assert_eq!(panes.len(), 4, "three tiled panes and one floating");
+        assert!(panes.iter().all(|pane| !pane.zoomed));
+    }
+
+    #[test]
+    fn a_minimized_layer_is_not_drawn() {
+        let mut view = fixture();
+        view.windows[0].tiled_zoomed_block_id = None;
+        view.windows[0].zoomed_block_id = None;
+        view.windows[0].layers[1].state = Some(LayerState::Minimized);
+
+        let panes = view.windows[0].panes();
+        assert_eq!(panes.len(), 3, "the floating layer is hidden");
+    }
+
+    #[test]
+    fn a_zoomed_floating_block_is_drawn_over_everything() {
+        let mut view = fixture();
+        let window = &mut view.windows[0];
+        window.tiled_zoomed_block_id = None;
+        let floating_block = window.layers[1].blocks[0].block_id.clone();
+        window.zoomed_block_id = Some(floating_block.clone());
+
+        let panes = window.panes();
+        let last = panes.last().expect("a pane");
+        assert_eq!(last.block_id, floating_block);
+        assert_eq!(last.rect, Rect::FULL);
+        assert!(last.zoomed);
+    }
+
+    #[test]
+    fn a_zoom_that_matches_the_tiled_zoom_is_drawn_once() {
+        let view = fixture();
+        let window = &view.windows[0];
+        // The fixture has both fields set to the same block.
+        assert_eq!(window.zoomed_block_id, window.tiled_zoomed_block_id);
+
+        let zoomed = window.zoomed_block_id.clone().unwrap();
+        let drawn = window.panes().iter().filter(|p| p.block_id == zoomed).count();
+        assert_eq!(drawn, 1);
+    }
+
+    #[test]
+    fn focus_is_marked_on_the_pane_that_has_it() {
+        let mut view = fixture();
+        view.windows[0].tiled_zoomed_block_id = None;
+        view.windows[0].zoomed_block_id = None;
+        let focused = view.windows[0].focused_block_id.clone().expect("a focus");
+
+        let panes = view.windows[0].panes();
+        assert_eq!(panes.iter().filter(|pane| pane.focused).count(), 1);
+        assert!(panes.iter().any(|pane| pane.focused && pane.block_id == focused));
+    }
+
+    #[test]
+    fn visible_blocks_are_unique_and_only_the_active_window() {
+        let view = fixture();
+        let blocks = view.visible_blocks();
+        let mut sorted = blocks.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(blocks.len(), sorted.len(), "no repeats");
+        // The zoom hides the other two tiled blocks of the active window.
+        assert_eq!(blocks.len(), 2);
+    }
+
+    #[test]
+    fn every_block_in_the_fixture_is_a_terminal() {
+        let view = fixture();
+        let blocks: Vec<&BlockInfo> =
+            view.windows.iter().flat_map(|w| w.layers.iter()).flat_map(|l| &l.blocks).collect();
+        assert!(!blocks.is_empty());
+        assert!(blocks.iter().all(|block| block.is_terminal()));
+    }
+
+    #[test]
+    fn unknown_kinds_and_states_fall_back_to_the_safe_choice() {
+        let layer: Layer = serde_json::from_str(
+            r#"{"layer_id":"layer:x","kind":"from_the_future","bounds":[0,0,1,1],
+                "state":"also_new","layout":null,"blocks":[]}"#,
+        )
+        .expect("a layer with unknown values");
+        // Draw an unknown kind as floating, and an unknown state as normal.
+        assert_eq!(layer.kind, LayerKind::Floating);
+        assert!(!layer.is_minimized());
+    }
+
+    #[test]
+    fn rects_scale_into_pixels() {
+        let rect = Rect { x: 0.5, y: 0.0, w: 0.5, h: 0.5 };
+        assert_eq!(rect.scale(800.0, 600.0), (400.0, 0.0, 400.0, 300.0));
+    }
+}

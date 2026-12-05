@@ -21,6 +21,7 @@ use chicxulub::transport::UnixTransport;
 use serde_json::{Value, json};
 use std::time::Duration;
 
+#[path = "common/mod.rs"]
 mod server;
 
 use server::TestServer;

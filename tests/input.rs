@@ -8,6 +8,7 @@
 //! cargo test --test input -- --ignored --nocapture
 //! ```
 
+#[path = "common/mod.rs"]
 mod server;
 
 use chicxulub::control::{ControlClient, ControlConnection};

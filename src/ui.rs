@@ -1,13 +1,18 @@
-//! The iced UI. Milestone 2: one terminal block in one window.
+//! The iced UI: one session, its windows as tabs, and its panes.
 
 use crate::backend::{self, Command, Shared};
 use crate::keymap::{self, KeyAction};
+use crate::session::{Pane, SessionView};
 use crate::terminal::{Rgb, Screen};
 use iced::keyboard::key::Physical;
 use iced::keyboard::{Key, Modifiers};
-use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Text};
-use iced::{Color, Element, Font, Length, Point, Rectangle, Renderer, Size, Subscription, Task};
+use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke, Text};
+use iced::widget::{button, column, row, scrollable, text};
+use iced::{
+    Color, Element, Font, Length, Point, Rectangle, Renderer, Size, Subscription, Task, Vector,
+};
 use rio_vt::ansi::CursorShape;
+use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
@@ -17,6 +22,8 @@ const FONT_SIZE: f32 = 14.0;
 /// differs a little from this.
 const CELL_WIDTH_RATIO: f32 = 0.6;
 const CELL_HEIGHT_RATIO: f32 = 1.3;
+/// Height of the tab strip, which the panes sit below.
+const TAB_BAR_HEIGHT: f32 = 32.0;
 
 pub fn run(endpoint: String) -> iced::Result {
     iced::application(move || App::new(endpoint.clone()), App::update, App::view)
@@ -27,16 +34,22 @@ pub fn run(endpoint: String) -> iced::Result {
         .run()
 }
 
+/// One block's grid, and the last copy the UI drew.
+struct BlockView {
+    shared: Arc<Shared>,
+    screen: Screen,
+}
+
 struct App {
     endpoint: String,
     commands: Option<mpsc::UnboundedSender<Command>>,
-    shared: Option<Arc<Shared>>,
-    screen: Screen,
-    label: String,
+    view: Option<Arc<SessionView>>,
+    blocks: HashMap<String, BlockView>,
     status: String,
-    /// The last size we told the server, so we don't repeat ourselves.
-    reported: Option<(u16, u16)>,
-    pane: Size,
+    /// The area the panes are drawn in, in pixels.
+    canvas: Size,
+    /// The last size reported per block, so we don't repeat ourselves.
+    reported: HashMap<String, (u16, u16)>,
 }
 
 #[derive(Debug, Clone)]
@@ -54,7 +67,9 @@ enum Message {
         key: Key,
         modifiers: Modifiers,
     },
-    Resized(Size),
+    WindowResized(Size),
+    FocusBlock(String),
+    FocusWindow(String),
     Pasted(Option<String>),
 }
 
@@ -63,47 +78,53 @@ impl App {
         Self {
             endpoint,
             commands: None,
-            shared: None,
-            screen: blank_screen(),
-            label: "terminal".to_owned(),
+            view: None,
+            blocks: HashMap::new(),
             status: "connecting…".to_owned(),
-            reported: None,
-            pane: Size::new(0.0, 0.0),
+            canvas: Size::new(0.0, 0.0),
+            reported: HashMap::new(),
         }
     }
 
     fn title(&self) -> String {
-        format!("{} — chicxulub", self.label)
+        match self.view.as_deref() {
+            Some(view) if !view.label.is_empty() => format!("{} — chicxulub", view.label),
+            _ => "chicxulub".to_owned(),
+        }
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match message {
-            Message::Backend(backend::Event::Ready { commands, shared }) => {
+            Message::Backend(backend::Event::Ready { commands }) => {
                 self.commands = Some(commands);
-                self.shared = Some(shared);
-                self.snapshot();
-                self.push_size();
             }
-            Message::Backend(backend::Event::Attached { label, .. }) => {
-                self.label = label;
+            Message::Backend(backend::Event::View(view)) => {
                 self.status = String::new();
-                self.push_size();
+                self.view = Some(view);
+                self.push_sizes();
             }
-            Message::Backend(backend::Event::Redraw) => {
-                if let Some(shared) = &self.shared {
+            Message::Backend(backend::Event::Block { block_id, shared }) => {
+                let screen = shared
+                    .terminal
+                    .lock()
+                    .map(|terminal| terminal.screen())
+                    .unwrap_or_else(|_| blank_screen());
+                self.blocks.insert(block_id, BlockView { shared, screen });
+                self.push_sizes();
+            }
+            Message::Backend(backend::Event::BlockGone { block_id }) => {
+                self.blocks.remove(&block_id);
+                self.reported.remove(&block_id);
+            }
+            Message::Backend(backend::Event::Redraw { block_id }) => {
+                if let Some(block) = self.blocks.get_mut(&block_id) {
                     // Clear before copying, so a change during the copy sends
                     // another redraw rather than being lost.
-                    shared.clear_dirty();
+                    block.shared.clear_dirty();
+                    if let Ok(terminal) = block.shared.terminal.lock() {
+                        block.screen = terminal.screen();
+                    }
                 }
-                self.snapshot();
-            }
-            Message::Backend(backend::Event::Resized { cols, rows }) => {
-                // The server's authoritative size; our grid already followed.
-                self.reported = Some((cols, rows));
-                self.snapshot();
-            }
-            Message::Backend(backend::Event::ChildExited { exit_code }) => {
-                self.status = format!("program exited with {exit_code}");
             }
             Message::Backend(backend::Event::Failed(error)) => {
                 self.status = error;
@@ -117,7 +138,6 @@ impl App {
                 {
                     return iced::clipboard::read().map(Message::Pasted);
                 }
-
                 let action = if repeat { KeyAction::Repeat } else { KeyAction::Press };
                 let event =
                     keymap::key_event(physical, &key, modifiers, text.as_deref(), action);
@@ -128,10 +148,12 @@ impl App {
                     keymap::key_event(physical, &key, modifiers, None, KeyAction::Release);
                 self.send(Command::Key(event));
             }
-            Message::Resized(size) => {
-                self.pane = size;
-                self.push_size();
+            Message::WindowResized(size) => {
+                self.canvas = Size::new(size.width, (size.height - TAB_BAR_HEIGHT).max(0.0));
+                self.push_sizes();
             }
+            Message::FocusBlock(block_id) => self.send(Command::FocusBlock(block_id)),
+            Message::FocusWindow(window_id) => self.send(Command::FocusWindow(window_id)),
             Message::Pasted(Some(text)) if !text.is_empty() => {
                 self.send(Command::Paste(text));
             }
@@ -141,10 +163,44 @@ impl App {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let terminal = Canvas::new(TerminalView { screen: &self.screen, status: &self.status })
-            .width(Length::Fill)
-            .height(Length::Fill);
-        terminal.into()
+        let tabs: Element<_> = match self.view.as_deref() {
+            Some(view) if !view.windows.is_empty() => {
+                let mut strip = row![].spacing(4).padding(4);
+                for window in &view.windows {
+                    let active = view.active_window_id.as_deref() == Some(&window.window_id);
+                    let label = if window.label.is_empty() {
+                        "window".to_owned()
+                    } else {
+                        window.label.clone()
+                    };
+                    strip = strip.push(
+                        button(text(label).size(13))
+                            .style(if active { button::primary } else { button::secondary })
+                            .on_press(Message::FocusWindow(window.window_id.clone())),
+                    );
+                }
+                scrollable(strip)
+                    .direction(scrollable::Direction::Horizontal(
+                        scrollable::Scrollbar::new().width(0).scroller_width(0),
+                    ))
+                    .into()
+            }
+            _ => text(self.status.clone()).size(13).into(),
+        };
+
+        let panes = Canvas::new(SessionCanvas {
+            view: self.view.as_deref(),
+            blocks: &self.blocks,
+            status: &self.status,
+        })
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        column![
+            iced::widget::container(tabs).height(Length::Fixed(TAB_BAR_HEIGHT)),
+            panes
+        ]
+        .into()
     }
 
     fn subscription(&self) -> Subscription<Message> {
@@ -152,8 +208,8 @@ impl App {
             Subscription::run_with(self.endpoint.clone(), backend_stream).map(Message::Backend);
 
         // Keys are listened for globally: the canvas has no focus of its own,
-        // and every key belongs to the terminal.
-        let keys = iced::event::listen_with(|event, _status, _window| match event {
+        // and every key belongs to the focused terminal.
+        let events = iced::event::listen_with(|event, _status, _window| match event {
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                 key,
                 physical_key,
@@ -175,20 +231,12 @@ impl App {
                 ..
             }) => Some(Message::KeyReleased { physical: physical_key, key, modifiers }),
             iced::Event::Window(iced::window::Event::Resized(size)) => {
-                Some(Message::Resized(size))
+                Some(Message::WindowResized(size))
             }
             _ => None,
         });
 
-        Subscription::batch([backend, keys])
-    }
-
-    fn snapshot(&mut self) {
-        if let Some(shared) = &self.shared
-            && let Ok(terminal) = shared.terminal.lock()
-        {
-            self.screen = terminal.screen();
-        }
+        Subscription::batch([backend, events])
     }
 
     fn send(&self, command: Command) {
@@ -197,25 +245,35 @@ impl App {
         }
     }
 
-    /// Tells the server the size our pane can show, as the block's owner.
-    fn push_size(&mut self) {
+    /// Tells the server how big each visible pane is, as the blocks' owner.
+    fn push_sizes(&mut self) {
+        let Some(view) = self.view.clone() else { return };
+        let Some(window) = view.active_window() else { return };
+        if self.canvas.width <= 0.0 || self.canvas.height <= 0.0 {
+            return;
+        }
         let (cell_w, cell_h) = cell_size();
-        if self.pane.width < cell_w || self.pane.height < cell_h {
-            return;
-        }
-        let cols = (self.pane.width / cell_w).floor().max(1.0) as u16;
-        let rows = (self.pane.height / cell_h).floor().max(1.0) as u16;
 
-        if self.reported == Some((cols, rows)) {
-            return;
+        for pane in window.panes() {
+            let (_, _, width, height) = pane.rect.scale(self.canvas.width, self.canvas.height);
+            if width < cell_w || height < cell_h {
+                continue;
+            }
+            let cols = (width / cell_w).floor().max(1.0) as u16;
+            let rows = (height / cell_h).floor().max(1.0) as u16;
+
+            if self.reported.get(&pane.block_id) == Some(&(cols, rows)) {
+                continue;
+            }
+            self.reported.insert(pane.block_id.clone(), (cols, rows));
+            self.send(Command::Resize {
+                block_id: pane.block_id.clone(),
+                cols,
+                rows,
+                cell_width_px: cell_w.round() as u32,
+                cell_height_px: cell_h.round() as u32,
+            });
         }
-        self.reported = Some((cols, rows));
-        self.send(Command::Resize {
-            cols,
-            rows,
-            cell_width_px: cell_w.round() as u32,
-            cell_height_px: cell_h.round() as u32,
-        });
     }
 }
 
@@ -244,14 +302,53 @@ fn color(rgb: Rgb) -> Color {
     Color::from_rgb8(rgb[0], rgb[1], rgb[2])
 }
 
-/// Draws the visible rows of a grid, the cursor, and nothing else.
-struct TerminalView<'a> {
-    screen: &'a Screen,
+/// Draws the active window: every pane of every drawn layer, back to front.
+struct SessionCanvas<'a> {
+    view: Option<&'a SessionView>,
+    blocks: &'a HashMap<String, BlockView>,
     status: &'a str,
 }
 
-impl<Message> canvas::Program<Message> for TerminalView<'_> {
+impl<'a> SessionCanvas<'a> {
+    fn panes(&self) -> Vec<Pane> {
+        self.view
+            .and_then(|view| view.active_window())
+            .map(|window| window.panes())
+            .unwrap_or_default()
+    }
+
+    /// The pane under a point, searching front to back.
+    fn pane_at(&self, bounds: Rectangle, point: Point) -> Option<Pane> {
+        let panes = self.panes();
+        panes.into_iter().rev().find(|pane| {
+            let (x, y, w, h) = pane.rect.scale(bounds.width, bounds.height);
+            point.x >= x && point.x < x + w && point.y >= y && point.y < y + h
+        })
+    }
+}
+
+impl canvas::Program<Message> for SessionCanvas<'_> {
     type State = ();
+
+    fn update(
+        &self,
+        _state: &mut Self::State,
+        event: &iced::Event,
+        bounds: Rectangle,
+        cursor: iced::mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        // Clicking a pane focuses it, which the server then tells every client.
+        if let iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
+            iced::mouse::Button::Left,
+        )) = event
+            && let Some(position) = cursor.position_in(bounds)
+            && let Some(pane) = self.pane_at(bounds, position)
+            && !pane.focused
+        {
+            return Some(canvas::Action::publish(Message::FocusBlock(pane.block_id)));
+        }
+        None
+    }
 
     fn draw(
         &self,
@@ -262,15 +359,16 @@ impl<Message> canvas::Program<Message> for TerminalView<'_> {
         _cursor: iced::mouse::Cursor,
     ) -> Vec<Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
-        let background = color(self.screen.background);
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), background);
+        let fallback = crate::terminal::Palette::default();
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), color(fallback.background));
 
-        if self.screen.cols == 0 || self.screen.rows == 0 {
+        let panes = self.panes();
+        if panes.is_empty() {
             if !self.status.is_empty() {
                 frame.fill_text(Text {
                     content: self.status.to_owned(),
                     position: Point::new(8.0, 8.0),
-                    color: color(self.screen.foreground),
+                    color: color(fallback.foreground),
                     size: FONT_SIZE.into(),
                     font: Font::MONOSPACE,
                     ..Text::default()
@@ -279,96 +377,132 @@ impl<Message> canvas::Program<Message> for TerminalView<'_> {
             return vec![frame.into_geometry()];
         }
 
-        let (cell_w, cell_h) = cell_size();
+        for pane in &panes {
+            let (x, y, width, height) = pane.rect.scale(bounds.width, bounds.height);
+            let region = Rectangle { x, y, width, height };
 
-        // Backgrounds first, as runs of equal colour, so a filled line is one
-        // rectangle instead of eighty.
-        for row in 0..self.screen.rows {
-            let mut col = 0;
-            while col < self.screen.cols {
-                let Some(cell) = self.screen.cell(col, row) else { break };
-                if cell.bg == self.screen.background {
-                    col += 1;
-                    continue;
-                }
-                let start = col;
-                let bg = cell.bg;
-                while col < self.screen.cols
-                    && self.screen.cell(col, row).map(|cell| cell.bg) == Some(bg)
-                {
-                    col += 1;
-                }
+            let Some(block) = self.blocks.get(&pane.block_id) else {
+                // The view knows about it before its stream has opened.
                 frame.fill_rectangle(
-                    Point::new(start as f32 * cell_w, row as f32 * cell_h),
-                    Size::new((col - start) as f32 * cell_w, cell_h),
-                    color(bg),
+                    Point::new(x, y),
+                    Size::new(width, height),
+                    color(fallback.background),
                 );
-            }
-        }
+                continue;
+            };
 
-        // Then one glyph per cell, each at its own cell origin.
-        for row in 0..self.screen.rows {
-            for col in 0..self.screen.cols {
-                let Some(cell) = self.screen.cell(col, row) else { continue };
-                if cell.ch == ' ' || cell.ch == '\0' {
-                    if cell.underline || cell.strikeout {
-                        draw_lines(&mut frame, cell, col, row, cell_w, cell_h);
-                    }
-                    continue;
-                }
-                frame.fill_text(Text {
-                    content: cell.ch.to_string(),
-                    position: Point::new(col as f32 * cell_w, row as f32 * cell_h),
-                    color: color(cell.fg),
-                    size: FONT_SIZE.into(),
-                    font: Font::MONOSPACE,
-                    ..Text::default()
-                });
-                if cell.underline || cell.strikeout {
-                    draw_lines(&mut frame, cell, col, row, cell_w, cell_h);
-                }
-            }
-        }
+            // `with_clip` clips to the region but leaves the transform alone,
+            // so without this every pane would draw at the canvas origin and
+            // be clipped away. Translate first, then draw in pane coordinates.
+            frame.with_clip(region, |frame| {
+                frame.translate(Vector::new(x, y));
+                draw_screen(frame, &block.screen, width, height);
+            });
 
-        if let Some((col, row)) = self.screen.cursor {
-            let x = col as f32 * cell_w;
-            let y = row as f32 * cell_h;
-            let cursor = color(self.screen.foreground);
-            match self.screen.cursor_shape {
-                CursorShape::Underline => frame.fill_rectangle(
-                    Point::new(x, y + cell_h - 2.0),
-                    Size::new(cell_w, 2.0),
-                    cursor,
-                ),
-                CursorShape::Beam => {
-                    frame.fill_rectangle(Point::new(x, y), Size::new(2.0, cell_h), cursor)
-                }
-                CursorShape::Hidden => {}
-                // Block, and anything a newer rio-vt adds.
-                _ => {
-                    frame.fill_rectangle(
-                        Point::new(x, y),
-                        Size::new(cell_w, cell_h),
-                        cursor,
-                    );
-                    if let Some(cell) = self.screen.cell(col, row)
-                        && cell.ch != ' '
-                        && cell.ch != '\0'
-                    {
-                        frame.fill_text(Text {
-                            content: cell.ch.to_string(),
-                            position: Point::new(x, y),
-                            color: color(self.screen.background),
-                            size: FONT_SIZE.into(),
-                            font: Font::MONOSPACE,
-                            ..Text::default()
-                        });
-                    }
-                }
-            }
+            // A border, brighter on the focused pane, so splits read as panes.
+            let border = if pane.focused {
+                Color::from_rgb8(0x5b, 0x90, 0xd0)
+            } else {
+                Color::from_rgb8(0x30, 0x30, 0x38)
+            };
+            frame.stroke(
+                &Path::rectangle(Point::new(x, y), Size::new(width, height)),
+                Stroke::default().with_color(border).with_width(1.0),
+            );
         }
 
         vec![frame.into_geometry()]
+    }
+}
+
+/// Draws one grid at the frame's origin.
+fn draw_screen(frame: &mut Frame, screen: &Screen, width: f32, height: f32) {
+    frame.fill_rectangle(
+        Point::ORIGIN,
+        Size::new(width, height),
+        color(screen.background),
+    );
+    if screen.cols == 0 || screen.rows == 0 {
+        return;
+    }
+    let (cell_w, cell_h) = cell_size();
+
+    // Backgrounds first, as runs of equal colour, so a filled line is one
+    // rectangle instead of eighty.
+    for row in 0..screen.rows {
+        let mut col = 0;
+        while col < screen.cols {
+            let Some(cell) = screen.cell(col, row) else { break };
+            if cell.bg == screen.background {
+                col += 1;
+                continue;
+            }
+            let start = col;
+            let bg = cell.bg;
+            while col < screen.cols && screen.cell(col, row).map(|cell| cell.bg) == Some(bg) {
+                col += 1;
+            }
+            frame.fill_rectangle(
+                Point::new(start as f32 * cell_w, row as f32 * cell_h),
+                Size::new((col - start) as f32 * cell_w, cell_h),
+                color(bg),
+            );
+        }
+    }
+
+    // Then one glyph per cell, each at its own cell origin.
+    for row in 0..screen.rows {
+        for col in 0..screen.cols {
+            let Some(cell) = screen.cell(col, row) else { continue };
+            if cell.underline || cell.strikeout {
+                draw_lines(frame, cell, col, row, cell_w, cell_h);
+            }
+            if cell.ch == ' ' || cell.ch == '\0' {
+                continue;
+            }
+            frame.fill_text(Text {
+                content: cell.ch.to_string(),
+                position: Point::new(col as f32 * cell_w, row as f32 * cell_h),
+                color: color(cell.fg),
+                size: FONT_SIZE.into(),
+                font: Font::MONOSPACE,
+                ..Text::default()
+            });
+        }
+    }
+
+    if let Some((col, row)) = screen.cursor {
+        let x = col as f32 * cell_w;
+        let y = row as f32 * cell_h;
+        let cursor = color(screen.foreground);
+        match screen.cursor_shape {
+            CursorShape::Underline => frame.fill_rectangle(
+                Point::new(x, y + cell_h - 2.0),
+                Size::new(cell_w, 2.0),
+                cursor,
+            ),
+            CursorShape::Beam => {
+                frame.fill_rectangle(Point::new(x, y), Size::new(2.0, cell_h), cursor)
+            }
+            CursorShape::Hidden => {}
+            // Block, and anything a newer rio-vt adds.
+            _ => {
+                frame.fill_rectangle(Point::new(x, y), Size::new(cell_w, cell_h), cursor);
+                if let Some(cell) = screen.cell(col, row)
+                    && cell.ch != ' '
+                    && cell.ch != '\0'
+                {
+                    frame.fill_text(Text {
+                        content: cell.ch.to_string(),
+                        position: Point::new(x, y),
+                        color: color(screen.background),
+                        size: FONT_SIZE.into(),
+                        font: Font::MONOSPACE,
+                        ..Text::default()
+                    });
+                }
+            }
+        }
     }
 }
 
@@ -396,12 +530,6 @@ fn draw_lines(
     }
 }
 
-/// The backend, as a stream of its events.
-///
-/// Written as a named function returning a boxed stream: `run_with` wants a
-/// plain `fn(&D) -> S` pointer, so `S` has to be a nameable type rather than
-/// an `impl Stream`, and an async closure here trips the higher-ranked lifetime
-/// check.
 // `&String` rather than `&str` is forced: `run_with` takes `fn(&D) -> S` and
 // `D` is the `String` endpoint.
 #[allow(clippy::ptr_arg)]

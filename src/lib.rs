@@ -7,6 +7,7 @@ pub mod data;
 pub mod http;
 pub mod keymap;
 pub mod proto;
+pub mod session;
 pub mod stream;
 pub mod terminal;
 pub mod transport;

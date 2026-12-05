@@ -19,6 +19,36 @@ repeat them.
 
 ---
 
+## 2026-12-05 — iced's `with_clip` clips without translating
+
+**What we found.** Every pane but the top-left one drew blank. `Frame::with_clip(region, …)` sets
+the sub-frame's `clip_bounds` to the region but gives it an **identity** transform
+(`Frame::new(bounds)` in `iced_wgpu`), so drawing "inside" a clip still uses canvas coordinates.
+Each pane drew its grid at the canvas origin and was then clipped to its own rectangle, which
+erased all of them except the pane that happened to sit at the origin. The fix is one
+`frame.translate(…)` to the region's origin inside the closure.
+
+**Why it matters.** It is the opposite of what the name suggests, and it fails in the most
+misleading way: the pane whose origin is (0, 0) looks perfect, so the layout appears to work.
+
+**What changed.** `src/ui.rs` translates before drawing each pane. More importantly, it showed
+where the headless tests stop: the backend tests were green the whole time, because every grid
+genuinely had its content — the bug was purely in turning that into pixels. A screenshot found in
+one look what no amount of model-level testing would have.
+
+## 2026-12-05 — The backend stops when the UI can no longer send commands
+
+**What we found.** A test that read backend events but dropped the `Command` sender from
+`Event::Ready` saw the backend shut down immediately after the first view. The select loop treats a
+closed command channel as "the UI is gone" and returns.
+
+**Why it matters.** It is the behaviour we want in the app — nothing should keep running once the
+window closes — but it makes the command sender part of the contract rather than an optional
+convenience, and a test that ignores it fails in a way that looks like a server problem.
+
+**What changed.** Nothing in `src/backend.rs`; the test harness in `tests/session_sync.rs` holds the
+sender, as the real UI does. Worth remembering when writing any other driver for the backend.
+
 ## 2026-12-05 — Never test a terminal against a login shell
 
 **What we found.** The first grid-oracle test passed its text assertions while the program under
