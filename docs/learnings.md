@@ -1,0 +1,164 @@
+# Learnings log
+
+Insights we've earned while building, kept apart from the
+[design doc](./Rex%20terminal%20design%20doc.md) so that the design stays a statement of intent and
+this stays a record of what turned out to be true.
+
+Newest first. One entry per insight, in this shape:
+
+```
+## YYYY-MM-DD — Short title
+**What we found.** …
+**Why it matters.** …
+**What changed.** …
+```
+
+Protocol specifics live in [protocol-findings.md](./protocol-findings.md) and the server's own
+reference in [rex-api-protocol.md](./rex-api-protocol.md); entries here link to them rather than
+repeat them.
+
+---
+
+## 2026-12-05 — Never test a terminal against a login shell
+
+**What we found.** The first grid-oracle test passed its text assertions while the program under
+test had never run. A shell *echoes the command you type*, so `screen.contains("ORACLE-TWO")`
+matched the echo of `printf '…ORACLE-TWO…'` rather than its output. Separately, a machine with no
+`~/.zshrc` runs `zsh-newuser-install`, which swallows keystrokes — in an early spike it ate a
+character and turned `echo` into `cho`.
+
+**Why it matters.** Both failures are silent and look like success. A terminal client's tests are
+especially exposed, because the thing under test is the same thing that echoes the input.
+
+**What changed.** Integration tests start their block with a program rather than a login shell
+(`rex new … -- sh -c '…'`, or `cat` for input tests): no prompt, no shell startup, output on screen
+as soon as the block starts. Assertions match whole lines, never substrings. Tests also poll until
+the expected line appears, because the reference says output "can take a moment".
+
+## 2026-12-05 — rio-vt and Ghostty agree, so far
+
+**What we found.** With the grid seeded from `format` with `format: "vt"` and the live stream
+applied on top, our rio-vt grid matched the server's Ghostty screen line for line, and bold and
+the 256-colour red survived into our cell attributes.
+
+**Why it matters.** The design doc's drift risk is real in principle, but it isn't showing up on
+ordinary output, so the resync path can stay a fallback rather than something to run routinely.
+
+**What changed.** Nothing yet. The oracle is now a test (`tests/grid_oracle.rs`), so divergence
+shows up as a failure rather than a visual bug.
+
+## 2026-12-05 — rio-vt 0.5.32 needs no lock, which retires a logged risk
+
+**What we found.** The design doc flagged that "the 0.5.32 docs and the example on main already
+disagree on the terminal lock type". In 0.5.32 as shipped, `Processor::advance` takes
+`&mut Crosswords` directly, with no lock type involved, which is what its own examples do.
+
+**Why it matters.** It removes a piece of uncertainty from the terminal core, and confirms driving
+`Processor` directly rather than through `performer::Machine` — there is no local PTY to wrap.
+
+**What changed.** `src/terminal.rs` is the only module that touches rio-vt, and it hands the rest of
+the client a plain `Screen` of resolved cells. The pin on an exact version stays.
+
+## 2026-12-05 — iced loads its graphics libraries at run time
+
+**What we found.** Outside the flake's devShell the app panics immediately with
+`WaylandError(Connection(NoWaylandLib))`. iced reaches Wayland, X11, libxkbcommon and the Vulkan
+loader through `dlopen`, so they must be on `LD_LIBRARY_PATH`, not just present at build time.
+
+**Why it matters.** It fails at startup with an error that names a library rather than the real
+cause, and `cargo build` succeeding says nothing about it.
+
+**What changed.** Nothing — the flake's devShell already sets `LD_LIBRARY_PATH`. Worth knowing that
+`cargo run` outside `nix develop` cannot work, and that this is the first thing to check if the app
+won't open a window.
+
+## 2026-12-05 — Two iced 0.14 shapes that fight type inference
+
+**What we found.** `Subscription::run_with` takes a plain `fn(&D) -> S` pointer, so the stream must
+be a nameable type: a function returning `impl Stream` won't coerce, and an async closure inside
+trips the higher-ranked lifetime check. Returning `Pin<Box<dyn Stream + Send>>` works. Separately,
+`.theme(|_| Theme::Dark)` fails with "implementation of `Fn` is not general enough" until the
+closure's argument is annotated `|_: &App|`.
+
+**Why it matters.** Both produce errors that point at the whole `iced::application(…)` chain rather
+than the offending line, so they cost more time than they should.
+
+**What changed.** `src/ui.rs` uses a named `backend_stream` returning a boxed stream, and annotates
+the theme closure. The compiler's own suggestion was right for the second one.
+
+## 2026-12-05 — The terminal stream is not VT bytes, and that reshapes the terminal core
+
+**What we found.** A `rex.data.terminal.v1` stream opens with a snapshot in **Ghostty's** snapshot
+format, then the program's output, with Rex's own messages interleaved as APC sequences
+(`ESC _ rex1;<nonce>;<json> ESC \`). Measured on a fresh 80×24 zsh: 1,727 bytes of snapshot, then a
+`resize` message, then clean VT. The reference is explicit that the snapshot is for emulators built
+on Ghostty.
+
+**Why it matters.** The design doc has each stream task "feed every received byte to rio-vt's
+`Processor`". Doing that would hand rio-vt 1.7 KB of foreign binary on the first read and garble the
+grid before any output arrived. This is the rio-vt/Ghostty divergence the doc logged as a gradual
+drift risk, except it bites on byte one.
+
+**What changed.** A pre-parser sits in front of rio-vt (`src/stream.rs`), splitting the stream into
+snapshot, Rex messages, and VT bytes. The snapshot is discarded and the grid is seeded from
+`com.superlogical.terminal.format` with `format: "vt"` instead — which promotes the design doc's
+fallback to the primary path and makes first attach and resync the same code. The snapshot has no
+announced length, so the boundary is the first APC sequence carrying the right channel nonce.
+
+## 2026-12-05 — The server's own API reference is the only real protocol spec
+
+**What we found.** The public docs at superlogical.com document the CLI and Lua layers and say
+nothing about the wire format. The server serves its own full reference, built from its own API, at
+`/llms.txt` (Markdown), `/llms.html`, and `/api/help` (JSON with JSON Schema per method). The same
+document is compiled into the `rex` binary as a Go template, so it can be read without a server
+running.
+
+**Why it matters.** The design doc treated the wire formats as the project's main unknown and gated
+UI work on a spike against a running server. Most of that was answerable from the shipped binary
+before a server existed, and the parts that weren't were small.
+
+**What changed.** The rendered reference is checked in at
+[rex-api-protocol.md](./rex-api-protocol.md) and regenerated with `chicxulub … spec`, so protocol
+questions never need a live server again. Note `/llms.txt` sits at the root, not under `/api` like
+every endpoint it documents.
+
+## 2026-12-05 — Revision negotiation makes a client version gate unnecessary
+
+**What we found.** The client sends `api_revision` and `api_min_revision` in its hello; the server
+picks the newest both speak, names it in the welcome, and translates every later message into that
+revision's shapes. Confirmed by accident: a build still claiming revision 17 against a revision-31
+server got `api_revision: 17` back and every call worked.
+
+**Why it matters.** The design doc's risk table plans to read `api_revision` from `server.version`
+at connect and "refuse unknown ranges with a clear message". That would refuse servers that would
+have worked, and it duplicates something the handshake already does properly.
+
+**What changed.** Pin the revision the client is written against and let the server adapt. The only
+failure worth handling is a 1008 close meaning no shared revision.
+
+## 2026-12-05 — Schemas can be wrong by omission, and the server won't tell you
+
+**What we found.** `block.event`'s `mouse` and `wheel` payloads appear in neither `/llms.txt` nor
+`block_creator.list`, which declares only server→client block events. Their fields are in the
+server's compiled types. Worse, every field is optional and the server ignores fields it doesn't
+know, so a bad *value* fails loudly (`unknown wheel delta mode`) while a misspelled *field* is a
+silent no-op.
+
+**Why it matters.** Input that silently does nothing is the hardest kind of bug to find in a
+terminal, where the obvious explanation is always "the program ignored it".
+
+**What changed.** Mouse and wheel payloads are written down in
+[protocol-findings.md](./protocol-findings.md), and the client should validate these payloads itself
+rather than trusting the server to reject a mistake.
+
+## 2026-12-05 — Probing a live server is how you recover an undocumented schema
+
+**What we found.** Sending a deliberately invalid enum value makes the server name the field and the
+constraint in its error (`decoding mouse event payload: unknown mouse action "nonsense"`). Sending
+an empty payload shows which fields are required. Together they recover a schema the docs omit.
+
+**Why it matters.** It's faster than reading the server's types, and it tests the server actually
+running rather than the one we read about.
+
+**What changed.** Nothing structural, but it's the first tool to reach for on the next undocumented
+shape.

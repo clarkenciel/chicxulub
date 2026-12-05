@@ -1,0 +1,13 @@
+//! A desktop Rex client. The server runs every shell, owns every PTY and keeps
+//! all scrollback; everything here exists to show it and to send input back.
+
+pub mod backend;
+pub mod control;
+pub mod data;
+pub mod http;
+pub mod keymap;
+pub mod proto;
+pub mod stream;
+pub mod terminal;
+pub mod transport;
+pub mod ui;

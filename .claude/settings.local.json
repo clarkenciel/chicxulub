@@ -1,0 +1,12 @@
+{
+  "sandbox": {
+    "enabled": false,
+    "filesystem": {
+      "allowRead": ["."],
+      "allowWrite": [".", "~/.cargo"]
+    },
+    "network": {
+      "allowAllUnixSockets": true
+    }
+  }
+}

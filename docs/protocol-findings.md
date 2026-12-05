@@ -1,0 +1,275 @@
+# Protocol findings
+
+Dec 5, 2026
+
+Answers to the open questions in the [design doc](./Rex%20terminal%20design%20doc.md).
+
+All of it is now **confirmed against a live rex 1.0.1 server** (API revision 31) by the Milestone 1
+spike, `chicxulub spike`. The full reference is in [rex-api-protocol.md](./rex-api-protocol.md),
+fetched from that server; the public docs at superlogical.com cover only the CLI and Lua layers and
+say nothing about the wire format.
+
+## Open question 1 — control connection framing
+
+**Settled.** A WebSocket at `GET /api/control`, subprotocol `rex.control.v1` (missing subprotocol is
+a 1002 close). Every message in both directions is one JSON object in one WebSocket **text**
+message; a binary message is a 1003 close. `permessage-deflate` without context takeover is offered
+and optional.
+
+The client sends a `hello` within 5 seconds or the server drops the connection with no close frame:
+
+```json
+{"type":"hello","api_revision":31,"client":{"kind":"app","name":"chicxulub","version":"0.1.0"}}
+```
+
+The server's first message is always a `welcome`:
+
+```json
+{"type":"welcome","protocol":"rex.control.v1","api_revision":31,"resumed":false,
+ "limits":{"max_message_bytes":1048576},
+ "client":{"id":"client:<uuid>","reconnect_token":"<token>"}}
+```
+
+Requests and responses:
+
+```json
+{"type":"request","id":"1","method":"session.view","payload":{"session_id":"session:<uuid>"}}
+{"type":"response","id":"1","seq":0,"payload":{...}}
+{"type":"response","id":"2","seq":0,"error":{"code":"not_found","message":"...","status":404}}
+```
+
+Four things differ from what the design doc assumed:
+
+- Arguments go in **`payload`**, not `args`. Block methods are the exception-shaped case: their own
+  arguments nest under `payload.args`, beside `payload.session_id` and `payload.block_id`.
+- `id` is a **non-empty string**, not a number. A number is a 1002 close, and so is reusing the
+  `id` of a request still in flight.
+- Events are **doubly wrapped**: `{"type":"event","seq":N,"payload":{"type":"<name>","payload":{...}}}`.
+  A session event arrives inside a `session_event` carrying `session_id`; a block event inside a
+  `block_event` inside that. A terminal's bell is three envelopes deep.
+- Reconnect is by **`reconnect_token`**, not by re-presenting a client ID. Each `welcome` mints a new
+  one and retires the old. On resume `seq` restarts at 1 and missed events are gone, so the client
+  must re-read state.
+
+`seq` works as the design doc guessed: a response's `seq` is the last event queued when the request
+started, so apply the result, drop events at or below it, then apply the rest. Revisions settle the
+rest — a `session_view_changed` at or below the held revision is already included.
+
+Error codes are a closed list of 13 (`bad_request`, `not_found`, `method_not_found`,
+`session_not_found`, `conflict`, `not_supported`, `refused`, `client_unavailable`, `too_large`,
+`revision_too_low`, `timeout`, `internal`), each with an HTTP-shaped `status`; branch on `code` and
+fall back to `status`.
+
+**Revision negotiation replaces the design doc's version gate.** The doc planned to read
+`api_revision` from `server.version` and refuse unknown ranges. Instead the client sends
+`api_revision` and `api_min_revision` in the hello, the server picks the newest both speak, names it
+in the welcome, and *translates every message* to that revision. Confirmed by accident: an early
+build claimed revision 17 against this revision-31 server and the welcome came back
+`api_revision: 17`, with every call working. So pin the revision we wrote against and the server
+adapts. Sharing no revision is a 1008 close.
+
+### Live values from this server
+
+| | |
+| --- | --- |
+| `api_revision` | 31 (supports 0–31) |
+| `limits.max_message_bytes` | 1,048,576 (1 MiB); every server allows at least 65,536 |
+| Keepalive | server pings every 120s, waits 60s, closes with 1001 after 3 misses |
+| Reconnect grace | 60s, for both the control connection and a data stream |
+| Data ticket lifetime | `expires_in_ms: 60000` |
+| Method / event count | 106 methods, 30 events |
+
+### Endpoints
+
+`/api/control` and `/api/data` are WebSockets. `GET /api/help` is every method as JSON with its
+JSON Schema. The API reference as Markdown is at **`/llms.txt`**, at the root — *not* under `/api`,
+unlike every endpoint the reference itself lists. `/llms.html` serves it as HTML.
+
+### `session.bootstrap` result shape
+
+Confirmed, since the design doc depends on it and the reference describes only its fields:
+
+```
+{ attach_all: { sessions: [{session_id, label}] },
+  client_id,
+  data_tickets: [{session_id, block_id, data_ref_id, subprotocol, ticket, expires_in_ms}],
+  selected_session: { session: {session_id, label},
+                      view: { session_id, label, revision, active_window_id,
+                              windows: [{ window_id, label, focused_block_id,
+                                          layers: [{ layer_id, kind, bounds,
+                                                     blocks: [{block_id, creator_name, flavor,
+                                                               host_id, label}],
+                                                     layout: {block_id, rect} }] }] } },
+  server_status: {...} }
+```
+
+`kind` is `tiled` or `floating`, and `bounds` and `rect` are `[x, y, w, h]` fractions — so the
+design doc's "no split arithmetic on the client" holds exactly.
+
+## Open question 2 — what `rex.data.terminal.v1` carries
+
+**Settled, and it is not raw VT bytes.** A WebSocket at `GET /api/data`, same subprotocol as the
+ticket, never compressed, all **binary** messages. Bytes flow server→client only; input goes over
+the control connection. The HELLO names no subprotocol — the WebSocket handshake does.
+
+Fixed-layout handshake frames, unsigned little-endian:
+
+| Message | Size | Layout |
+| --- | --- | --- |
+| HELLO | 17 | `0x01`, then the ticket's 16 bytes (the `ticket` field is 22 base64url chars, no padding) |
+| RESUME | 25 | `0x02`, the latest 16-byte reconnect token, then stream bytes received as u64 |
+| WELCOME | 32 | `0x81`, a 16-byte reconnect token, 3 zero bytes, resume grace in ms as u32, then a u64 channel nonce, never zero |
+| REJECT | 2 | `0x82`, then a reason byte (`0x01`–`0x07`) |
+
+A HELLO burns its ticket even when refused, so always get a fresh ticket from `data.connect`; never
+retry one. Reason `0x02` means this client already has a connection to that block's data source —
+the fix is a RESUME, not a retry. Resume counts must be byte-exact or the server ends the stream.
+
+**The stream's shape, and the problem in it.** After the WELCOME the stream is:
+
+1. a snapshot of the terminal **in Ghostty's snapshot format**,
+2. then everything the program writes,
+3. with Rex's own messages interleaved as APC sequences, `ESC _ rex1;<nonce>;<json> ESC \`, where
+   `<nonce>` is the WELCOME's channel nonce in decimal. The nonce exists so a client can tell a real
+   message from one a program printed; skip any whose nonce doesn't match.
+
+The APC messages carry `resize` (`cols`, `rows`, `cell_width_px`, `cell_height_px`, `owner`),
+`theme` (`foreground`/`background`/`cursor` as `RRGGBB`, `palette` entries as `index=RRGGBB`,
+`scheme`), and `child_exited` (`exit_code`, after which the stream stays open).
+
+Item 1 breaks the design doc's "feed every received byte to rio-vt's `Processor`". The snapshot is a
+Ghostty-internal format — the reference says so outright: "The snapshot format is meant for terminal
+emulators built on Ghostty. To read a terminal's screen as text instead, call
+`com.superlogical.terminal.format`." Feeding it to rio-vt would garble the grid.
+
+**Confirmed on a real stream.** A fresh zsh in an 80×24 terminal:
+
+```
+ghostty snapshot bytes: 1727
+rex message: Resize { cols: 80, rows: 24, cell_width_px: 8, cell_height_px: 16, owner: None }
+vt bytes for the emulator: 661     # starts 1b 5b 31 6d — ESC[1m, valid VT
+```
+
+The `resize` arrives immediately after the snapshot, as the reference says, so **the first
+well-nonced `rex1` sequence is the snapshot's end marker**. No `theme` followed, because this
+terminal used only built-in colours — the reference says `theme` comes "unless every color is built
+in", so a client must not wait for one.
+
+## Open question 3 — `mouse` and `wheel` payloads
+
+**Settled.** They go through `block.event`, whose `event` is `{type, payload}`. A client may send
+only `key`, `paste`, `mouse`, `wheel`, and `focus`; every other type is server-only and is rejected
+with `bad_request`. These shapes are not in `/llms.txt` or `block_creator.list` (which declares only
+server→client block events); they come from the server's compiled schemas, and the enums below were
+each confirmed by sending a bad value and reading the error.
+
+**`mouse`**
+
+| Field | Meaning |
+| --- | --- |
+| `action` | `press`, `release`, or `motion`. An unknown value fails with `unknown mouse action` |
+| `button` | `left`, `right`, `middle`, or an extra button spelled as a word from `four` to `eleven`. Usually unknown for motion |
+| `buttons` | The buttons held down *after* this event, each mapped to true. Motion with a button held is a drag. Null means none |
+| `x` | The column of the cell, counting from 0 at the block's left edge |
+| `y` | The row of the cell, counting from 0 at the block's top edge |
+| `pixel` | `{x, y}` from the block's top-left corner, or null when only the cell is known |
+
+**`wheel`**
+
+| Field | Meaning |
+| --- | --- |
+| `delta_x` | How far to scroll sideways, in `delta_mode` units. Positive scrolls right |
+| `delta_y` | How far to scroll up or down. Positive scrolls down |
+| `delta_mode` | The unit of the deltas: `pixel`, `line`, or `page`. An unknown value fails with `unknown wheel delta mode` |
+
+**`paste`** is `{"text": "..."}`. **`focus`** is `{"action": "in"}` or `{"action": "out"}`.
+
+Every field is optional: `block.event` with an empty `payload` succeeds, and the server ignores
+fields it doesn't know. So validation catches a bad *value* but never a missing or misspelled field
+— a typo in `delta_y` is silently a no-op, which is worth a client-side check.
+
+## Open question 4 — the full event list
+
+**Settled.** 30 events, all described in the reference's Event Reference.
+
+Server-wide: `client_call_requested`, `client_changed`, `client_joined`, `client_left`,
+`client_perform_requested`, `client_performed`, `client_prompt_ended`, `client_prompt_requested`,
+`client_script_events_dropped`, `event_dropped`, `hosts_changed`, `keymap_changed`,
+`session_created`, `session_destroyed`, `session_moved`, `tailscale_status_changed`.
+
+Per session (inside a `session_event`): `active_window_changed`, `block_closed`, `block_created`,
+`block_event`, `block_owner_changed`, `client_connected`, `client_connection_changed`,
+`client_disconnected`, `creator_changed`, `session_label_changed`, `session_view_changed`,
+`window_closed`, `window_created`, `window_label_changed`.
+
+Which ones a connection receives depends on how it attached. `session.bootstrap` counts as
+`attach_all` with the given `event_scope` plus an `attach` per session, and `block_event` needs
+either `event_scope: "all"` or a real `session.attach` on that session. The design doc's bootstrap
+asks for `event_scope: "session"`, which **excludes `block_event` for sessions it did not
+individually attach** — fine for v1, since it attaches the session it shows.
+
+## Open question 5 — Kitty graphics
+
+**Settled by construction, not worth v1 work.** The stream is "everything the terminal's program
+writes", with no framing that separates graphics from other output, so Kitty graphics sequences
+reach the client as ordinary VT bytes. Whether to *render* them is a rio-vt question, not a protocol
+one.
+
+## Consequences for the design
+
+1. **The terminal core needs a pre-parser in front of rio-vt.** It splits the stream into the
+   leading Ghostty snapshot, the Rex APC messages, and the VT bytes rio-vt should see. Implemented
+   in `src/stream.rs`. Plan: discard the snapshot, seed the grid from
+   `com.superlogical.terminal.format` with `format: "vt"` and the `extra_*` flags, then apply VT
+   bytes from the boundary on. This promotes the design doc's fallback ("if the stream does not
+   start with the current screen, seed from `format`") to the primary path, and makes the resync
+   action and the first attach the same code.
+2. **`resize` and `theme` arrive on the stream, not only as methods.** The client learns a block's
+   authoritative size and colours from the APC messages, which is how it follows a block it does not
+   own. Don't wait for a `theme`: it is absent when every colour is built in.
+3. **Reconnect is cheaper than the doc assumed.** A dropped data connection resumes byte-exactly
+   with a RESUME, needing no new ticket and no control connection, so a stream survives a control
+   reconnect independently. The doc's "automatic resync after a stream reconnect" is only needed
+   after a *refused* resume.
+4. **Ordered methods are a server-side list.** The doc has the control task serialise input through
+   one queue; the server already runs a named set of methods one at a time in arrival order and
+   everything else concurrently. `block.event` and `client.key` are in that set, and `block.method`
+   is not — matching the doc's note that a block method needing to follow earlier keys should go
+   through `client.action`.
+
+## Still to verify
+
+- [ ] Whether the server honours `XDG_CONFIG_HOME` for `init.lua`, so tests can load their own key
+      bindings and resume rules. (The spike's isolated server sets it, but nothing has loaded a
+      config through it yet.)
+- [ ] How the server compares peer credentials, which decides the container tier's UID mapping.
+      `server.status` reports `admission: peer_credentials` and `you: uid 1000 over unix`.
+- [ ] The Ghostty snapshot's internal framing, if the client ever needs to read it rather than
+      discard it.
+
+## The Rex integration table checks out
+
+Every method and event the design doc's Rex integration table names exists on this server, under
+`com.superlogical.terminal`:
+
+| Design doc feature | Confirmed |
+| --- | --- |
+| Program Status | `program_status`, plus `program_status_changed` and `program_status_removed` events |
+| Program Resume | `program_resume_records`, plus `program_resume_changed` |
+| Title and working directory | `title`, `pwd`, plus `title_changed`, `pwd_changed` |
+| Listening ports | `ports`, plus `ports_changed` |
+| Clipboard | `clipboard_read`, plus the `clipboard_written` event |
+| File drop and download | `upload_begin`, `download_begin` |
+| Size, colours, ownership | `resize`, `set_theme`, `size`, `format`, `write`, `modes`, `clear`, `reset` |
+
+The doc notes Lua prompts need "control API revision 17"; this server is at 31, so
+`client_prompt_requested` and `client.reply` are available.
+
+There are also methods and events the doc doesn't plan for, worth knowing before Milestone 4:
+`blob_read`, `input_mode`, `list_dir`, `process`, and the events `bell`, `desktop_notification`,
+`progress_report`, `selection_copied`, `url_clicked`, `process_changed`, `size_changed`.
+`desktop_notification` and `progress_report` in particular are things a desktop client would
+normally surface.
+
+Three other creators exist, each with one flavor: `com.superlogical.fs` (file transfer),
+`com.superlogical.tunnel` (`dial` and `listen`), and `com.superlogical.onboarding`.
