@@ -300,7 +300,14 @@ fn a_silent_terminal_is_named_after_its_foreground_program() {
         // binary, `name` is "coreutils" and only `argv0` says "sleep". Hence
         // the reference's rule — script, then argv0, then name.
         assert_eq!(running.label(), "sleep");
-        assert_eq!(info.label(), "sleep", "which is what the tab should say");
+        // The generated name is the program and its directory, as Rex's own
+        // clients put it.
+        let directory = running.cwd.rsplit('/').next().expect("a directory");
+        assert_eq!(
+            info.label(),
+            format!("sleep — {directory}"),
+            "which is what the tab should say"
+        );
     });
 }
 
@@ -335,9 +342,9 @@ fn terminals_in_other_windows_are_read_too() {
         .await;
         assert_eq!(app.blocks.len(), 1, "only the shown window has a grid");
         assert!(
-            app.info.values().all(|info| info.label() == "sleep"),
+            app.info.values().all(|info| info.label().starts_with("sleep —")),
             "every tab should be able to name its terminal: {:?}",
-            app.info.values().map(|info| info.label().to_owned()).collect::<Vec<_>>()
+            app.info.values().map(|info| info.label()).collect::<Vec<_>>()
         );
     });
 }

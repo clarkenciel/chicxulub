@@ -306,6 +306,22 @@ impl Window {
         }
     }
 
+    /// Whether this window's label is one the server generated rather than
+    /// one a person chose.
+    ///
+    /// A label is "a name a person chooses", as the reference puts it, and a
+    /// client must not talk over one. But a new window starts with a label
+    /// the *server* made — "Window " and the last eight characters of its ID
+    /// — which names nothing a person would recognise, so a client is free to
+    /// put something better in its place. If the server ever changes that
+    /// form this returns false and the client shows the server's label, which
+    /// is the safe way to be wrong.
+    pub fn has_generated_label(&self) -> bool {
+        let id = &self.window_id;
+        let tail = &id[id.len().saturating_sub(8)..];
+        self.label == format!("Window {tail}")
+    }
+
     /// The layer holding a block, whether or not it is drawn.
     pub fn layer_of(&self, block_id: &str) -> Option<&Layer> {
         self.layers
@@ -525,6 +541,40 @@ mod tests {
         // Draw an unknown kind as floating, and an unknown state as normal.
         assert_eq!(layer.kind, LayerKind::Floating);
         assert!(!layer.is_minimized());
+    }
+
+    #[test]
+    fn a_window_label_the_server_made_is_told_from_one_a_person_chose() {
+        let view = fixture();
+        // Both windows of the capture: one still has the label the server
+        // gave it, the other was renamed.
+        let generated = &view.windows[0];
+        assert_eq!(generated.label, "Window b80f9ead");
+        assert!(generated.window_id.ends_with("b80f9ead"));
+        assert!(generated.has_generated_label());
+
+        let chosen = &view.windows[1];
+        assert_eq!(chosen.label, "Second");
+        assert!(!chosen.has_generated_label(), "a name a person gave it");
+    }
+
+    #[test]
+    fn a_window_with_no_label_counts_as_unnamed_rather_than_generated() {
+        let mut view = fixture();
+        view.windows[0].label = String::new();
+        assert!(!view.windows[0].has_generated_label());
+    }
+
+    #[test]
+    fn every_terminal_is_listed_whether_or_not_it_is_drawn() {
+        let view = fixture();
+        // The capture zooms one block, so only two of the five are visible.
+        assert_eq!(view.visible_blocks().len(), 2);
+        assert_eq!(
+            view.terminals().len(),
+            5,
+            "both windows' blocks, drawn or not"
+        );
     }
 
     #[test]

@@ -15,6 +15,9 @@
 use serde::Deserialize;
 use serde_json::Value;
 
+/// Between the running program and its directory in a generated name.
+const SEPARATOR: &str = "—";
+
 /// Everything the client knows about one terminal block.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BlockInfo {
@@ -43,23 +46,30 @@ impl BlockInfo {
     /// `title` and `pwd` hold only what a *program* chose to report, and a
     /// shell without shell integration reports neither — so a client that
     /// trusted them alone would label every pane with nothing. The foreground
-    /// process is what the server knows regardless, and it is the useful
-    /// answer anyway: the command while one is running, and the directory
-    /// while the shell waits at its prompt.
-    pub fn label(&self) -> &str {
+    /// process is what the server knows regardless.
+    ///
+    /// Failing a title, the name is generated the way Rex's own clients
+    /// generate one: "the running program and its directory". A shell waiting
+    /// at its prompt is not running anything, so there the directory stands
+    /// alone rather than being prefixed with "zsh".
+    pub fn label(&self) -> String {
         if !self.title.is_empty() {
-            return &self.title;
-        }
-        if let Some(running) = self.running() {
-            return running.label();
+            return self.title.clone();
         }
         let directory = self.directory();
-        if !directory.is_empty() {
-            return directory;
+        match (self.running(), directory.is_empty()) {
+            (Some(running), false) => format!("{} {SEPARATOR} {directory}", running.label()),
+            (Some(running), true) => running.label().to_owned(),
+            (None, false) => directory.to_owned(),
+            // Nothing is running and nowhere is known: the shell's own name
+            // beats an empty tab.
+            (None, true) => self
+                .foreground
+                .as_ref()
+                .map(Process::label)
+                .unwrap_or_default()
+                .to_owned(),
         }
-        // Nothing is running and nowhere is known: the shell's own name beats
-        // an empty tab.
-        self.foreground.as_ref().map(Process::label).unwrap_or_default()
     }
 
     /// The command the terminal is running, if it is running one.
@@ -648,13 +658,14 @@ mod tests {
         assert!(info.running().is_none());
         assert_eq!(info.label(), "chicxulub");
 
-        // A command starts, and that is what the terminal is now.
+        // A command starts. Rex's own clients generate "the running program
+        // and its directory", and so do we.
         info.set_foreground(Some(&json!({
             "foreground": {"pid": 200, "name": "hx", "argv0": "hx",
                            "cwd": "/home/danny/dev/chicxulub"},
         })));
         assert_eq!(info.running().map(Process::label), Some("hx"));
-        assert_eq!(info.label(), "hx");
+        assert_eq!(info.label(), "hx — chicxulub");
 
         // And when it exits, the directory comes back.
         info.set_foreground(Some(&json!({

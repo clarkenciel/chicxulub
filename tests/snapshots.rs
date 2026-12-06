@@ -685,3 +685,25 @@ fn a_listening_port_is_shown_on_its_pane() {
         render.sketch()
     );
 }
+
+/// A label is "a name a person chooses", so a window someone named keeps its
+/// name even when the terminal behind it has something to say.
+#[test]
+fn a_window_label_a_person_chose_beats_the_terminals_name() {
+    let view = captured();
+    // The capture's second window was renamed "Second"; its first still has
+    // the label the server generated.
+    let renamed = &view.windows[1];
+    assert_eq!(renamed.label, "Second");
+    let block = renamed.focused_block_id.clone().expect("a focused block");
+
+    let mut info = chicxulub::blockinfo::BlockInfo::default();
+    info.set_title(Some(&serde_json::json!({"title": "cargo test"})));
+
+    let scene = painted(view.clone(), &[(LEFT, RED)]).info(&block, info);
+    let (_, _, (chosen, overridden)) = scene.act("tab-chosen-label", |ui| {
+        (ui.find("Second").is_ok(), ui.find("cargo test").is_ok())
+    });
+    assert!(chosen, "the name a person gave the window should stand");
+    assert!(!overridden, "the terminal should not talk over it");
+}

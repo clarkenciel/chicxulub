@@ -141,9 +141,8 @@ impl App {
     }
 
     fn block_label(&self, block_id: &str) -> Option<String> {
-        let info = self.info.get(block_id)?;
-        let label = info.label();
-        (!label.is_empty()).then(|| label.to_owned())
+        let label = self.info.get(block_id)?.label();
+        (!label.is_empty()).then_some(label)
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -299,14 +298,20 @@ impl App {
     /// A window tab: a dot for the loudest thing happening in it, then what
     /// to call it.
     ///
-    /// The focused terminal's own title comes first, because Rex labels a new
-    /// window after its ID — "Window b80f9ead" says nothing a person wants,
-    /// while "cargo test" does. A window that was given a name keeps it.
+    /// A name a person gave the window wins, because that is what a label is
+    /// for. Rex labels a *new* window after its own ID — "Window b80f9ead"
+    /// names nothing a person would recognise — so in that case the focused
+    /// terminal speaks for the window instead.
     fn tab_label(&self, window: &crate::session::Window) -> Element<'_, Message> {
-        let name = window
-            .focused_block_id
-            .as_deref()
-            .and_then(|block_id| self.block_label(block_id))
+        let chosen =
+            (!window.label.is_empty() && !window.has_generated_label()).then(|| window.label.clone());
+        let name = chosen
+            .or_else(|| {
+                window
+                    .focused_block_id
+                    .as_deref()
+                    .and_then(|block_id| self.block_label(block_id))
+            })
             .or_else(|| (!window.label.is_empty()).then(|| window.label.clone()))
             .unwrap_or_else(|| "window".to_owned());
 
@@ -683,7 +688,7 @@ fn draw_badges(frame: &mut Frame, info: &BlockInfo, width: f32, named: bool) {
     if named {
         let label = info.label();
         if !label.is_empty() {
-            chips.push((label.to_owned(), [0x22, 0x22, 0x2a], [0x8a, 0x8a, 0x96]));
+            chips.push((label, [0x22, 0x22, 0x2a], [0x8a, 0x8a, 0x96]));
         }
     }
     if chips.is_empty() {

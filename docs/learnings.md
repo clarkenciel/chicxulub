@@ -36,10 +36,25 @@ the terminal started, `foreground` is the shell at its prompt or the command it 
 none, and it isn't visible from the method list — `title` and `pwd` look like the obvious answer
 and quietly aren't.
 
+**Naming is the client's job, and Rex agrees.** The server computes no display name on purpose:
+`block.label` is the flavor (`"shell"` for every one of them), `window.label` is generated once at
+creation, and the reference defines a label as "a name a person *chooses* and can change". Rex's
+own Mac and iOS clients generate the name and even expose it as a setting — *Prefer generated
+titles*, "Show the running program and its directory instead of titles that shells set", with the
+action `client.setting.terminal.titles.prefer_generated`.
+
 **What changed.** `src/blockinfo.rs` keeps both processes and names a terminal in this order: a
-title a program set, else the command running in it, else its directory, else the shell's own name.
-"The command running in it" is a foreground process whose pid differs from the child's — a shell at
-its prompt *is* its own foreground process, and "chicxulub" says more there than "zsh" does.
+title a program set, else the running program and its directory the way Rex words it ("hx —
+chicxulub"), else the directory alone, else the shell's own name. "The command running in it" is a
+foreground process whose pid differs from the child's — a shell at its prompt *is* its own
+foreground process, and "chicxulub" says more there than "zsh — chicxulub" would.
+
+**A generated label can be told from a chosen one.** The first cut named every tab after its
+terminal, which talks over a window someone renamed with `session.set_window_label`. A new window's
+label is exactly `"Window "` plus the last eight characters of its ID, so
+`Window::has_generated_label` recognises the server's own handiwork and nothing else; a chosen name
+wins, and if the server ever changes that form the method returns false and the client shows the
+label, which is the safe way to be wrong.
 
 **Name a process by `argv0`, not by `name`.** The reference says to use "the first of script,
 argv0, and name that is present", and on NixOS the reason is plain: `sleep` resolves through a
