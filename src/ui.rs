@@ -2,7 +2,7 @@
 
 use crate::backend::{self, Command, Shared};
 use crate::keymap::{self, KeyAction};
-use crate::session::{Pane, SessionView};
+use crate::session::{Pane, SessionSummary, SessionView};
 use crate::terminal::{Rgb, Screen};
 use iced::keyboard::key::Physical;
 use iced::keyboard::{Key, Modifiers};
@@ -24,6 +24,8 @@ const CELL_WIDTH_RATIO: f32 = 0.6;
 const CELL_HEIGHT_RATIO: f32 = 1.3;
 /// Height of the tab strip, which the panes sit below.
 const TAB_BAR_HEIGHT: f32 = 32.0;
+/// Height of the session strip above the window tabs.
+const SESSION_BAR_HEIGHT: f32 = 28.0;
 
 pub fn run(endpoint: String) -> iced::Result {
     iced::application(move || App::new(endpoint.clone()), App::update, App::view)
@@ -44,6 +46,8 @@ struct App {
     endpoint: String,
     commands: Option<mpsc::UnboundedSender<Command>>,
     view: Option<Arc<SessionView>>,
+    sessions: Vec<SessionSummary>,
+    current_session: String,
     blocks: HashMap<String, BlockView>,
     status: String,
     /// The area the panes are drawn in, in pixels.
@@ -70,6 +74,7 @@ enum Message {
     WindowResized(Size),
     FocusBlock(String),
     FocusWindow(String),
+    SelectSession(String),
     Pasted(Option<String>),
 }
 
@@ -79,6 +84,8 @@ impl App {
             endpoint,
             commands: None,
             view: None,
+            sessions: Vec::new(),
+            current_session: String::new(),
             blocks: HashMap::new(),
             status: "connecting…".to_owned(),
             canvas: Size::new(0.0, 0.0),
@@ -97,6 +104,10 @@ impl App {
         match message {
             Message::Backend(backend::Event::Ready { commands }) => {
                 self.commands = Some(commands);
+            }
+            Message::Backend(backend::Event::Sessions { sessions, current }) => {
+                self.sessions = sessions;
+                self.current_session = current;
             }
             Message::Backend(backend::Event::View(view)) => {
                 self.status = String::new();
@@ -150,11 +161,17 @@ impl App {
                 self.send(Command::Key(event));
             }
             Message::WindowResized(size) => {
-                self.canvas = Size::new(size.width, (size.height - TAB_BAR_HEIGHT).max(0.0));
+                self.canvas = Size::new(
+                    size.width,
+                    (size.height - TAB_BAR_HEIGHT - SESSION_BAR_HEIGHT).max(0.0),
+                );
                 self.push_sizes();
             }
             Message::FocusBlock(block_id) => self.send(Command::FocusBlock(block_id)),
             Message::FocusWindow(window_id) => self.send(Command::FocusWindow(window_id)),
+            Message::SelectSession(session_id) => {
+                self.send(Command::SelectSession(session_id));
+            }
             Message::Pasted(Some(text)) if !text.is_empty() => {
                 self.send(Command::Paste(text));
             }
@@ -189,6 +206,21 @@ impl App {
             _ => text(self.status.clone()).size(13).into(),
         };
 
+        // The session strip: which session is shown, and the others to switch
+        // to. Without it an empty session looks like a broken client.
+        let mut strip: iced::widget::Row<'_, Message> = row![].spacing(4).padding(4);
+        for session in &self.sessions {
+            let active = session.session_id == self.current_session;
+            strip = strip.push(
+                button(text(session.name()).size(12))
+                    .style(if active { button::primary } else { button::text })
+                    .on_press(Message::SelectSession(session.session_id.clone())),
+            );
+        }
+        let sessions = scrollable(strip).direction(scrollable::Direction::Horizontal(
+            scrollable::Scrollbar::new().width(0).scroller_width(0),
+        ));
+
         let panes = Canvas::new(SessionCanvas {
             view: self.view.as_deref(),
             blocks: &self.blocks,
@@ -198,6 +230,7 @@ impl App {
         .height(Length::Fill);
 
         column![
+            iced::widget::container(sessions).height(Length::Fixed(SESSION_BAR_HEIGHT)),
             iced::widget::container(tabs).height(Length::Fixed(TAB_BAR_HEIGHT)),
             panes
         ]

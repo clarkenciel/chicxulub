@@ -545,4 +545,38 @@ mod tests {
         assert!(layer.blocks.is_empty());
         assert!(layer.layout.is_none());
     }
+
+    #[test]
+    fn a_session_shows_its_label_or_a_short_id() {
+        let labelled =
+            SessionSummary { session_id: "session:01a2-xyz".into(), label: "work".into() };
+        assert_eq!(labelled.name(), "work");
+
+        // A session need not have a label.
+        let bare = SessionSummary {
+            session_id: "session:01a24969-8edf-772a".into(),
+            label: String::new(),
+        };
+        assert_eq!(bare.name(), "session 01a24969");
+    }
+}
+
+/// One of the server's sessions, as `session.list` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct SessionSummary {
+    pub session_id: String,
+    #[serde(default)]
+    pub label: String,
+}
+
+impl SessionSummary {
+    /// What to show for this session. Falls back to a short form of its ID,
+    /// since a session need not have a label.
+    pub fn name(&self) -> String {
+        if !self.label.is_empty() {
+            return self.label.clone();
+        }
+        let id = self.session_id.strip_prefix("session:").unwrap_or(&self.session_id);
+        format!("session {}", &id[..id.len().min(8)])
+    }
 }

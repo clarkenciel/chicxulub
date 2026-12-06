@@ -29,6 +29,8 @@ struct Harness {
     commands: Option<tokio_mpsc::UnboundedSender<Command>>,
     view: Option<Arc<SessionView>>,
     blocks: HashSet<String>,
+    sessions: Vec<chicxulub::session::SessionSummary>,
+    current: String,
     grids: Vec<(String, Arc<chicxulub::backend::Shared>)>,
 }
 
@@ -39,6 +41,8 @@ impl Harness {
             commands: None,
             view: None,
             blocks: HashSet::new(),
+            sessions: Vec::new(),
+            current: String::new(),
             grids: Vec::new(),
         }
     }
@@ -70,6 +74,10 @@ impl Harness {
             Ok(Some(Event::BlockGone { block_id })) => {
                 self.blocks.remove(&block_id);
                 self.grids.retain(|(id, _)| *id != block_id);
+            }
+            Ok(Some(Event::Sessions { sessions, current })) => {
+                self.sessions = sessions;
+                self.current = current;
             }
             Ok(Some(Event::Redraw { .. })) => {}
             Ok(Some(Event::Failed(error))) => {
@@ -278,5 +286,70 @@ fn every_pane_that_is_already_there_gets_its_content() {
         let grids = app.grids();
         assert_eq!(grids.len(), 3);
         println!("three grids, each with its own content");
+    });
+}
+
+/// The client can be told to show a different session, and follows it fully:
+/// new view, new streams, and the old session's streams stopped.
+#[test]
+#[ignore = "needs a rex binary; run with --ignored"]
+fn the_client_can_switch_between_sessions() {
+    let Some(server) = TestServer::start() else {
+        panic!("no rex binary: set $REX_BIN or put rex on PATH");
+    };
+
+    let hold = "sleep 900";
+    let mut ids = Vec::new();
+    for name in ["alpha", "beta"] {
+        let created = server.rex(&[
+            "new", name, "--json", "--", "sh", "-c", &format!("echo in-{name}; {hold}"),
+        ]);
+        let created: Value = serde_json::from_str(&created).expect("session.create");
+        ids.push(created["session_id"].as_str().expect("session_id").to_owned());
+    }
+
+    let runtime = tokio::runtime::Runtime::new().expect("a tokio runtime");
+    runtime.block_on(async {
+        let (output, events) = mpsc::channel::<Event>(256);
+        let endpoint = server.endpoint.clone();
+        tokio::spawn(async move { backend::run(endpoint, output).await });
+        let mut app = Harness::new(events);
+
+        // Both sessions are offered, and one of them is being shown.
+        app.wait_until("the session list", |app| {
+            app.sessions.len() == 2 && !app.current.is_empty() && app.blocks.len() == 1
+        })
+        .await;
+        assert!(app.sessions.iter().any(|s| s.label == "alpha"));
+        assert!(app.sessions.iter().any(|s| s.label == "beta"));
+
+        let showing = app.current.clone();
+        let other = ids
+            .iter()
+            .find(|id| **id != showing)
+            .expect("the other session")
+            .clone();
+        let before = app.blocks.iter().next().cloned().expect("a block");
+
+        // Switch, the way clicking the session strip does.
+        app.commands
+            .as_ref()
+            .expect("the command sender")
+            .send(Command::SelectSession(other.clone()))
+            .expect("send");
+
+        app.wait_until("the other session", |app| {
+            app.current == other
+                && app.view().session_id == other
+                && app.panes().len() == 1
+                && !app.blocks.contains(&before)
+                && app.blocks.len() == 1
+        })
+        .await;
+
+        // The pane we switched to is a different terminal, with its own grid.
+        let now = app.blocks.iter().next().cloned().expect("a block");
+        assert_ne!(now, before, "a different block is shown");
+        println!("switched sessions, and the old session's stream stopped");
     });
 }

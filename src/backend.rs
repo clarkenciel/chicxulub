@@ -8,7 +8,7 @@ use crate::control::{ControlClient, ControlConnection};
 use crate::data::DataConnection;
 use crate::keymap::KeyEvent;
 use crate::proto::{self, ClientInfo, EventMessage};
-use crate::session::SessionView;
+use crate::session::{SessionSummary, SessionView};
 use crate::stream::{RexMessage, TerminalItem, TerminalStream};
 use crate::terminal::{Palette, Terminal};
 use crate::transport::{Transport, UnixTransport};
@@ -34,6 +34,8 @@ pub enum Command {
     FocusWindow(String),
     /// A pane's new size. Applied once this client owns the block.
     Resize { block_id: String, cols: u16, rows: u16, cell_width_px: u32, cell_height_px: u32 },
+    /// Show a different session.
+    SelectSession(String),
 }
 
 /// What the backend tells the UI.
@@ -43,6 +45,8 @@ pub enum Event {
     Ready { commands: mpsc::UnboundedSender<Command> },
     /// The session's structure, whenever it changes.
     View(Arc<SessionView>),
+    /// Every session on the server, and which one is being shown.
+    Sessions { sessions: Vec<SessionSummary>, current: String },
     /// A block that is now drawn, and the grid to read it from.
     Block { block_id: String, shared: Arc<Shared> },
     /// A block that is no longer drawn. Its grid can be dropped.
@@ -141,6 +145,7 @@ async fn serve(endpoint: String, output: &mut Output) -> Result<()> {
     };
 
     state.apply_view(output).await?;
+    state.send_sessions(output).await;
 
     loop {
         tokio::select! {
@@ -150,7 +155,7 @@ async fn serve(endpoint: String, output: &mut Output) -> Result<()> {
             }
             command = commands.recv() => {
                 let Some(command) = command else { break };
-                state.on_command(command).await;
+                state.on_command(command, output).await;
             }
         }
     }
@@ -322,11 +327,32 @@ struct Backend {
 
 impl Backend {
     async fn on_server_event(&mut self, event: EventMessage, output: &mut Output) -> Result<()> {
+        // Events about the set of sessions, rather than about one session.
+        if matches!(
+            event.payload.name.as_str(),
+            "session_created" | "session_destroyed" | "session_moved"
+        ) {
+            let gone = event.payload.name == "session_destroyed"
+                && names_session(event.payload.payload.as_ref(), &self.session_id);
+            if gone {
+                self.leave_destroyed_session(output).await?;
+            }
+            self.send_sessions(output).await;
+            return Ok(());
+        }
+
         let Some(session_event) = event.payload.as_session_event() else {
             return Ok(());
         };
         if session_event.session_id != self.session_id {
+            // Another session's label changed, so the switcher needs it.
+            if session_event.event.name == "session_label_changed" {
+                self.send_sessions(output).await;
+            }
             return Ok(());
+        }
+        if session_event.event.name == "session_label_changed" {
+            self.send_sessions(output).await;
         }
 
         // Every structural change is followed by `session_view_changed`, so
@@ -345,6 +371,73 @@ impl Backend {
             }
         }
         Ok(())
+    }
+
+    /// Tells the UI every session on the server, and which one it is showing.
+    async fn send_sessions(&self, output: &mut Output) {
+        let sessions = match self.control.call("session.list", json!({})).await {
+            Ok(reply) => reply
+                .payload
+                .get("sessions")
+                .cloned()
+                .and_then(|sessions| {
+                    serde_json::from_value::<Vec<SessionSummary>>(sessions).ok()
+                })
+                .unwrap_or_default(),
+            Err(error) => {
+                eprintln!("chicxulub: listing sessions: {error:#}");
+                return;
+            }
+        };
+        let _ = output
+            .send(Event::Sessions { sessions, current: self.session_id.clone() })
+            .await;
+    }
+
+    /// Shows a different session, starting its streams and stopping the old
+    /// ones. An empty session gets a window, so switching never lands on a
+    /// blank screen.
+    async fn select_session(&mut self, session_id: &str, output: &mut Output) -> Result<()> {
+        if session_id == self.session_id {
+            return Ok(());
+        }
+        let mut view = attach_session(&self.control, session_id).await?;
+        if view.windows.is_empty() {
+            view = add_window(&self.control, view).await?;
+        }
+
+        self.session_id = view.session_id.clone();
+        self.revision = view.revision;
+        self.view = Arc::new(view);
+        // Tickets were issued for the session we are leaving.
+        self.tickets.clear();
+        self.apply_view(output).await
+    }
+
+    /// The session we were showing is gone, so move to another one.
+    async fn leave_destroyed_session(&mut self, output: &mut Output) -> Result<()> {
+        let listed = self.control.call("session.list", json!({})).await?.payload;
+        let others: Vec<SessionSummary> = listed
+            .get("sessions")
+            .cloned()
+            .and_then(|sessions| serde_json::from_value(sessions).ok())
+            .unwrap_or_default();
+
+        for session in others {
+            if session.session_id != self.session_id
+                && self.select_session(&session.session_id, output).await.is_ok()
+            {
+                return Ok(());
+            }
+        }
+
+        // Nothing left: make one, as we would on an empty server.
+        let view = create_session(&self.control).await?;
+        self.session_id = view.session_id.clone();
+        self.revision = view.revision;
+        self.view = Arc::new(view);
+        self.tickets.clear();
+        self.apply_view(output).await
     }
 
     async fn refresh_view(&mut self, output: &mut Output) -> Result<()> {
@@ -539,7 +632,7 @@ impl Backend {
             .ok_or_else(|| anyhow!("data.connect returned no ticket"))
     }
 
-    async fn on_command(&mut self, command: Command) {
+    async fn on_command(&mut self, command: Command, output: &mut Output) {
         let focused = self
             .view
             .active_window()
@@ -590,6 +683,14 @@ impl Backend {
                 )
                 .await
                 .map(|_| ()),
+
+            Command::SelectSession(session_id) => {
+                let result = self.select_session(&session_id, output).await;
+                if result.is_ok() {
+                    self.send_sessions(output).await;
+                }
+                result
+            }
 
             Command::Resize { block_id, cols, rows, cell_width_px, cell_height_px } => {
                 // Resize our own grid at once so the view doesn't lag; the
@@ -720,6 +821,17 @@ fn parse_hex(text: &str) -> Option<[u8; 3]> {
     Some([channel(0..2)?, channel(2..4)?, channel(4..6)?])
 }
 
+/// Whether an event's payload names this session, in either shape the server
+/// uses: a bare `session_id`, or a `session` object holding one.
+fn names_session(payload: Option<&Value>, session_id: &str) -> bool {
+    let Some(payload) = payload else { return false };
+    let direct = payload.get("session_id").and_then(Value::as_str);
+    let nested = payload
+        .get("session")
+        .and_then(|session| session.get("session_id"))
+        .and_then(Value::as_str);
+    direct == Some(session_id) || nested == Some(session_id)
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -772,4 +884,16 @@ mod tests {
     fn a_bootstrap_without_tickets_is_fine() {
         assert!(bootstrap_tickets(&json!({})).is_empty());
     }
+
+    #[test]
+    fn an_event_payload_naming_our_session_is_recognised() {
+        let direct = json!({ "session_id": "session:a" });
+        let nested = json!({ "session": { "session_id": "session:a", "label": "x" } });
+        assert!(names_session(Some(&direct), "session:a"));
+        assert!(names_session(Some(&nested), "session:a"));
+        assert!(!names_session(Some(&direct), "session:b"));
+        assert!(!names_session(Some(&json!({})), "session:a"));
+        assert!(!names_session(None, "session:a"));
+    }
 }
+

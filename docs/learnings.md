@@ -40,6 +40,12 @@ window in the one it has rather than creating another session; and only a server
 at all gets a fresh one. `tests/startup.rs` builds the exact state — two sessions, one emptied —
 and checks the client lands on the one with a window and creates nothing.
 
+**And the UI now says which session it is showing.** A client that shows one of several things has
+to name the one it picked: without that, landing on the wrong session is indistinguishable from the
+client being broken. `src/ui.rs` has a session strip above the window tabs, with the current
+session highlighted and the rest a click away — the same shape Rex for macOS uses, where a session
+is a group of windows and windows are its tabs.
+
 **Also.** An empty session's view omits `windows` rather than sending null, which `#[serde(default)]`
 already handled — but the reference documents these arrays as "array of objects or null", and serde
 rejects an explicit null even with a default. They now go through a deserializer that treats null
