@@ -296,6 +296,7 @@ impl Render {
     /// the file after the renderer, so the file is written to a directory of
     /// its own and then found there.
     fn capture(snapshot: &iced_test::simulator::Snapshot, name: &str) -> Self {
+        claim(name);
         let dir = output_dir();
         std::fs::create_dir_all(&dir).expect("making the snapshot directory");
 
@@ -566,6 +567,25 @@ pub fn assert_filled(render: &Render, bounds: Rectangle, rgb: Rgb, what: &str) {
 // Files
 // ---------------------------------------------------------------------------
 
+/// Takes a render's name, and refuses to let two tests share one.
+///
+/// A name is a file, and tests run at the same time: two renders with one name
+/// clear and write the same file, and whichever reads first gets half a PNG.
+/// That showed up as an unrelated test failing with `UnexpectedEof`, which
+/// says nothing about the real mistake, so the mistake is caught here instead.
+fn claim(name: &str) {
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+
+    static TAKEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let taken = TAKEN.get_or_init(Mutex::default);
+    let fresh = taken
+        .lock()
+        .expect("the snapshot names")
+        .insert(name.to_owned());
+    assert!(fresh, "two renders are both called {name:?}: give one another name");
+}
+
 /// Where every render is written. Under `target`, so it is never committed and
 /// always the newest run.
 fn output_dir() -> PathBuf {
@@ -684,5 +704,28 @@ impl Wired {
             sent.push(command);
         }
         sent
+    }
+}
+
+impl Wired {
+    /// A key that types nothing, such as an arrow or Page Up.
+    pub fn press_named(
+        &mut self,
+        physical: iced::keyboard::key::Code,
+        named: iced::keyboard::key::Named,
+        mods: iced::keyboard::Modifiers,
+    ) {
+        self.scene.send_message(Message::KeyPressed {
+            physical: iced::keyboard::key::Physical::Code(physical),
+            key: iced::keyboard::Key::Named(named),
+            modifiers: mods,
+            text: None,
+            repeat: false,
+        });
+    }
+
+    /// Draws what the UI shows now.
+    pub fn render(&self, name: &str) -> Render {
+        self.scene.render(name)
     }
 }

@@ -50,6 +50,11 @@ pane above, undisturbed.
 after the content and vanished anyway, because a renderer paints a layer's quads first and the
 pane's own background then covered them. They are four rectangles in the frame now, drawn last.
 
+**And a snapshot's name is a file, so two tests must not share one.** Two tests both rendered
+`badge-error`; they run at the same time, each clears and writes that file, and the one that read
+first got half a PNG — which surfaced as `UnexpectedEof` in whichever test lost the race, saying
+nothing about the real mistake. The harness now claims each name and fails loudly on a second use.
+
 ## 2026-12-06 — Seeding from `format` leaves a seam, and the order decides which way it fails
 
 **What we found.** A test that printed one line and then slept attached to a permanently blank

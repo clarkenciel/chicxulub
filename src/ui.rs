@@ -8,7 +8,7 @@ use crate::panes::{Panes, color, state_color};
 use crate::prompt::{Answer, Kind, Prompt};
 use crate::proto::DeltaMode;
 use crate::session::{SessionSummary, SessionView};
-use crate::terminal::Screen;
+use crate::terminal::{Screen, Terminal};
 use iced::keyboard::key::{Named, Physical};
 use iced::keyboard::{Key, Modifiers};
 use iced::mouse::ScrollDelta;
@@ -414,12 +414,15 @@ impl App {
     /// something only the client can read. Everything else is a session
     /// method, which the backend sends in order with the keys around it.
     fn act(&mut self, action: Action) -> Task<Message> {
-        let Some(block_id) = self.focused_block().map(str::to_owned) else {
-            return Task::none();
-        };
         match action {
             Action::Paste => return iced::clipboard::read().map(Message::Pasted),
-            Action::Scroll(scroll) => self.scroll(&block_id, scroll),
+            // Scrolling needs a pane to scroll; a session with none is
+            // nothing to do here, while opening a tab still is.
+            Action::Scroll(scroll) => {
+                if let Some(block_id) = self.focused_block().map(str::to_owned) {
+                    self.scroll(&block_id, scroll);
+                }
+            }
             // Not ours: the backend turns it into session methods.
             other => self.send(Command::Act(other)),
         }
@@ -440,18 +443,24 @@ impl App {
             // direction `scroll_by` calls positive.
             Scroll::Lines(count) => self.scroll_by(block_id, -count * cell_h),
             Scroll::Pages(count) => self.scroll_by(block_id, -count * rows * cell_h),
-            Scroll::Top => self.scroll_by(block_id, f32::MAX / 2.0),
-            Scroll::Bottom => self.scroll_to_bottom(block_id),
+            // These land on a whole line, so the sub-row offset goes.
+            Scroll::Top => self.jump(block_id, |terminal| terminal.scroll_to(usize::MAX)),
+            Scroll::Bottom => self.jump(block_id, Terminal::scroll_to_bottom),
             Scroll::Prompt { forward } => {
-                let Some(block) = self.blocks.get_mut(block_id) else { return };
-                let Ok(mut terminal) = block.shared.terminal.lock() else { return };
-                terminal.scroll_to_prompt(forward);
-                let screen = terminal.screen();
-                drop(terminal);
-                block.screen = screen;
-                self.scroll.remove(block_id);
+                self.jump(block_id, |terminal| terminal.scroll_to_prompt(forward));
             }
         }
+    }
+
+    /// Moves a block's view by whole lines, and redraws what it shows.
+    fn jump(&mut self, block_id: &str, moved: impl FnOnce(&mut Terminal)) {
+        let Some(block) = self.blocks.get_mut(block_id) else { return };
+        let Ok(mut terminal) = block.shared.terminal.lock() else { return };
+        moved(&mut terminal);
+        let screen = terminal.screen();
+        drop(terminal);
+        block.screen = screen;
+        self.scroll.remove(block_id);
     }
 
     pub fn view(&self) -> Element<'_, Message> {

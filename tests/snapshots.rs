@@ -556,7 +556,7 @@ fn each_state_has_its_own_badge_colour() {
                 "block:top",
                 reporting(state, serde_json::json!({"app": "cargo"})),
             )
-            .render(&format!("badge-{state}"));
+            .render(&format!("badge-state-{state}"));
 
         assert!(
             render.contains(corner, badge),
@@ -1041,5 +1041,46 @@ fn a_key_typed_into_a_prompt_does_not_reach_the_terminal() {
     assert!(
         wired.drain().is_empty(),
         "a key belongs to the question while it is open"
+    );
+}
+
+/// A key bound to a scroll action moves this client's own view of the
+/// scrollback, and asks the server for nothing at all.
+#[test]
+fn a_scroll_binding_moves_the_view_without_telling_the_server() {
+    use iced::keyboard::Modifiers;
+    use iced::keyboard::key::{Code, Named};
+
+    let (scene, bounds, _) = scrollable_pane(60);
+    let mut wired = snapshot::Wired::new(scene);
+    wired.keymap(serde_json::json!([
+        {"keys": ["shift+pageup"], "action": "client.scroll.page_up"},
+        {"keys": ["shift+pagedown"], "action": "client.scroll.page_down"},
+    ]));
+
+    let live = wired.render("scroll-binding-live");
+    let was_first = row_color(&live, bounds, 0);
+
+    wired.press_named(Code::PageUp, Named::PageUp, Modifiers::SHIFT);
+    assert!(
+        wired.drain().is_empty(),
+        "scrolling is the client's own: the server hears nothing about it"
+    );
+
+    let back = wired.render("scroll-binding-back");
+    let now_first = row_color(&back, bounds, 0);
+    assert!(
+        !snapshot::near(now_first, was_first, snapshot::TOLERANCE),
+        "a page up should have moved the view{}",
+        back.sketch()
+    );
+
+    // And back down again, to exactly where it was.
+    wired.press_named(Code::PageDown, Named::PageDown, Modifiers::SHIFT);
+    let down = wired.render("scroll-binding-down");
+    assert!(
+        snapshot::near(row_color(&down, bounds, 0), was_first, snapshot::TOLERANCE),
+        "a page down should have brought it back{}",
+        down.sketch()
     );
 }
