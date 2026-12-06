@@ -64,6 +64,9 @@ pub struct App {
     /// apart from `blocks` because it can arrive before or after the grid.
     info: HashMap<String, Arc<BlockInfo>>,
     status: String,
+    /// Whether the client is following the server right now. A reconnect
+    /// leaves everything on screen as stale as the moment it dropped.
+    connected: bool,
     /// How far a fractional scroll has pushed each block's grid down, in
     /// pixels, from 0 up to one cell. The whole-line part of the scroll lives
     /// in the block's own grid, which is what pins it as output arrives.
@@ -115,6 +118,7 @@ impl App {
             blocks: HashMap::new(),
             info: HashMap::new(),
             status: "connecting…".to_owned(),
+            connected: false,
             scroll: HashMap::new(),
             canvas: Size::new(0.0, 0.0),
             reported: HashMap::new(),
@@ -207,6 +211,13 @@ impl App {
                 return iced::clipboard::write(text);
             }
             Message::Backend(backend::Event::Clipboard(_)) => {}
+            Message::Backend(backend::Event::Status(status)) => {
+                // A reconnect leaves every grid as stale as the moment the
+                // connection dropped, so say so rather than show it as if it
+                // were live.
+                self.status = status.message().unwrap_or_default();
+                self.connected = status == backend::Status::Online;
+            }
             Message::Backend(backend::Event::Failed(error)) => {
                 self.status = error;
             }
@@ -290,6 +301,23 @@ impl App {
         let sessions = scrollable(strip).direction(scrollable::Direction::Horizontal(
             scrollable::Scrollbar::new().width(0).scroller_width(0),
         ));
+        // While the client isn't following the server, everything below is as
+        // stale as the moment the connection dropped. A pane can't say that
+        // about itself, so the strip does.
+        let sessions: Element<_> = if self.connected || self.status.is_empty() {
+            sessions.into()
+        } else {
+            row![
+                sessions,
+                text(self.status.clone())
+                    .size(12)
+                    .color(color(state_color(State::Blocked)))
+            ]
+            .spacing(8)
+            .padding([0, 6])
+            .align_y(iced::Alignment::Center)
+            .into()
+        };
 
         let panes = Panes {
             view: self.view.as_deref(),

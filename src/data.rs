@@ -73,6 +73,49 @@ impl std::fmt::Display for RejectReason {
     }
 }
 
+// So a caller can branch on the reason with `downcast_ref`, rather than on the
+// text of a message.
+impl std::error::Error for RejectReason {}
+
+/// Why a data connection stopped, and what to do about it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StreamEnd {
+    /// The stream is over: status 1000, or a clean end of connection.
+    Finished,
+    /// Status 4000. The block closed; don't reconnect.
+    BlockClosed,
+    /// Status 1013, or a refused resume. A resume won't do: get a new ticket
+    /// and read the screen again, because output may have been lost.
+    StartOver(String),
+    /// Anything else, a dropped connection included. The server keeps the
+    /// stream for its resume grace, so continue it with a RESUME.
+    Interrupted(String),
+}
+
+impl StreamEnd {
+    /// Whether this is the stream ending for good.
+    pub fn is_final(&self) -> bool {
+        matches!(self, Self::Finished | Self::BlockClosed)
+    }
+}
+
+impl std::fmt::Display for StreamEnd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Finished => write!(f, "the stream ended"),
+            Self::BlockClosed => write!(f, "the block closed"),
+            Self::StartOver(why) | Self::Interrupted(why) => write!(f, "{why}"),
+        }
+    }
+}
+
+/// A piece of a stream, or the end of it.
+#[derive(Debug)]
+pub enum StreamItem {
+    Bytes(Vec<u8>),
+    End(StreamEnd),
+}
+
 /// The server's answer to a HELLO or a RESUME.
 #[derive(Debug, Clone, Copy)]
 pub struct DataWelcome {
@@ -132,7 +175,7 @@ pub fn parse_handshake(frame: &[u8]) -> Result<DataWelcome> {
             if frame.len() < REJECT_LEN {
                 bail!("REJECT is {} bytes, expected {REJECT_LEN}", frame.len());
             }
-            Err(anyhow!("{}", RejectReason(frame[1])))
+            Err(anyhow::Error::new(RejectReason(frame[1])))
         }
         Some(tag) => bail!("unknown handshake tag 0x{tag:02x}"),
         None => bail!("empty handshake message"),
@@ -217,35 +260,70 @@ impl DataConnection {
         self.received
     }
 
-    /// The next piece of the stream. Where one message ends and the next begins
-    /// has no meaning, so join them in order. `None` once the stream ends.
-    pub async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+    /// The next piece of the stream, or why it stopped.
+    ///
+    /// Where one message ends and the next begins has no meaning, so join the
+    /// pieces in order. The close status says whether the stream can be
+    /// continued: see [`StreamEnd`].
+    pub async fn next_item(&mut self) -> StreamItem {
         loop {
             let Some(message) = self.socket.next().await else {
-                return Ok(None);
+                // No close frame: the connection dropped, and the server
+                // keeps the stream waiting for a resume.
+                return StreamItem::End(StreamEnd::Interrupted(
+                    "the data connection dropped".to_owned(),
+                ));
             };
-            match message.context("reading the data stream")? {
+            let message = match message {
+                Ok(message) => message,
+                Err(error) => {
+                    return StreamItem::End(StreamEnd::Interrupted(format!(
+                        "reading the data stream: {error}"
+                    )));
+                }
+            };
+            match message {
                 Message::Binary(bytes) => {
                     self.received += bytes.len() as u64;
-                    return Ok(Some(bytes.to_vec()));
+                    return StreamItem::Bytes(bytes.to_vec());
                 }
-                Message::Ping(_) => self.socket.flush().await?,
+                Message::Ping(_) => {
+                    if let Err(error) = self.socket.flush().await {
+                        return StreamItem::End(StreamEnd::Interrupted(format!(
+                            "answering a ping: {error}"
+                        )));
+                    }
+                }
                 Message::Close(frame) => {
-                    return match frame {
-                        // 1000 means the stream ended.
-                        Some(frame) if u16::from(frame.code) == 1000 => Ok(None),
-                        Some(frame) => Err(anyhow!(
-                            "data connection closed: {} ({})",
-                            frame.reason,
-                            frame.code
-                        )),
-                        None => Ok(None),
+                    let Some(frame) = frame else {
+                        return StreamItem::End(StreamEnd::Finished);
                     };
+                    let code = u16::from(frame.code);
+                    let why = format!("data connection closed: {} ({code})", frame.reason);
+                    return StreamItem::End(match code {
+                        1000 => StreamEnd::Finished,
+                        // The block closed. Nothing to come back to.
+                        4000 => StreamEnd::BlockClosed,
+                        // More output piled up than the server could keep, so
+                        // a resume would leave a hole in the screen.
+                        1013 => StreamEnd::StartOver(why),
+                        _ => StreamEnd::Interrupted(why),
+                    });
                 }
                 // The server ignores anything we send after the WELCOME, and
                 // sends only binary messages itself.
                 _ => continue,
             }
+        }
+    }
+
+    /// The next piece of the stream, with every end treated alike. For the
+    /// spike, which only dumps bytes.
+    pub async fn next_chunk(&mut self) -> Result<Option<Vec<u8>>> {
+        match self.next_item().await {
+            StreamItem::Bytes(bytes) => Ok(Some(bytes)),
+            StreamItem::End(end) if end.is_final() => Ok(None),
+            StreamItem::End(end) => Err(anyhow!("{end}")),
         }
     }
 }

@@ -14,8 +14,11 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::http::HeaderValue;
 
-pub trait IoStream: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> IoStream for T {}
+// `Sync` as well as `Send`: a stream task holds its `DataConnection` across
+// awaits, so `&DataConnection` has to be `Send`, which needs the stream inside
+// it to be `Sync`.
+pub trait IoStream: AsyncRead + AsyncWrite + Unpin + Send + Sync {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send + Sync> IoStream for T {}
 
 pub type BoxedStream = Box<dyn IoStream>;
 pub type Socket = WebSocketStream<BoxedStream>;

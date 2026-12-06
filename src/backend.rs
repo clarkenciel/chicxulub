@@ -6,7 +6,9 @@
 
 use crate::blockinfo::BlockInfo;
 use crate::control::{ControlClient, ControlConnection};
-use crate::data::DataConnection;
+use crate::data::{
+    self, DataConnection, RejectReason, StreamEnd, StreamItem,
+};
 use crate::keymap::KeyEvent;
 use crate::proto::{
     self, BlockEvent, ClientBlockEvent, ClientInfo, DeltaMode, EventMessage, Wheel,
@@ -15,7 +17,7 @@ use crate::session::{SessionSummary, SessionView};
 use crate::stream::{RexMessage, TerminalItem, TerminalStream};
 use crate::terminal::{Palette, Terminal};
 use crate::transport::{Transport, UnixTransport};
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result, anyhow, bail};
 use futures_util::SinkExt;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -30,6 +32,13 @@ const SEED_MAX_BYTES: u64 = 256 * 1024;
 /// As much of one clipboard copy as the client will read back. A program can
 /// copy far more than belongs on a clipboard, and the read is in parts.
 const CLIPBOARD_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// How long to wait at most between attempts to reach the server again.
+const RECONNECT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// How many times to try to continue a dropped stream before starting it over.
+/// The server holds a stream for 60 seconds, so there is room to be patient.
+const RESUME_ATTEMPTS: u32 = 4;
 
 /// What the UI asks the server to do.
 #[derive(Debug, Clone)]
@@ -46,6 +55,8 @@ pub enum Command {
     Resize { block_id: String, cols: u16, rows: u16, cell_width_px: u32, cell_height_px: u32 },
     /// Show a different session.
     SelectSession(String),
+    /// Rebuild a block's grid from the server's own screen.
+    Resync(String),
 }
 
 /// What the backend tells the UI.
@@ -69,7 +80,35 @@ pub enum Event {
     /// Text a program copied with OSC 52. The server may be on another
     /// machine, so only the client can reach the user's clipboard.
     Clipboard(String),
+    /// What the connection to the server is doing.
+    Status(Status),
     Failed(String),
+}
+
+/// What the connection to the server is doing.
+///
+/// A client that quietly stops following the server looks exactly like a
+/// client whose terminals have gone quiet, so this is shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Status {
+    Connecting,
+    Online,
+    /// The connection dropped and is being made again. Everything on screen is
+    /// as stale as the moment it dropped.
+    Reconnecting { attempt: u32, reason: String },
+}
+
+impl Status {
+    /// What to show a person, or nothing at all while everything is well.
+    pub fn message(&self) -> Option<String> {
+        match self {
+            Self::Online => None,
+            Self::Connecting => Some("connecting…".to_owned()),
+            Self::Reconnecting { attempt, reason } => {
+                Some(format!("reconnecting (attempt {attempt}): {reason}"))
+            }
+        }
+    }
 }
 
 /// One block's grid: written by its stream task, read by the UI.
@@ -108,23 +147,88 @@ type Output = iced::futures::channel::mpsc::Sender<Event>;
 
 /// Connects, attaches to a session, and serves the UI until it stops.
 ///
-/// Failures are reported as [`Event::Failed`] rather than returned, because
-/// this runs as an iced subscription with nowhere to hand an error.
+/// A dropped control connection is reconnected rather than reported: the
+/// server keeps a client for 60 seconds, with its sessions attached and its
+/// blocks owned, so a laptop waking up should find its terminals where it left
+/// them. Reconnecting presents the `reconnect_token` from the last welcome,
+/// which continues the same client; events that happened meanwhile are gone,
+/// so every reconnect reads the state again.
 pub async fn run(endpoint: String, mut output: Output) {
-    if let Err(error) = serve(endpoint, &mut output).await {
-        let _ = output.send(Event::Failed(format!("{error:#}"))).await;
+    let transport: Arc<dyn Transport> = match UnixTransport::new(&endpoint) {
+        Ok(transport) => Arc::new(transport),
+        Err(error) => {
+            let _ = output.send(Event::Failed(format!("{error:#}"))).await;
+            return;
+        }
+    };
+
+    // The UI keeps this sender for the whole run, across every reconnect, so
+    // it is made once and handed over once.
+    let (command_tx, mut commands) = mpsc::unbounded_channel::<Command>();
+    if output.send(Event::Ready { commands: command_tx }).await.is_err() {
+        return;
+    }
+
+    let mut token: Option<String> = None;
+    let mut attempt = 0u32;
+
+    loop {
+        let _ = output.send(Event::Status(Status::Connecting)).await;
+        let outcome = serve(
+            Arc::clone(&transport),
+            &mut commands,
+            &mut token,
+            &mut output,
+        )
+        .await;
+
+        match outcome {
+            // The UI went away, so there is nothing left to serve.
+            Ok(()) => return,
+            Err(error) => {
+                let reason = format!("{error:#}");
+                attempt += 1;
+                let wait = backoff(attempt);
+                let sent = output
+                    .send(Event::Status(Status::Reconnecting { attempt, reason }))
+                    .await;
+                if sent.is_err() {
+                    return;
+                }
+                tokio::time::sleep(wait).await;
+            }
+        }
+        // Keys typed while the connection was down are stale: sending them on
+        // reconnect would type them into a terminal minutes later.
+        while commands.try_recv().is_ok() {}
     }
 }
 
-async fn serve(endpoint: String, output: &mut Output) -> Result<()> {
-    let transport: Arc<dyn Transport> = Arc::new(UnixTransport::new(&endpoint)?);
+/// How long to wait before the next attempt. Doubles up to
+/// [`RECONNECT_WAIT_MAX`], so a server that is down is polled gently while a
+/// connection that dropped is retried at once.
+fn backoff(attempt: u32) -> std::time::Duration {
+    let millis = 250u64
+        .saturating_mul(1 << attempt.min(6))
+        .min(RECONNECT_WAIT_MAX.as_millis() as u64);
+    std::time::Duration::from_millis(millis)
+}
 
+async fn serve(
+    transport: Arc<dyn Transport>,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+    token: &mut Option<String>,
+    output: &mut Output,
+) -> Result<()> {
     let connection = ControlConnection::open(
         transport.as_ref(),
         ClientInfo::app("chicxulub", env!("CARGO_PKG_VERSION")),
-        None,
+        token.take(),
     )
     .await?;
+    // Each welcome mints a new token and retires the old one, so the one to
+    // keep is always the newest.
+    *token = connection.welcome().client.reconnect_token.clone();
     let (control, mut events) = connection.spawn();
 
     let bootstrap = control
@@ -144,12 +248,6 @@ async fn serve(endpoint: String, output: &mut Output) -> Result<()> {
 
     let view = open_session(&control, &bootstrap).await?;
 
-    let (command_tx, mut commands) = mpsc::unbounded_channel::<Command>();
-    output
-        .send(Event::Ready { commands: command_tx })
-        .await
-        .map_err(|_| anyhow!("the UI stopped listening"))?;
-
     let mut state = Backend {
         transport,
         control,
@@ -165,20 +263,25 @@ async fn serve(endpoint: String, output: &mut Output) -> Result<()> {
 
     state.apply_view(output).await?;
     state.send_sessions(output).await;
+    let _ = output.send(Event::Status(Status::Online)).await;
 
     loop {
         tokio::select! {
             event = events.recv() => {
-                let Some(event) = event else { break };
+                // The control task has stopped, which means the connection
+                // went: reconnect rather than give up.
+                let Some(event) = event else {
+                    bail!("the control connection closed");
+                };
                 state.on_server_event(event, output).await?;
             }
             command = commands.recv() => {
-                let Some(command) = command else { break };
+                // The UI dropped its sender, so the window has closed.
+                let Some(command) = command else { return Ok(()) };
                 state.on_command(command, output).await;
             }
         }
     }
-    Ok(())
 }
 
 /// Picks a session to show, and makes sure it has something in it.
@@ -781,79 +884,56 @@ impl Backend {
         }
     }
 
-    /// Seeds a grid and starts reading its stream.
+    /// Opens a block's stream, seeds its grid, and starts reading.
     async fn start_stream(&mut self, block_id: &str, output: Output) -> Result<Stream> {
-        // The stream's own opening snapshot is in Ghostty's format, which
-        // rio-vt can't read, so the grid is seeded from `format` instead.
-        let mut terminal = Terminal::new(80, 24);
-        let seed = self
-            .control
-            .call_block(
-                "com.superlogical.terminal.format",
-                &self.session_id,
-                block_id,
-                json!({
-                    "format": "vt",
-                    "extra_cursor": true,
-                    "extra_modes": true,
-                    "extra_palette": true,
-                    "extra_scrolling_region": true,
-                    "extra_style": true,
-                    "extra_tabstops": true,
-                    "max_bytes": SEED_MAX_BYTES,
-                }),
-            )
-            .await
-            .context("reading the screen to seed the grid")?
-            .payload;
-        if let Some(content) = seed.get("content").and_then(Value::as_str) {
-            terminal.feed(content.as_bytes());
-        }
-
-        let ticket = match self.tickets.remove(block_id) {
-            Some(ticket) => ticket,
-            None => self.connect_ticket(block_id).await?,
-        };
-
-        let data = DataConnection::open(
+        // Bootstrap already issued a ticket for every visible terminal, which
+        // saves a `data.connect` round trip.
+        let ticket = self.tickets.remove(block_id);
+        let attached = attach_stream(
             self.transport.as_ref(),
-            proto::TERMINAL_SUBPROTOCOL,
-            &ticket,
+            &self.control,
+            &self.session_id,
+            block_id,
+            ticket,
         )
-        .await
-        .context("opening the terminal's data stream")?;
+        .await?;
+
+        let mut terminal = Terminal::new(80, 24);
+        let Attached { data, splitter, seed, pending, state } = attached;
+        apply_state(&mut terminal, &state);
+        terminal.feed(&seed);
+        terminal.feed(&pending);
 
         let shared = Arc::new(Shared::new(terminal));
-        let task = tokio::spawn(stream_task(
+        let task = tokio::spawn(stream_task(StreamTask {
+            transport: Arc::clone(&self.transport),
+            control: self.control.clone(),
+            session_id: self.session_id.clone(),
+            block_id: block_id.to_owned(),
+            shared: Arc::clone(&shared),
             data,
-            block_id.to_owned(),
-            Arc::clone(&shared),
+            splitter,
             output,
-        ));
+        }));
         Ok(Stream { shared, task })
     }
 
-    /// A fresh single-use ticket. Tickets work once and expire.
-    async fn connect_ticket(&self, block_id: &str) -> Result<String> {
-        let reply = self
-            .control
-            .call(
-                "data.connect",
-                json!({
-                    "session_id": self.session_id,
-                    "block_id": block_id,
-                    "data_ref_id": "terminal",
-                    "subprotocol": proto::TERMINAL_SUBPROTOCOL,
-                }),
-            )
-            .await
-            .context("asking for a data ticket")?
-            .payload;
-        reply
-            .get("ticket")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
-            .ok_or_else(|| anyhow!("data.connect returned no ticket"))
+    /// Rebuilds a block's grid from the server's own screen.
+    ///
+    /// The client's rio-vt grid and the server's Ghostty terminal can read the
+    /// same bytes differently, and a stream that had to start over has a hole
+    /// in it. Either way this is the way back to the truth.
+    async fn resync(&mut self, block_id: &str) -> Result<()> {
+        let bytes = seed_bytes(&self.control, &self.session_id, block_id).await?;
+        let Some(stream) = self.streams.get(block_id) else {
+            return Ok(());
+        };
+        let Ok(mut terminal) = stream.shared.terminal.lock() else {
+            bail!("the block's grid is poisoned");
+        };
+        terminal.reset();
+        terminal.feed(&bytes);
+        Ok(())
     }
 
     async fn on_command(&mut self, command: Command, output: &mut Output) {
@@ -912,6 +992,16 @@ impl Backend {
                 result
             }
 
+            Command::Resync(block_id) => {
+                let result = self.resync(&block_id).await;
+                if result.is_ok() {
+                    // The grid changed without a byte arriving on the stream,
+                    // so nothing else will ask for a redraw.
+                    let _ = output.send(Event::Redraw { block_id }).await;
+                }
+                result
+            }
+
             Command::Resize { block_id, cols, rows, cell_width_px, cell_height_px } => {
                 // Resize our own grid at once so the view doesn't lag; the
                 // server confirms with a `resize` on the block's stream.
@@ -953,31 +1043,344 @@ impl Drop for Backend {
     }
 }
 
-/// Reads one block's stream, keeps its grid current, and nudges the UI.
-async fn stream_task(
-    mut data: DataConnection,
+/// The server's own screen, as the escape sequences that redraw it.
+///
+/// This is both the first thing a grid gets and the way back when it drifts:
+/// a `rex.data.terminal.v1` stream opens with a snapshot in Ghostty's format,
+/// which rio-vt cannot read, so the screen comes from here instead. That makes
+/// first attach and resync the same code.
+async fn seed_bytes(
+    control: &ControlClient,
+    session_id: &str,
+    block_id: &str,
+) -> Result<Vec<u8>> {
+    let seed = control
+        .call_block(
+            "com.superlogical.terminal.format",
+            session_id,
+            block_id,
+            json!({
+                "format": "vt",
+                "extra_cursor": true,
+                "extra_modes": true,
+                "extra_palette": true,
+                "extra_scrolling_region": true,
+                "extra_style": true,
+                "extra_tabstops": true,
+                "max_bytes": SEED_MAX_BYTES,
+            }),
+        )
+        .await
+        .context("reading the screen to seed the grid")?
+        .payload;
+    Ok(seed
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .as_bytes()
+        .to_vec())
+}
+
+/// A stream that is open, with the screen to start its grid from.
+struct Attached {
+    data: DataConnection,
+    /// Already past the stream's opening snapshot, so it must be kept: a
+    /// resumed connection carries on mid-sequence.
+    splitter: TerminalStream,
+    /// The server's screen, as escape sequences.
+    seed: Vec<u8>,
+    /// What the stream sent while the screen was being read, to apply on top
+    /// of it.
+    pending: Vec<u8>,
+    /// What the stream said about the terminal itself while the screen was
+    /// being read: its size, and its colours.
+    state: Vec<RexMessage>,
+}
+
+/// Opens a block's stream and reads the screen to start its grid from.
+///
+/// There is a seam here, and it is worth spelling out. A stream opens with a
+/// snapshot in Ghostty's format, which rio-vt cannot read, so the screen has
+/// to come from `com.superlogical.terminal.format` instead — two separate
+/// reads of the same terminal, with output flowing between them.
+///
+/// Reading the screen *first* and then opening the stream loses everything the
+/// program prints in between: those bytes are in the snapshot that gets
+/// discarded and nowhere else, and the screen stays wrong until something
+/// redraws it. So the stream is opened first and the screen read after, and
+/// whatever the stream sends meanwhile is kept and applied **on top of** the
+/// screen. The server answers the call and forwards the terminal's output
+/// independently, so output in that window may be in the screen already, or
+/// not, or both — and a line printed twice is a better failure than a line
+/// that never appears at all.
+///
+/// What the stream says about the terminal rather than about its output — a
+/// `resize`, a `theme` — is kept too, because the screen's escape sequences
+/// don't carry it.
+async fn attach_stream(
+    transport: &dyn Transport,
+    control: &ControlClient,
+    session_id: &str,
+    block_id: &str,
+    ticket: Option<String>,
+) -> Result<Attached> {
+    let mut data = open_stream(transport, control, session_id, block_id, ticket).await?;
+    let mut splitter = TerminalStream::new(data.channel_nonce());
+    let mut state = Vec::new();
+    let mut pending = Vec::new();
+
+    let reading = seed_bytes(control, session_id, block_id);
+    tokio::pin!(reading);
+
+    let seed = loop {
+        tokio::select! {
+            // Biased, so a reply that is already there wins over more output.
+            biased;
+            reply = &mut reading => break reply?,
+            item = data.next_item() => match item {
+                StreamItem::Bytes(chunk) => {
+                    for item in splitter.feed(&chunk) {
+                        match item {
+                            // Ghostty's format, which rio-vt can't read.
+                            TerminalItem::SnapshotChunk(_) => {}
+                            TerminalItem::Vt(bytes) => pending.extend_from_slice(&bytes),
+                            TerminalItem::Rex(message) => state.push(message),
+                        }
+                    }
+                }
+                StreamItem::End(end) => bail!("the stream ended as it opened: {end}"),
+            },
+        }
+    };
+
+    if std::env::var("CHICXULUB_TRACE").as_deref() == Ok("1") {
+        eprintln!(
+            "trace attach {block_id}: seed {} bytes, {} pending, state {state:?}",
+            seed.len(),
+            pending.len(),
+        );
+    }
+    Ok(Attached { data, splitter, seed, pending, state })
+}
+
+/// Applies what a stream said about a terminal itself: its size, its colours.
+fn apply_state(terminal: &mut Terminal, state: &[RexMessage]) {
+    for message in state {
+        match message {
+            RexMessage::Resize(resize) => {
+                terminal.resize(resize.cols as usize, resize.rows as usize);
+            }
+            RexMessage::Theme(theme) => {
+                let mut palette = *terminal.palette();
+                apply_theme(&mut palette, theme);
+                terminal.set_palette(palette);
+            }
+            RexMessage::ChildExited(_) | RexMessage::Unknown => {}
+        }
+    }
+}
+
+/// Opens a block's terminal stream, with `ticket` if one is already in hand.
+///
+/// A HELLO uses up its ticket even when refused, so a fresh one is asked for
+/// every time rather than retried. The one refusal worth handling is
+/// "already connected": this client's own earlier connection to the block has
+/// not been noticed as gone yet, which a moment's wait settles.
+async fn open_stream(
+    transport: &dyn Transport,
+    control: &ControlClient,
+    session_id: &str,
+    block_id: &str,
+    mut ticket: Option<String>,
+) -> Result<DataConnection> {
+    for attempt in 0..3 {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        }
+        let ticket = match ticket.take() {
+            Some(ticket) => ticket,
+            None => connect_ticket(control, session_id, block_id).await?,
+        };
+        match DataConnection::open(transport, proto::TERMINAL_SUBPROTOCOL, &ticket).await {
+            Ok(data) => return Ok(data),
+            Err(error) => {
+                let retry = error
+                    .downcast_ref::<RejectReason>()
+                    .is_some_and(|reason| reason.resume_instead());
+                if !retry {
+                    return Err(error.context("opening the terminal's data stream"));
+                }
+            }
+        }
+    }
+    bail!("{block_id} already has a data connection that hasn't closed yet")
+}
+
+/// A fresh single-use ticket. Tickets work once and expire after a minute.
+async fn connect_ticket(
+    control: &ControlClient,
+    session_id: &str,
+    block_id: &str,
+) -> Result<String> {
+    let reply = control
+        .call(
+            "data.connect",
+            json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "data_ref_id": "terminal",
+                "subprotocol": proto::TERMINAL_SUBPROTOCOL,
+            }),
+        )
+        .await
+        .context("asking for a data ticket")?
+        .payload;
+    reply
+        .get("ticket")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("data.connect returned no ticket"))
+}
+
+/// Everything one block's stream task needs to keep its grid current, and to
+/// get itself back when its connection drops.
+struct StreamTask {
+    transport: Arc<dyn Transport>,
+    control: ControlClient,
+    session_id: String,
     block_id: String,
     shared: Arc<Shared>,
-    mut output: Output,
-) {
-    let mut splitter = TerminalStream::new(data.channel_nonce());
+    data: DataConnection,
+    /// Kept across a resume, which continues the stream mid-sequence, and
+    /// replaced when a stream starts over with a new snapshot and nonce.
+    splitter: TerminalStream,
+    output: Output,
+}
+
+/// Reads one block's stream until it ends for good, continuing it across
+/// dropped connections.
+///
+/// A dropped data connection is resumed byte-exactly with a RESUME, which
+/// needs no ticket and no control connection, so a stream survives a control
+/// reconnect on its own. Only a refused resume costs anything: then the stream
+/// starts again with a new ticket and the grid is rebuilt from the server's
+/// screen, because output was lost in between.
+async fn stream_task(mut task: StreamTask) {
+    loop {
+        let end = pump(&mut task).await;
+        if end.is_final() {
+            return;
+        }
+
+        let resumable = matches!(end, StreamEnd::Interrupted(_));
+        let token = task.data.welcome().reconnect_token;
+        let received = task.data.received();
+
+        if resumable && resume(&mut task, token, received).await {
+            continue;
+        }
+
+        // Start over: a new ticket, a new snapshot, and the screen read
+        // again, because the stream has a hole in it.
+        match attach_stream(
+            task.transport.as_ref(),
+            &task.control,
+            &task.session_id,
+            &task.block_id,
+            None,
+        )
+        .await
+        {
+            Ok(attached) => {
+                let Attached { data, splitter, seed, pending, state } = attached;
+                task.data = data;
+                task.splitter = splitter;
+                {
+                    // The lock is never held across an await.
+                    let Ok(mut terminal) = task.shared.terminal.lock() else { return };
+                    terminal.reset();
+                    apply_state(&mut terminal, &state);
+                    terminal.feed(&seed);
+                    terminal.feed(&pending);
+                }
+                mark_dirty(&task.shared, &task.block_id, &mut task.output).await;
+            }
+            Err(error) => {
+                report(&task.block_id, &format!("{end}: {error:#}"));
+                return;
+            }
+        }
+    }
+}
+
+/// Tells the UI a block's grid changed, if it isn't already about to redraw.
+///
+/// One redraw in flight at a time, so a busy program can't outrun the UI or
+/// make a stream task wait on it.
+async fn mark_dirty(shared: &Shared, block_id: &str, output: &mut Output) {
+    if !shared.dirty.swap(true, Ordering::AcqRel) {
+        let _ = output.send(Event::Redraw { block_id: block_id.to_owned() }).await;
+    }
+}
+
+/// Tries to continue a stream where it left off, within the server's resume
+/// grace. Returns whether it worked.
+async fn resume(task: &mut StreamTask, token: [u8; data::TOKEN_LEN], received: u64) -> bool {
+    for attempt in 0..RESUME_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(
+                500u64.saturating_mul(1 << attempt),
+            ))
+            .await;
+        }
+        match DataConnection::resume(
+            task.transport.as_ref(),
+            proto::TERMINAL_SUBPROTOCOL,
+            token,
+            received,
+        )
+        .await
+        {
+            Ok(data) => {
+                task.data = data;
+                return true;
+            }
+            // A resume the server won't take is not worth retrying: the count
+            // is wrong, or the stream is already gone.
+            Err(error) if error.downcast_ref::<RejectReason>().is_some() => return false,
+            // A connection that can't even be opened may just be a server
+            // still coming back up.
+            Err(_) => continue,
+        }
+    }
+    false
+}
+
+/// A stream that can't be got back is not worth an error on screen.
+///
+/// The usual reason is that the control connection went too, which the
+/// reconnect loop handles by starting every stream again; saying so in the UI
+/// would only put a message there that is about to be wrong.
+fn report(block_id: &str, what: &str) {
+    eprintln!("chicxulub: {block_id}: {what}");
+}
+
+/// Applies one connection's worth of stream to a grid, and says why it ended.
+async fn pump(task: &mut StreamTask) -> StreamEnd {
+    let StreamTask { data, block_id, shared, splitter, output, .. } = task;
 
     loop {
-        let chunk = match data.next_chunk().await {
-            Ok(Some(chunk)) => chunk,
-            Ok(None) => break,
-            Err(error) => {
-                let _ = output
-                    .send(Event::Failed(format!("{block_id}: {error:#}")))
-                    .await;
-                break;
-            }
+        let chunk = match data.next_item().await {
+            StreamItem::Bytes(chunk) => chunk,
+            StreamItem::End(end) => return end,
         };
 
-        let mut changed = false;
-        {
+        let changed = {
             // Held only to apply bytes: never across an await.
-            let Ok(mut terminal) = shared.terminal.lock() else { break };
+            let Ok(mut terminal) = shared.terminal.lock() else {
+                return StreamEnd::StartOver("the block's grid is poisoned".to_owned());
+            };
+            let mut changed = false;
             for item in splitter.feed(&chunk) {
                 match item {
                     // Ghostty's format, which rio-vt can't read.
@@ -986,27 +1389,17 @@ async fn stream_task(
                         terminal.feed(&bytes);
                         changed = true;
                     }
-                    TerminalItem::Rex(RexMessage::Resize(resize)) => {
-                        terminal.resize(resize.cols as usize, resize.rows as usize);
+                    TerminalItem::Rex(message) => {
+                        apply_state(&mut terminal, std::slice::from_ref(&message));
                         changed = true;
                     }
-                    TerminalItem::Rex(RexMessage::Theme(theme)) => {
-                        let mut palette = *terminal.palette();
-                        apply_theme(&mut palette, &theme);
-                        terminal.set_palette(palette);
-                        changed = true;
-                    }
-                    // The program ended, but the stream stays open.
-                    TerminalItem::Rex(RexMessage::ChildExited(_)) => {}
-                    TerminalItem::Rex(RexMessage::Unknown) => {}
                 }
             }
-        }
+            changed
+        };
 
-        // One redraw in flight at a time, so a busy program can't outrun the
-        // UI or make this task wait on it.
-        if changed && !shared.dirty.swap(true, Ordering::AcqRel) {
-            let _ = output.send(Event::Redraw { block_id: block_id.clone() }).await;
+        if changed {
+            mark_dirty(shared, block_id, output).await;
         }
     }
 }
