@@ -74,6 +74,39 @@ pub struct Request {
     pub payload: Value,
 }
 
+/// The `event` of a `block.event` call.
+///
+/// A client may send only `key`, `paste`, `mouse`, `wheel` and `focus`; every
+/// other type is the server's own and is refused. These are types rather than
+/// hand-written JSON on purpose: `block.event` ignores a field it doesn't
+/// know, so a misspelled field name is a silent no-op, while a bad *value*
+/// fails loudly. Writing each name once, in a struct, is what rules the first
+/// kind of mistake out.
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "type", content = "payload", rename_all = "snake_case")]
+pub enum ClientBlockEvent {
+    Paste { text: String },
+    Wheel(Wheel),
+}
+
+/// A wheel turn. `delta_y` positive scrolls down and `delta_x` positive
+/// scrolls right.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct Wheel {
+    pub delta_x: f32,
+    pub delta_y: f32,
+    /// The unit the deltas are in.
+    pub delta_mode: DeltaMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeltaMode {
+    Pixel,
+    Line,
+    Page,
+}
+
 /// A message from the server. An unrecognised `type` is skipped rather than
 /// treated as an error, because a newer server may add one.
 #[derive(Debug, Deserialize)]

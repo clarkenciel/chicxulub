@@ -8,7 +8,9 @@ use crate::blockinfo::BlockInfo;
 use crate::control::{ControlClient, ControlConnection};
 use crate::data::DataConnection;
 use crate::keymap::KeyEvent;
-use crate::proto::{self, BlockEvent, ClientInfo, EventMessage};
+use crate::proto::{
+    self, BlockEvent, ClientBlockEvent, ClientInfo, DeltaMode, EventMessage, Wheel,
+};
 use crate::session::{SessionSummary, SessionView};
 use crate::stream::{RexMessage, TerminalItem, TerminalStream};
 use crate::terminal::{Palette, Terminal};
@@ -35,6 +37,9 @@ pub enum Command {
     /// A key for the focused block.
     Key(KeyEvent),
     Paste(String),
+    /// The wheel, for a program holding the alternate screen. Scrollback is
+    /// the client's own business and never comes through here.
+    Wheel { block_id: String, delta_x: f32, delta_y: f32, delta_mode: DeltaMode },
     FocusBlock(String),
     FocusWindow(String),
     /// A pane's new size. Applied once this client owns the block.
@@ -539,6 +544,24 @@ impl Backend {
             .await;
     }
 
+    /// Sends one input event to a block: a paste, a wheel turn, the mouse.
+    ///
+    /// `block.event` runs in order with `client.key`, so these keep their
+    /// place among the keys typed around them.
+    async fn block_event(&self, block_id: &str, event: ClientBlockEvent) -> Result<()> {
+        self.control
+            .call(
+                "block.event",
+                json!({
+                    "session_id": self.session_id,
+                    "block_id": block_id,
+                    "event": event,
+                }),
+            )
+            .await
+            .map(|_| ())
+    }
+
     /// One `com.superlogical.terminal` method on a block, with no arguments.
     async fn block_call(&self, method: &str, block_id: &str) -> Result<Value> {
         Ok(self
@@ -852,20 +875,16 @@ impl Backend {
             }
 
             Command::Paste(text) => match focused {
-                Some(block_id) => self
-                    .control
-                    .call(
-                        "block.event",
-                        json!({
-                            "session_id": self.session_id,
-                            "block_id": block_id,
-                            "event": { "type": "paste", "payload": { "text": text } },
-                        }),
-                    )
-                    .await
-                    .map(|_| ()),
+                Some(block_id) => {
+                    self.block_event(&block_id, ClientBlockEvent::Paste { text }).await
+                }
                 None => Ok(()),
             },
+
+            Command::Wheel { block_id, delta_x, delta_y, delta_mode } => {
+                let wheel = Wheel { delta_x, delta_y, delta_mode };
+                self.block_event(&block_id, ClientBlockEvent::Wheel(wheel)).await
+            }
 
             Command::FocusBlock(block_id) => self
                 .control

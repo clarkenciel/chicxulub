@@ -3,15 +3,15 @@
 use crate::backend::{self, Command, Shared};
 use crate::blockinfo::{BlockInfo, State};
 use crate::keymap::{self, KeyAction};
-use crate::session::{Pane, SessionSummary, SessionView};
-use crate::terminal::{Rgb, Screen};
+use crate::panes::{Panes, color, state_color};
+use crate::proto::DeltaMode;
+use crate::session::{SessionSummary, SessionView};
+use crate::terminal::Screen;
 use iced::keyboard::key::Physical;
 use iced::keyboard::{Key, Modifiers};
-use iced::widget::canvas::{self, Canvas, Frame, Geometry, Path, Stroke, Text};
+use iced::mouse::ScrollDelta;
 use iced::widget::{button, column, row, scrollable, text};
-use iced::{
-    Color, Element, Font, Length, Point, Rectangle, Renderer, Size, Subscription, Task, Vector,
-};
+use iced::{Element, Length, Size, Subscription, Task};
 use rio_vt::ansi::CursorShape;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -27,12 +27,6 @@ const CELL_HEIGHT_RATIO: f32 = 1.3;
 pub const TAB_BAR_HEIGHT: f32 = 32.0;
 /// Height of the session strip above the window tabs.
 pub const SESSION_BAR_HEIGHT: f32 = 28.0;
-/// The badges drawn over the top-right of a pane.
-const BADGE_FONT_SIZE: f32 = 11.0;
-/// A monospace glyph at [`BADGE_FONT_SIZE`] is about this wide.
-const BADGE_CHAR_WIDTH: f32 = BADGE_FONT_SIZE * 0.6;
-const BADGE_PAD: f32 = 4.0;
-const BADGE_MARGIN: f32 = 4.0;
 /// The top of the pane area, below both strips.
 pub const PANES_TOP: f32 = SESSION_BAR_HEIGHT + TAB_BAR_HEIGHT;
 
@@ -46,9 +40,11 @@ pub fn run(endpoint: String) -> iced::Result {
 }
 
 /// One block's grid, and the last copy the UI drew.
-struct BlockView {
-    shared: Arc<Shared>,
-    screen: Screen,
+///
+/// `pub(crate)` for [`crate::panes`], which draws them.
+pub(crate) struct BlockView {
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) screen: Screen,
 }
 
 /// The whole UI.
@@ -68,6 +64,10 @@ pub struct App {
     /// apart from `blocks` because it can arrive before or after the grid.
     info: HashMap<String, Arc<BlockInfo>>,
     status: String,
+    /// How far a fractional scroll has pushed each block's grid down, in
+    /// pixels, from 0 up to one cell. The whole-line part of the scroll lives
+    /// in the block's own grid, which is what pins it as output arrives.
+    scroll: HashMap<String, f32>,
     /// The area the panes are drawn in, in pixels.
     canvas: Size,
     /// The last size reported per block, so we don't repeat ourselves.
@@ -92,6 +92,12 @@ pub enum Message {
         modifiers: Modifiers,
     },
     WindowResized(Size),
+    /// The wheel turned over a pane: local scrollback, or the program's own
+    /// scrolling while it holds the alternate screen.
+    Wheel {
+        block_id: String,
+        delta: ScrollDelta,
+    },
     FocusBlock(String),
     FocusWindow(String),
     SelectSession(String),
@@ -109,6 +115,7 @@ impl App {
             blocks: HashMap::new(),
             info: HashMap::new(),
             status: "connecting…".to_owned(),
+            scroll: HashMap::new(),
             canvas: Size::new(0.0, 0.0),
             reported: HashMap::new(),
         }
@@ -212,6 +219,11 @@ impl App {
                 {
                     return iced::clipboard::read().map(Message::Pasted);
                 }
+                // Typing belongs on the live screen: a key sent while
+                // scrolled back answers a prompt you cannot see.
+                if let Some(block_id) = self.focused_block().map(str::to_owned) {
+                    self.scroll_to_bottom(&block_id);
+                }
                 let action = if repeat { KeyAction::Repeat } else { KeyAction::Press };
                 let event =
                     keymap::key_event(physical, &key, modifiers, text.as_deref(), action);
@@ -229,6 +241,7 @@ impl App {
                 );
                 self.push_sizes();
             }
+            Message::Wheel { block_id, delta } => self.wheel(&block_id, delta),
             Message::FocusBlock(block_id) => self.send(Command::FocusBlock(block_id)),
             Message::FocusWindow(window_id) => self.send(Command::FocusWindow(window_id)),
             Message::SelectSession(session_id) => {
@@ -278,19 +291,18 @@ impl App {
             scrollable::Scrollbar::new().width(0).scroller_width(0),
         ));
 
-        let panes = Canvas::new(SessionCanvas {
+        let panes = Panes {
             view: self.view.as_deref(),
             blocks: &self.blocks,
             info: &self.info,
+            scroll: &self.scroll,
             status: &self.status,
-        })
-        .width(Length::Fill)
-        .height(Length::Fill);
+        };
 
         column![
             iced::widget::container(sessions).height(Length::Fixed(SESSION_BAR_HEIGHT)),
             iced::widget::container(tabs).height(Length::Fixed(TAB_BAR_HEIGHT)),
-            panes
+            Element::from(panes)
         ]
         .into()
     }
@@ -376,6 +388,81 @@ impl App {
         }
     }
 
+    /// The wheel over a pane.
+    ///
+    /// On the ordinary screen it moves this client's own view of the block's
+    /// scrollback, which is local and never reaches the server. On the
+    /// alternate screen there is no scrollback to show and the wheel belongs
+    /// to the program, so it goes to the server as a `wheel` block event.
+    fn wheel(&mut self, block_id: &str, delta: ScrollDelta) {
+        let Some(block) = self.blocks.get(block_id) else { return };
+        if block.screen.alt_screen {
+            let (delta_x, delta_y, delta_mode) = wheel_event(delta);
+            self.send(Command::Wheel {
+                block_id: block_id.to_owned(),
+                delta_x,
+                delta_y,
+                delta_mode,
+            });
+            return;
+        }
+        let rows = block.screen.rows.max(1);
+        self.scroll_by(block_id, scroll_pixels(delta, rows));
+    }
+
+    /// Moves a block's view `up_px` pixels back through its scrollback.
+    ///
+    /// The whole-line part goes to the grid and the remainder is kept here, so
+    /// a trackpad's small deltas add up instead of being thrown away. The
+    /// grid's own offset is the truth: output arriving while the view is
+    /// scrolled back moves it to keep the same rows on screen.
+    fn scroll_by(&mut self, block_id: &str, up_px: f32) {
+        let (_, cell_h) = cell_size();
+        let fraction = self.scroll.get(block_id).copied().unwrap_or(0.0);
+
+        let Some(block) = self.blocks.get_mut(block_id) else { return };
+        let Ok(mut terminal) = block.shared.terminal.lock() else { return };
+        let from = terminal.display_offset() as f32 * cell_h + fraction;
+        let to = (from + up_px).clamp(0.0, terminal.history() as f32 * cell_h);
+        let lines = (to / cell_h).floor();
+        terminal.scroll_to(lines as usize);
+        let screen = terminal.screen();
+        drop(terminal);
+        block.screen = screen;
+
+        let fraction = to - lines * cell_h;
+        if fraction > 0.0 {
+            self.scroll.insert(block_id.to_owned(), fraction);
+        } else {
+            self.scroll.remove(block_id);
+        }
+    }
+
+    /// Puts a block's view back on the live screen, which is where typing
+    /// belongs: a key typed while scrolled back answers a prompt you cannot
+    /// see.
+    fn scroll_to_bottom(&mut self, block_id: &str) {
+        let Some(block) = self.blocks.get_mut(block_id) else { return };
+        if block.screen.display_offset == 0 {
+            return;
+        }
+        let Ok(mut terminal) = block.shared.terminal.lock() else { return };
+        terminal.scroll_to_bottom();
+        let screen = terminal.screen();
+        drop(terminal);
+        block.screen = screen;
+        self.scroll.remove(block_id);
+    }
+
+    /// The block a key or a client action applies to.
+    fn focused_block(&self) -> Option<&str> {
+        self.view
+            .as_deref()?
+            .active_window()?
+            .focused_block_id
+            .as_deref()
+    }
+
     /// Tells the server how big each visible pane is, as the blocks' owner.
     fn push_sizes(&mut self) {
         let Some(view) = self.view.clone() else { return };
@@ -408,6 +495,35 @@ impl App {
     }
 }
 
+/// How many rows one notch of a line-based wheel scrolls. What a mouse wheel
+/// does everywhere else.
+const ROWS_PER_NOTCH: f32 = 3.0;
+
+/// How far back through the scrollback one wheel event reaches, in pixels.
+/// Positive goes back in history, which is the direction iced reports as
+/// positive too.
+fn scroll_pixels(delta: ScrollDelta, rows: usize) -> f32 {
+    let (_, cell_h) = cell_size();
+    match delta {
+        ScrollDelta::Lines { y, .. } => y * ROWS_PER_NOTCH * cell_h,
+        ScrollDelta::Pixels { y, .. } => {
+            // A pixel delta is in the window's own pixels, and a page of
+            // scrolling should never pass a screenful at once.
+            y.clamp(-(rows as f32) * cell_h, rows as f32 * cell_h)
+        }
+    }
+}
+
+/// A wheel turn as Rex's `wheel` block event spells it: `delta_y` positive
+/// scrolls down and `delta_x` positive scrolls right, which is the opposite of
+/// iced's signs on both axes.
+fn wheel_event(delta: ScrollDelta) -> (f32, f32, DeltaMode) {
+    match delta {
+        ScrollDelta::Lines { x, y } => (-x, -y, DeltaMode::Line),
+        ScrollDelta::Pixels { x, y } => (-x, -y, DeltaMode::Pixel),
+    }
+}
+
 /// One cell in pixels. Public because a snapshot test has to know where a
 /// cell lands before it can probe the pixels there.
 pub fn cell_size() -> (f32, f32) {
@@ -428,347 +544,12 @@ fn blank_screen() -> Screen {
         foreground: palette.foreground,
         background: palette.background,
         display_offset: 0,
+        history: 0,
+        lead: Vec::new(),
+        alt_screen: false,
     }
 }
 
-fn color(rgb: Rgb) -> Color {
-    Color::from_rgb8(rgb[0], rgb[1], rgb[2])
-}
-
-/// Draws the active window: every pane of every drawn layer, back to front.
-struct SessionCanvas<'a> {
-    view: Option<&'a SessionView>,
-    blocks: &'a HashMap<String, BlockView>,
-    info: &'a HashMap<String, Arc<BlockInfo>>,
-    status: &'a str,
-}
-
-impl<'a> SessionCanvas<'a> {
-    fn panes(&self) -> Vec<Pane> {
-        self.view
-            .and_then(|view| view.active_window())
-            .map(|window| window.panes())
-            .unwrap_or_default()
-    }
-
-    /// The pane under a point, searching front to back.
-    fn pane_at(&self, bounds: Rectangle, point: Point) -> Option<Pane> {
-        let panes = self.panes();
-        panes.into_iter().rev().find(|pane| {
-            let (x, y, w, h) = pane.rect.scale(bounds.width, bounds.height);
-            point.x >= x && point.x < x + w && point.y >= y && point.y < y + h
-        })
-    }
-}
-
-impl canvas::Program<Message> for SessionCanvas<'_> {
-    type State = ();
-
-    fn update(
-        &self,
-        _state: &mut Self::State,
-        event: &iced::Event,
-        bounds: Rectangle,
-        cursor: iced::mouse::Cursor,
-    ) -> Option<canvas::Action<Message>> {
-        // Clicking a pane focuses it, which the server then tells every client.
-        if let iced::Event::Mouse(iced::mouse::Event::ButtonPressed(
-            iced::mouse::Button::Left,
-        )) = event
-            && let Some(position) = cursor.position_in(bounds)
-            && let Some(pane) = self.pane_at(bounds, position)
-            && !pane.focused
-        {
-            return Some(canvas::Action::publish(Message::FocusBlock(pane.block_id)));
-        }
-        None
-    }
-
-    fn draw(
-        &self,
-        _state: &Self::State,
-        renderer: &Renderer,
-        _theme: &iced::Theme,
-        bounds: Rectangle,
-        _cursor: iced::mouse::Cursor,
-    ) -> Vec<Geometry> {
-        let mut frame = Frame::new(renderer, bounds.size());
-        let fallback = crate::terminal::Palette::default();
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), color(fallback.background));
-
-        let panes = self.panes();
-        if panes.is_empty() {
-            if !self.status.is_empty() {
-                frame.fill_text(Text {
-                    content: self.status.to_owned(),
-                    position: Point::new(8.0, 8.0),
-                    color: color(fallback.foreground),
-                    size: FONT_SIZE.into(),
-                    font: Font::MONOSPACE,
-                    ..Text::default()
-                });
-            }
-            return vec![frame.into_geometry()];
-        }
-
-        // With one pane on screen the tab already names it, so its own label
-        // would only cover output. With several, nothing else says which is
-        // which.
-        let named = panes.len() > 1;
-
-        for pane in &panes {
-            let (x, y, width, height) = pane.rect.scale(bounds.width, bounds.height);
-            let region = Rectangle { x, y, width, height };
-
-            let Some(block) = self.blocks.get(&pane.block_id) else {
-                // The view knows about it before its stream has opened.
-                frame.fill_rectangle(
-                    Point::new(x, y),
-                    Size::new(width, height),
-                    color(fallback.background),
-                );
-                continue;
-            };
-
-            // Not `with_clip`: in iced 0.14 a mesh drawn inside one never
-            // reaches the screen, while text does, which silently loses every
-            // background and the cursor. Translating and drawing only the
-            // cells that fit keeps the pane's content inside it without one.
-            frame.with_save(|frame| {
-                frame.translate(Vector::new(region.x, region.y));
-                draw_screen(frame, &block.screen, width, height);
-                if let Some(info) = self.info.get(&pane.block_id) {
-                    draw_badges(frame, info, width, named);
-                }
-            });
-
-            // A border, brighter on the focused pane, so splits read as panes.
-            let border = if pane.focused {
-                Color::from_rgb8(0x5b, 0x90, 0xd0)
-            } else {
-                Color::from_rgb8(0x30, 0x30, 0x38)
-            };
-            frame.stroke(
-                &Path::rectangle(Point::new(x, y), Size::new(width, height)),
-                Stroke::default().with_color(border).with_width(1.0),
-            );
-        }
-
-        vec![frame.into_geometry()]
-    }
-}
-
-/// Draws one grid at the frame's origin.
-///
-/// Only the cells that fit in `width` by `height` are drawn, which keeps a
-/// pane's content inside it without a clip region.
-fn draw_screen(frame: &mut Frame, screen: &Screen, width: f32, height: f32) {
-    frame.fill_rectangle(
-        Point::ORIGIN,
-        Size::new(width, height),
-        color(screen.background),
-    );
-    if screen.cols == 0 || screen.rows == 0 {
-        return;
-    }
-    let (cell_w, cell_h) = cell_size();
-    let cols = screen.cols.min((width / cell_w).floor().max(0.0) as usize);
-    let rows = screen.rows.min((height / cell_h).floor().max(0.0) as usize);
-
-    // Backgrounds first, as runs of equal colour, so a filled line is one
-    // rectangle instead of eighty.
-    for row in 0..rows {
-        let mut col = 0;
-        while col < cols {
-            let Some(cell) = screen.cell(col, row) else { break };
-            if cell.bg == screen.background {
-                col += 1;
-                continue;
-            }
-            let start = col;
-            let bg = cell.bg;
-            while col < cols && screen.cell(col, row).map(|cell| cell.bg) == Some(bg) {
-                col += 1;
-            }
-            frame.fill_rectangle(
-                Point::new(start as f32 * cell_w, row as f32 * cell_h),
-                Size::new((col - start) as f32 * cell_w, cell_h),
-                color(bg),
-            );
-        }
-    }
-
-    // Then one glyph per cell, each at its own cell origin.
-    for row in 0..rows {
-        for col in 0..cols {
-            let Some(cell) = screen.cell(col, row) else { continue };
-            if cell.underline || cell.strikeout {
-                draw_lines(frame, cell, col, row, cell_w, cell_h);
-            }
-            if cell.ch == ' ' || cell.ch == '\0' {
-                continue;
-            }
-            frame.fill_text(Text {
-                content: cell.ch.to_string(),
-                position: Point::new(col as f32 * cell_w, row as f32 * cell_h),
-                color: color(cell.fg),
-                size: FONT_SIZE.into(),
-                font: Font::MONOSPACE,
-                ..Text::default()
-            });
-        }
-    }
-
-    let Some((col, row)) = screen.cursor else { return };
-    if col >= cols || row >= rows {
-        return;
-    }
-    let x = col as f32 * cell_w;
-    let y = row as f32 * cell_h;
-    let cursor = color(screen.foreground);
-    match screen.cursor_shape {
-        CursorShape::Underline => frame.fill_rectangle(
-            Point::new(x, y + cell_h - 2.0),
-            Size::new(cell_w, 2.0),
-            cursor,
-        ),
-        CursorShape::Beam => {
-            frame.fill_rectangle(Point::new(x, y), Size::new(2.0, cell_h), cursor)
-        }
-        CursorShape::Hidden => {}
-        // Block, and anything a newer rio-vt adds.
-        _ => {
-            frame.fill_rectangle(Point::new(x, y), Size::new(cell_w, cell_h), cursor);
-            if let Some(cell) = screen.cell(col, row)
-                && cell.ch != ' '
-                && cell.ch != '\0'
-            {
-                frame.fill_text(Text {
-                    content: cell.ch.to_string(),
-                    position: Point::new(x, y),
-                    color: color(screen.background),
-                    size: FONT_SIZE.into(),
-                    font: Font::MONOSPACE,
-                    ..Text::default()
-                });
-            }
-        }
-    }
-}
-
-/// What a Program Status state looks like. Ordered the way a person reads
-/// them: red stops you, amber asks you something, blue is working, green is
-/// finished.
-fn state_color(state: State) -> Rgb {
-    match state {
-        State::Error => [0xc8, 0x4c, 0x4c],
-        State::Blocked => [0xd4, 0xa0, 0x4f],
-        State::Working => [0x5b, 0x90, 0xd0],
-        State::Done => [0x7f, 0xb3, 0x5e],
-        State::Idle => [0x5a, 0x5a, 0x62],
-    }
-}
-
-/// Draws what the server knows about a terminal over the top-right of its
-/// pane: what a program says it is doing, what it is listening on, and — when
-/// panes are split — what to call this one.
-///
-/// Nothing is drawn for a quiet terminal, so an idle pane is all output. The
-/// frame is already translated to the pane's origin.
-fn draw_badges(frame: &mut Frame, info: &BlockInfo, width: f32, named: bool) {
-    let mut chips: Vec<(String, Rgb, Rgb)> = Vec::new();
-
-    if let Some(record) = info.headline() {
-        let background = state_color(record.state);
-        chips.push((record.summary(), background, [0x14, 0x14, 0x18]));
-    }
-    if !info.ports.is_empty() {
-        chips.push((ports_label(info), [0x2a, 0x2a, 0x34], [0xa8, 0xb4, 0xc8]));
-    }
-    if named {
-        let label = info.label();
-        if !label.is_empty() {
-            chips.push((label, [0x22, 0x22, 0x2a], [0x8a, 0x8a, 0x96]));
-        }
-    }
-    if chips.is_empty() {
-        return;
-    }
-
-    let line = BADGE_FONT_SIZE + 2.0 * BADGE_PAD;
-    // Every chip has to fit the pane with a margin on both sides.
-    let room = width - 2.0 * BADGE_MARGIN - 2.0 * BADGE_PAD;
-    if room < BADGE_CHAR_WIDTH * 3.0 {
-        return;
-    }
-    let most = (room / BADGE_CHAR_WIDTH).floor() as usize;
-
-    let mut y = BADGE_MARGIN;
-    for (label, background, foreground) in chips {
-        let label = shorten(&label, most);
-        let chip = label.chars().count() as f32 * BADGE_CHAR_WIDTH + 2.0 * BADGE_PAD;
-        let x = width - BADGE_MARGIN - chip;
-
-        frame.fill_rectangle(Point::new(x, y), Size::new(chip, line), color(background));
-        frame.fill_text(Text {
-            content: label,
-            position: Point::new(x + BADGE_PAD, y + BADGE_PAD),
-            color: color(foreground),
-            size: BADGE_FONT_SIZE.into(),
-            font: Font::MONOSPACE,
-            ..Text::default()
-        });
-        y += line + 3.0;
-        if y + line > frame.height() {
-            return;
-        }
-    }
-}
-
-/// The ports a terminal is listening on, shortest useful form first.
-fn ports_label(info: &BlockInfo) -> String {
-    let mut ports: Vec<u16> = info.ports.iter().map(|port| port.port).collect();
-    ports.sort_unstable();
-    ports.dedup();
-    match ports.as_slice() {
-        [] => String::new(),
-        [one] => format!(":{one}"),
-        [first, rest @ ..] => format!(":{first} +{}", rest.len()),
-    }
-}
-
-/// Cuts a label to `most` characters, marking that it was cut.
-fn shorten(label: &str, most: usize) -> String {
-    if label.chars().count() <= most {
-        return label.to_owned();
-    }
-    let kept: String = label.chars().take(most.saturating_sub(1)).collect();
-    format!("{kept}…")
-}
-
-fn draw_lines(
-    frame: &mut Frame,
-    cell: &crate::terminal::Cell,
-    col: usize,
-    row: usize,
-    cell_w: f32,
-    cell_h: f32,
-) {
-    let x = col as f32 * cell_w;
-    let y = row as f32 * cell_h;
-    if cell.underline {
-        frame.fill(
-            &Path::rectangle(Point::new(x, y + cell_h - 1.5), Size::new(cell_w, 1.0)),
-            color(cell.fg),
-        );
-    }
-    if cell.strikeout {
-        frame.fill(
-            &Path::rectangle(Point::new(x, y + cell_h / 2.0), Size::new(cell_w, 1.0)),
-            color(cell.fg),
-        );
-    }
-}
 
 // `&String` rather than `&str` is forced: `run_with` takes `fn(&D) -> S` and
 // `D` is the `String` endpoint.

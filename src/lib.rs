@@ -8,6 +8,7 @@ pub mod data;
 pub mod http;
 pub mod keymap;
 pub mod launch;
+pub mod panes;
 pub mod proto;
 pub mod session;
 pub mod stream;

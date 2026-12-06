@@ -707,3 +707,179 @@ fn a_window_label_a_person_chose_beats_the_terminals_name() {
     assert!(chosen, "the name a person gave the window should stand");
     assert!(!overridden, "the terminal should not talk over it");
 }
+
+
+// ---------------------------------------------------------------------------
+// Smooth scrolling
+// ---------------------------------------------------------------------------
+
+/// Fills `lines` rows, each with a background colour of its own, so a row can
+/// be told from its neighbours by colour alone. Returns the bytes and the
+/// colour of each line, oldest first.
+fn striped(cols: usize, lines: usize) -> (Vec<u8>, Vec<Rgb>) {
+    let palette = chicxulub::terminal::Palette::default();
+    let mut bytes = Vec::new();
+    let mut colors = Vec::new();
+    for line in 0..lines {
+        // Walk the 6×6×6 cube, so no two lines in a screenful match.
+        let index = 16 + (line % 200) as u8;
+        bytes.extend_from_slice(format!("\x1b[48;5;{index}m").as_bytes());
+        bytes.extend(std::iter::repeat_n(b'#', cols));
+        bytes.extend_from_slice(b"\x1b[0m\r\n");
+        colors.push(palette.ansi[index as usize]);
+    }
+    (bytes, colors)
+}
+
+/// A window split in two, with the lower pane holding `lines` of striped
+/// output and enough scrollback to scroll through.
+fn scrollable_pane(lines: usize) -> (Scene, Rectangle, Rectangle) {
+    let view = stacked("block:bottom");
+    let above = bounds_of(&view, "block:top");
+    let bounds = bounds_of(&view, "block:bottom");
+    let grid = Grid::filling(bounds);
+    let (bytes, _) = striped(grid.cols, lines);
+
+    let scene = Scene::new()
+        .resized(WINDOW)
+        .view(view)
+        .block("block:top", Grid::filling(above).background(DARK))
+        .block(
+            "block:bottom",
+            Grid::filling(bounds).background(DARK).foreground(INK).feed(bytes),
+        );
+    (scene, bounds, above)
+}
+
+fn wheel(block_id: &str, pixels: f32) -> Message {
+    Message::Wheel {
+        block_id: block_id.to_owned(),
+        delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: pixels },
+    }
+}
+
+/// The colour of a band of a pane, `y` pixels from its top.
+fn band(render: &snapshot::Render, pane: Rectangle, y: f32, height: f32) -> Rgb {
+    render
+        .dominant(Rectangle {
+            x: pane.x + 20.0,
+            y: pane.y + y,
+            width: pane.width - 40.0,
+            height,
+        })
+        .0
+}
+
+/// The middle of a pane's row `row`.
+fn row_color(render: &snapshot::Render, pane: Rectangle, row: usize) -> Rgb {
+    let (_, cell_h) = ui::cell_size();
+    band(render, pane, row as f32 * cell_h + cell_h * 0.3, cell_h * 0.4)
+}
+
+/// A whole-row scroll brings the line above into view and pushes the rest down.
+#[test]
+fn the_wheel_scrolls_back_through_the_scrollback() {
+    let (mut scene, bounds, _) = scrollable_pane(60);
+    let (_, cell_h) = ui::cell_size();
+
+    let live = scene.render("scroll-live");
+    let was_first = row_color(&live, bounds, 0);
+    let was_second = row_color(&live, bounds, 1);
+
+    scene.send_message(wheel("block:bottom", cell_h));
+    let back = scene.render("scroll-one-row");
+
+    for (row, before, what) in [(1, was_first, "first"), (2, was_second, "second")] {
+        let found = row_color(&back, bounds, row);
+        assert!(
+            snapshot::near(found, before, snapshot::TOLERANCE),
+            "the {what} row should have moved down one: expected {before:?} at row \
+             {row}, found {found:?}{}",
+            back.sketch()
+        );
+    }
+    let lead = row_color(&back, bounds, 0);
+    assert!(
+        !snapshot::near(lead, was_first, snapshot::TOLERANCE)
+            && !snapshot::near(lead, DARK, snapshot::TOLERANCE),
+        "the top row should be the line from scrollback above the view, \
+         found {lead:?}{}",
+        back.sketch()
+    );
+}
+
+/// The point of the exercise: a scroll of less than a row moves the grid by a
+/// fraction of a cell, and the row above the view fills the gap it opens.
+#[test]
+fn a_fractional_scroll_moves_the_grid_by_part_of_a_row() {
+    let (mut scene, bounds, _) = scrollable_pane(60);
+    let (_, cell_h) = ui::cell_size();
+
+    let live = scene.render("scroll-whole");
+    let first = row_color(&live, bounds, 0);
+    let second = row_color(&live, bounds, 1);
+    assert!(
+        !snapshot::near(first, second, snapshot::TOLERANCE),
+        "the stripes have to differ for this test to say anything"
+    );
+
+    // A third of a row: too little to change which lines are on screen, and
+    // enough to move every one of them down by six pixels.
+    let step = (cell_h / 3.0).floor();
+    scene.send_message(wheel("block:bottom", step));
+    let render = scene.render("scroll-fraction");
+
+    // The gap at the very top holds the row from scrollback, which is neither
+    // of the rows that were there.
+    let gap = band(&render, bounds, 1.0, step - 2.0);
+    assert!(
+        !snapshot::near(gap, first, snapshot::TOLERANCE)
+            && !snapshot::near(gap, second, snapshot::TOLERANCE)
+            && !snapshot::near(gap, DARK, snapshot::TOLERANCE),
+        "the gap a fractional scroll opens should hold the row above the view, \
+         not {first:?} or {second:?}: found {gap:?}{}",
+        render.sketch()
+    );
+
+    // And what was the first row has moved down by exactly that much.
+    let moved = band(&render, bounds, step + cell_h * 0.3, cell_h * 0.4);
+    assert!(
+        snapshot::near(moved, first, snapshot::TOLERANCE),
+        "the first row should have moved down {step} pixels: expected \
+         {first:?}, found {moved:?}{}",
+        render.sketch()
+    );
+}
+
+/// Nothing a fractional scroll cuts in half may escape its pane.
+///
+/// Backgrounds are clamped rectangles and glyphs are drawn inside a clip, and
+/// this is what says both held: the pane above keeps its own colour right up
+/// to the edge the two share, while the scrolled pane still fills its own.
+#[test]
+fn a_cut_row_stays_inside_its_pane() {
+    let (mut scene, bounds, above) = scrollable_pane(60);
+    let (_, cell_h) = ui::cell_size();
+
+    scene.send_message(wheel("block:bottom", cell_h * 2.5));
+    let render = scene.render("scroll-clipped");
+
+    // The band just above the border the two panes share. The border is a
+    // pixel wide, so the probe stops short of it.
+    let probe = Rectangle {
+        x: above.x + 20.0,
+        y: above.y + above.height - cell_h - 2.0,
+        width: above.width - 40.0,
+        height: cell_h,
+    };
+    assert_filled(&render, probe, DARK, "the pane above a scrolled pane");
+
+    // The scrolled pane's own last row is still drawn, so the clamping didn't
+    // simply drop it.
+    let last = band(&render, bounds, bounds.height - 4.0, 2.0);
+    assert!(
+        !snapshot::near(last, DARK, snapshot::TOLERANCE),
+        "the scrolled pane's last row should still be drawn, found {last:?}{}",
+        render.sketch()
+    );
+}
