@@ -464,3 +464,224 @@ fn the_session_strip_names_every_session() {
     assert!(labelled, "the labelled session should be named");
     assert!(bare, "an unlabelled session should still be named");
 }
+
+// ---------------------------------------------------------------------------
+// Milestone 4: what the server knows about a terminal besides its screen
+// ---------------------------------------------------------------------------
+
+/// A block with one Program Status record in `state`.
+fn reporting(state: &str, extra: serde_json::Value) -> chicxulub::blockinfo::BlockInfo {
+    let mut info = chicxulub::blockinfo::BlockInfo::default();
+    let mut record = serde_json::json!({"state": state, "updated_at": "2026-12-05T10:00:00Z"});
+    for (key, value) in extra.as_object().expect("an object of extra fields") {
+        record[key] = value.clone();
+    }
+    info.apply_status_change(Some(&serde_json::json!({"id": "", "record": record})));
+    info
+}
+
+/// A quiet terminal shows nothing over its output, and a busy one shows a
+/// badge in the colour of what it is doing.
+#[test]
+fn a_status_badge_appears_only_when_a_program_reports_one() {
+    let view = three_panes();
+    let bounds = bounds_of(&view, LEFT);
+
+    // The badge sits in the pane's top-right corner, so that is where to look.
+    let corner = Rectangle {
+        x: bounds.x + bounds.width - 120.0,
+        y: bounds.y + 2.0,
+        width: 116.0,
+        height: 20.0,
+    };
+
+    let quiet = painted(
+        view.clone(),
+        &[(LEFT, RED), (RIGHT_TOP, GREEN), (RIGHT_BOTTOM, BLUE)],
+    )
+    .render("badge-none");
+    assert_eq!(
+        quiet.ink(corner, RED),
+        0.0,
+        "an idle terminal should have nothing drawn over it{}",
+        quiet.sketch()
+    );
+
+    let busy = painted(
+        view.clone(),
+        &[(LEFT, RED), (RIGHT_TOP, GREEN), (RIGHT_BOTTOM, BLUE)],
+    )
+    .info(
+        LEFT,
+        reporting("error", serde_json::json!({"app": "cargo", "msg": "build failed"})),
+    )
+    .render("badge-error");
+
+    // `error` is drawn in the palette's red, which is not the pane's red.
+    assert!(
+        busy.contains(corner, [0xc8, 0x4c, 0x4c]),
+        "an error should raise a badge in the pane's corner{}",
+        busy.sketch()
+    );
+}
+
+/// The badge's colour is the state's, so the four states are told apart at a
+/// glance rather than by reading.
+#[test]
+fn each_state_has_its_own_badge_colour() {
+    let view = stacked("block:top");
+    let bounds = bounds_of(&view, "block:top");
+    let corner = Rectangle {
+        x: bounds.x + bounds.width - 200.0,
+        y: bounds.y + 2.0,
+        width: 196.0,
+        height: 20.0,
+    };
+
+    for (state, badge) in [
+        ("error", [0xc8u8, 0x4c, 0x4c]),
+        ("blocked", [0xd4, 0xa0, 0x4f]),
+        ("working", [0x5b, 0x90, 0xd0]),
+        ("done", [0x7f, 0xb3, 0x5e]),
+    ] {
+        let render = Scene::new()
+            .resized(WINDOW)
+            .view(view.clone())
+            .block("block:top", Grid::filling(bounds).background(DARK))
+            .block(
+                "block:bottom",
+                Grid::filling(bounds_of(&view, "block:bottom")).background(DARK),
+            )
+            .info(
+                "block:top",
+                reporting(state, serde_json::json!({"app": "cargo"})),
+            )
+            .render(&format!("badge-{state}"));
+
+        assert!(
+            render.contains(corner, badge),
+            "a {state} badge should be #{:02x}{:02x}{:02x}{}",
+            badge[0],
+            badge[1],
+            badge[2],
+            render.sketch()
+        );
+    }
+}
+
+/// Splitting a window is what makes a pane's own name worth the space it
+/// costs; a single pane is already named by its tab.
+#[test]
+fn a_pane_is_named_only_when_it_shares_the_window() {
+    let mut named = chicxulub::blockinfo::BlockInfo::default();
+    named.set_pwd(Some(&serde_json::json!({"pwd": "/home/danny/dev/chicxulub"})));
+
+    let split = three_panes();
+    let bounds = bounds_of(&split, LEFT);
+    let corner = Rectangle {
+        x: bounds.x + bounds.width - 120.0,
+        y: bounds.y + 2.0,
+        width: 116.0,
+        height: 20.0,
+    };
+    let many = painted(
+        split.clone(),
+        &[(LEFT, RED), (RIGHT_TOP, GREEN), (RIGHT_BOTTOM, BLUE)],
+    )
+    .info(LEFT, named.clone())
+    .render("pane-name-split");
+    assert!(
+        many.ink(corner, RED) > 0.0,
+        "a pane sharing its window should carry its name{}",
+        many.sketch()
+    );
+
+    // The same block alone in its window: the tab names it, so the pane
+    // doesn't.
+    let alone = stacked("block:top");
+    let mut only = alone.clone();
+    only.windows[0].layers[0].layout = serde_json::from_str(
+        r#"{"rect":[0,0,1,1],"block_id":"block:top"}"#,
+    )
+    .expect("a single-block layout");
+
+    let single_bounds = bounds_of(&only, "block:top");
+    let single_corner = Rectangle {
+        x: single_bounds.x + single_bounds.width - 120.0,
+        y: single_bounds.y + 2.0,
+        width: 116.0,
+        height: 20.0,
+    };
+    let one = Scene::new()
+        .resized(WINDOW)
+        .view(only.clone())
+        .block("block:top", Grid::filling(single_bounds).background(RED))
+        .info("block:top", named)
+        .render("pane-name-single");
+    assert_eq!(
+        one.ink(single_corner, RED),
+        0.0,
+        "the only pane in a window should not be labelled over its output{}",
+        one.sketch()
+    );
+}
+
+/// A window tab shows what its focused terminal calls itself, because Rex
+/// names a new window after its own ID.
+#[test]
+fn a_tab_is_named_after_its_focused_terminal() {
+    let view = three_panes();
+    let mut info = chicxulub::blockinfo::BlockInfo::default();
+    info.set_title(Some(&serde_json::json!({"title": "cargo test"})));
+
+    let scene = painted(view.clone(), &[(LEFT, RED)]).info(LEFT, info);
+    let (_, _, (titled, fallback)) = scene.act("tab-title", |ui| {
+        (
+            ui.find("cargo test").is_ok(),
+            // The window's own auto-generated label is gone from the tab.
+            ui.find("Window b80f9ead").is_ok(),
+        )
+    });
+    assert!(titled, "the tab should carry the terminal's title");
+    assert!(!fallback, "the server's placeholder label should give way to it");
+}
+
+/// A dev server running in a pane is worth saying so, since nothing else on
+/// screen does.
+#[test]
+fn a_listening_port_is_shown_on_its_pane() {
+    let view = stacked("block:top");
+    let bounds = bounds_of(&view, "block:top");
+
+    let mut info = chicxulub::blockinfo::BlockInfo::default();
+    info.set_ports(Some(&serde_json::json!({
+        "status": "ok",
+        "ports": [{"port": 3000, "address": "127.0.0.1", "protocol": "tcp",
+                   "first_seen_at": "2026-12-05T10:00:00Z"}],
+        "processes": [],
+    })));
+
+    let render = Scene::new()
+        .resized(WINDOW)
+        .view(view.clone())
+        .block("block:top", Grid::filling(bounds).background(DARK))
+        .block(
+            "block:bottom",
+            Grid::filling(bounds_of(&view, "block:bottom")).background(DARK),
+        )
+        .info("block:top", info)
+        .render("ports");
+
+    // The chip's own background, which is neither the pane's nor a state's.
+    let corner = Rectangle {
+        x: bounds.x + bounds.width - 120.0,
+        y: bounds.y + 2.0,
+        width: 116.0,
+        height: 20.0,
+    };
+    assert!(
+        render.contains(corner, [0x2a, 0x2a, 0x34]),
+        "a listening port should raise a chip in the pane's corner{}",
+        render.sketch()
+    );
+}

@@ -1,6 +1,7 @@
 //! The iced UI: one session, its windows as tabs, and its panes.
 
 use crate::backend::{self, Command, Shared};
+use crate::blockinfo::{BlockInfo, State};
 use crate::keymap::{self, KeyAction};
 use crate::session::{Pane, SessionSummary, SessionView};
 use crate::terminal::{Rgb, Screen};
@@ -26,6 +27,12 @@ const CELL_HEIGHT_RATIO: f32 = 1.3;
 pub const TAB_BAR_HEIGHT: f32 = 32.0;
 /// Height of the session strip above the window tabs.
 pub const SESSION_BAR_HEIGHT: f32 = 28.0;
+/// The badges drawn over the top-right of a pane.
+const BADGE_FONT_SIZE: f32 = 11.0;
+/// A monospace glyph at [`BADGE_FONT_SIZE`] is about this wide.
+const BADGE_CHAR_WIDTH: f32 = BADGE_FONT_SIZE * 0.6;
+const BADGE_PAD: f32 = 4.0;
+const BADGE_MARGIN: f32 = 4.0;
 /// The top of the pane area, below both strips.
 pub const PANES_TOP: f32 = SESSION_BAR_HEIGHT + TAB_BAR_HEIGHT;
 
@@ -57,6 +64,9 @@ pub struct App {
     sessions: Vec<SessionSummary>,
     current_session: String,
     blocks: HashMap<String, BlockView>,
+    /// What the server knows about each terminal besides its screen. Kept
+    /// apart from `blocks` because it can arrive before or after the grid.
+    info: HashMap<String, Arc<BlockInfo>>,
     status: String,
     /// The area the panes are drawn in, in pixels.
     canvas: Size,
@@ -97,6 +107,7 @@ impl App {
             sessions: Vec::new(),
             current_session: String::new(),
             blocks: HashMap::new(),
+            info: HashMap::new(),
             status: "connecting…".to_owned(),
             canvas: Size::new(0.0, 0.0),
             reported: HashMap::new(),
@@ -104,10 +115,35 @@ impl App {
     }
 
     pub fn title(&self) -> String {
-        match self.view.as_deref() {
-            Some(view) if !view.label.is_empty() => format!("{} — chicxulub", view.label),
-            _ => "chicxulub".to_owned(),
+        // The focused terminal first: its title is what a program set, and it
+        // says more about what is happening than the session's name does.
+        let parts: Vec<String> = [self.focused_label(), self.session_label()]
+            .into_iter()
+            .flatten()
+            .collect();
+        if parts.is_empty() {
+            return "chicxulub".to_owned();
         }
+        format!("{} — chicxulub", parts.join(" · "))
+    }
+
+    fn session_label(&self) -> Option<String> {
+        self.view
+            .as_deref()
+            .filter(|view| !view.label.is_empty())
+            .map(|view| view.label.clone())
+    }
+
+    /// What the focused terminal calls itself.
+    fn focused_label(&self) -> Option<String> {
+        let window = self.view.as_deref()?.active_window()?;
+        self.block_label(window.focused_block_id.as_deref()?)
+    }
+
+    fn block_label(&self, block_id: &str) -> Option<String> {
+        let info = self.info.get(block_id)?;
+        let label = info.label();
+        (!label.is_empty()).then(|| label.to_owned())
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -121,6 +157,11 @@ impl App {
             }
             Message::Backend(backend::Event::View(view)) => {
                 self.status = String::new();
+                // A block the session no longer has is one nothing will ask
+                // about again. Its grid goes with `BlockGone`, which only
+                // means "no longer drawn", so the two are pruned apart.
+                let terminals = view.terminals();
+                self.info.retain(|block_id, _| terminals.contains(&block_id.as_str()));
                 self.view = Some(view);
                 self.push_sizes();
             }
@@ -134,6 +175,8 @@ impl App {
                 self.push_sizes();
             }
             Message::Backend(backend::Event::BlockGone { block_id }) => {
+                // Only the grid: a block that left the screen still has a tab
+                // naming it, and still reports what it is doing.
                 self.blocks.remove(&block_id);
                 self.reported.remove(&block_id);
             }
@@ -148,6 +191,16 @@ impl App {
                     trace_screen(&block_id, &block.screen);
                 }
             }
+            Message::Backend(backend::Event::Info { block_id, info }) => {
+                self.info.insert(block_id, info);
+            }
+            Message::Backend(backend::Event::Clipboard(text)) if !text.is_empty() => {
+                // A program copied with OSC 52. The server can be on another
+                // machine, so this client is the only thing that can reach
+                // the user's clipboard.
+                return iced::clipboard::write(text);
+            }
+            Message::Backend(backend::Event::Clipboard(_)) => {}
             Message::Backend(backend::Event::Failed(error)) => {
                 self.status = error;
             }
@@ -196,13 +249,8 @@ impl App {
                 let mut strip = row![].spacing(4).padding(4);
                 for window in &view.windows {
                     let active = view.active_window_id.as_deref() == Some(&window.window_id);
-                    let label = if window.label.is_empty() {
-                        "window".to_owned()
-                    } else {
-                        window.label.clone()
-                    };
                     strip = strip.push(
-                        button(text(label).size(13))
+                        button(self.tab_label(window))
                             .style(if active { button::primary } else { button::secondary })
                             .on_press(Message::FocusWindow(window.window_id.clone())),
                     );
@@ -234,6 +282,7 @@ impl App {
         let panes = Canvas::new(SessionCanvas {
             view: self.view.as_deref(),
             blocks: &self.blocks,
+            info: &self.info,
             status: &self.status,
         })
         .width(Length::Fill)
@@ -245,6 +294,39 @@ impl App {
             panes
         ]
         .into()
+    }
+
+    /// A window tab: a dot for the loudest thing happening in it, then what
+    /// to call it.
+    ///
+    /// The focused terminal's own title comes first, because Rex labels a new
+    /// window after its ID — "Window b80f9ead" says nothing a person wants,
+    /// while "cargo test" does. A window that was given a name keeps it.
+    fn tab_label(&self, window: &crate::session::Window) -> Element<'_, Message> {
+        let name = window
+            .focused_block_id
+            .as_deref()
+            .and_then(|block_id| self.block_label(block_id))
+            .or_else(|| (!window.label.is_empty()).then(|| window.label.clone()))
+            .unwrap_or_else(|| "window".to_owned());
+
+        let mut label = row![].spacing(5).align_y(iced::Alignment::Center);
+        if let Some(state) = self.window_state(window) {
+            label = label.push(text("\u{25cf}").size(11).color(color(state_color(state))));
+        }
+        label.push(text(name).size(13)).into()
+    }
+
+    /// The loudest Program Status state among a window's blocks.
+    fn window_state(&self, window: &crate::session::Window) -> Option<State> {
+        window
+            .layers
+            .iter()
+            .flat_map(|layer| &layer.blocks)
+            .filter_map(|block| self.info.get(&block.block_id))
+            .filter_map(|info| info.headline())
+            .map(|record| record.state)
+            .max_by_key(|state| state.urgency())
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -352,6 +434,7 @@ fn color(rgb: Rgb) -> Color {
 struct SessionCanvas<'a> {
     view: Option<&'a SessionView>,
     blocks: &'a HashMap<String, BlockView>,
+    info: &'a HashMap<String, Arc<BlockInfo>>,
     status: &'a str,
 }
 
@@ -423,6 +506,11 @@ impl canvas::Program<Message> for SessionCanvas<'_> {
             return vec![frame.into_geometry()];
         }
 
+        // With one pane on screen the tab already names it, so its own label
+        // would only cover output. With several, nothing else says which is
+        // which.
+        let named = panes.len() > 1;
+
         for pane in &panes {
             let (x, y, width, height) = pane.rect.scale(bounds.width, bounds.height);
             let region = Rectangle { x, y, width, height };
@@ -444,6 +532,9 @@ impl canvas::Program<Message> for SessionCanvas<'_> {
             frame.with_save(|frame| {
                 frame.translate(Vector::new(region.x, region.y));
                 draw_screen(frame, &block.screen, width, height);
+                if let Some(info) = self.info.get(&pane.block_id) {
+                    draw_badges(frame, info, width, named);
+                }
             });
 
             // A border, brighter on the focused pane, so splits read as panes.
@@ -558,6 +649,96 @@ fn draw_screen(frame: &mut Frame, screen: &Screen, width: f32, height: f32) {
             }
         }
     }
+}
+
+/// What a Program Status state looks like. Ordered the way a person reads
+/// them: red stops you, amber asks you something, blue is working, green is
+/// finished.
+fn state_color(state: State) -> Rgb {
+    match state {
+        State::Error => [0xc8, 0x4c, 0x4c],
+        State::Blocked => [0xd4, 0xa0, 0x4f],
+        State::Working => [0x5b, 0x90, 0xd0],
+        State::Done => [0x7f, 0xb3, 0x5e],
+        State::Idle => [0x5a, 0x5a, 0x62],
+    }
+}
+
+/// Draws what the server knows about a terminal over the top-right of its
+/// pane: what a program says it is doing, what it is listening on, and — when
+/// panes are split — what to call this one.
+///
+/// Nothing is drawn for a quiet terminal, so an idle pane is all output. The
+/// frame is already translated to the pane's origin.
+fn draw_badges(frame: &mut Frame, info: &BlockInfo, width: f32, named: bool) {
+    let mut chips: Vec<(String, Rgb, Rgb)> = Vec::new();
+
+    if let Some(record) = info.headline() {
+        let background = state_color(record.state);
+        chips.push((record.summary(), background, [0x14, 0x14, 0x18]));
+    }
+    if !info.ports.is_empty() {
+        chips.push((ports_label(info), [0x2a, 0x2a, 0x34], [0xa8, 0xb4, 0xc8]));
+    }
+    if named {
+        let label = info.label();
+        if !label.is_empty() {
+            chips.push((label.to_owned(), [0x22, 0x22, 0x2a], [0x8a, 0x8a, 0x96]));
+        }
+    }
+    if chips.is_empty() {
+        return;
+    }
+
+    let line = BADGE_FONT_SIZE + 2.0 * BADGE_PAD;
+    // Every chip has to fit the pane with a margin on both sides.
+    let room = width - 2.0 * BADGE_MARGIN - 2.0 * BADGE_PAD;
+    if room < BADGE_CHAR_WIDTH * 3.0 {
+        return;
+    }
+    let most = (room / BADGE_CHAR_WIDTH).floor() as usize;
+
+    let mut y = BADGE_MARGIN;
+    for (label, background, foreground) in chips {
+        let label = shorten(&label, most);
+        let chip = label.chars().count() as f32 * BADGE_CHAR_WIDTH + 2.0 * BADGE_PAD;
+        let x = width - BADGE_MARGIN - chip;
+
+        frame.fill_rectangle(Point::new(x, y), Size::new(chip, line), color(background));
+        frame.fill_text(Text {
+            content: label,
+            position: Point::new(x + BADGE_PAD, y + BADGE_PAD),
+            color: color(foreground),
+            size: BADGE_FONT_SIZE.into(),
+            font: Font::MONOSPACE,
+            ..Text::default()
+        });
+        y += line + 3.0;
+        if y + line > frame.height() {
+            return;
+        }
+    }
+}
+
+/// The ports a terminal is listening on, shortest useful form first.
+fn ports_label(info: &BlockInfo) -> String {
+    let mut ports: Vec<u16> = info.ports.iter().map(|port| port.port).collect();
+    ports.sort_unstable();
+    ports.dedup();
+    match ports.as_slice() {
+        [] => String::new(),
+        [one] => format!(":{one}"),
+        [first, rest @ ..] => format!(":{first} +{}", rest.len()),
+    }
+}
+
+/// Cuts a label to `most` characters, marking that it was cut.
+fn shorten(label: &str, most: usize) -> String {
+    if label.chars().count() <= most {
+        return label.to_owned();
+    }
+    let kept: String = label.chars().take(most.saturating_sub(1)).collect();
+    format!("{kept}…")
 }
 
 fn draw_lines(

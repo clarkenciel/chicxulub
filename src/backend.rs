@@ -4,10 +4,11 @@
 //! The UI never talks to the server directly. It sends [`Command`]s and
 //! receives [`Event`]s, and reads each block's grid through its [`Shared`].
 
+use crate::blockinfo::BlockInfo;
 use crate::control::{ControlClient, ControlConnection};
 use crate::data::DataConnection;
 use crate::keymap::KeyEvent;
-use crate::proto::{self, ClientInfo, EventMessage};
+use crate::proto::{self, BlockEvent, ClientInfo, EventMessage};
 use crate::session::{SessionSummary, SessionView};
 use crate::stream::{RexMessage, TerminalItem, TerminalStream};
 use crate::terminal::{Palette, Terminal};
@@ -23,6 +24,10 @@ use tokio::task::JoinHandle;
 
 /// How much of the screen to ask `format` for when seeding a grid.
 const SEED_MAX_BYTES: u64 = 256 * 1024;
+
+/// As much of one clipboard copy as the client will read back. A program can
+/// copy far more than belongs on a clipboard, and the read is in parts.
+const CLIPBOARD_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 /// What the UI asks the server to do.
 #[derive(Debug, Clone)]
@@ -53,6 +58,12 @@ pub enum Event {
     BlockGone { block_id: String },
     /// A block's grid changed. Sent once until the UI clears its dirty flag.
     Redraw { block_id: String },
+    /// What the server knows about a terminal besides its screen: its title,
+    /// directory, Program Status records and listening ports.
+    Info { block_id: String, info: Arc<BlockInfo> },
+    /// Text a program copied with OSC 52. The server may be on another
+    /// machine, so only the client can reach the user's clipboard.
+    Clipboard(String),
     Failed(String),
 }
 
@@ -144,6 +155,7 @@ async fn serve(endpoint: String, output: &mut Output) -> Result<()> {
         // them saves a `data.connect` round trip each.
         tickets: bootstrap_tickets(&bootstrap),
         streams: HashMap::new(),
+        info: HashMap::new(),
     };
 
     state.apply_view(output).await?;
@@ -325,6 +337,8 @@ struct Backend {
     view: Arc<SessionView>,
     tickets: HashMap<String, String>,
     streams: HashMap<String, Stream>,
+    /// What the server knows about each visible terminal besides its screen.
+    info: HashMap<String, BlockInfo>,
 }
 
 impl Backend {
@@ -357,6 +371,13 @@ impl Backend {
             self.send_sessions(output).await;
         }
 
+        // A terminal telling us something about itself: a new title, a
+        // directory, a Program Status report, a port, a clipboard write.
+        if let Some(block_event) = session_event.event.as_block_event() {
+            self.on_block_event(block_event, output).await;
+            return Ok(());
+        }
+
         // Every structural change is followed by `session_view_changed`, so
         // that one event is enough to keep the view current. It can arrive out
         // of order, so only a higher revision is worth a fetch.
@@ -373,6 +394,163 @@ impl Backend {
             }
         }
         Ok(())
+    }
+
+    /// Applies what a terminal reported about itself.
+    ///
+    /// Each of these events replaces part of the picture the client read once
+    /// when the block became visible; every one of the methods behind them
+    /// says to call it once and then follow its event.
+    async fn on_block_event(&mut self, event: BlockEvent, output: &mut Output) {
+        // A clipboard write is the one that isn't state: it is an action to
+        // take once, not something to keep.
+        if event.name == "clipboard_written" {
+            self.copy_to_clipboard(&event, output).await;
+            return;
+        }
+
+        // Only blocks that are drawn have info; one that isn't will read
+        // everything fresh when it next becomes visible.
+        let Some(info) = self.info.get_mut(&event.block_id) else { return };
+        let payload = event.payload.as_ref();
+        match event.name.as_str() {
+            "title_changed" => info.set_title(payload),
+            "pwd_changed" => info.set_pwd(payload),
+            "program_status_changed" => info.apply_status_change(payload),
+            "program_status_removed" => info.apply_status_removal(payload),
+            "ports_changed" => info.set_ports(payload),
+            "process_changed" => info.set_foreground(payload),
+            // Everything else a terminal sends is for a later milestone.
+            _ => return,
+        }
+        let info = Arc::new(info.clone());
+        let _ = output.send(Event::Info { block_id: event.block_id, info }).await;
+    }
+
+    /// Puts text a program copied with OSC 52 on the user's clipboard.
+    ///
+    /// The event carries the text itself unless it is empty or too large; a
+    /// large copy is kept on the server for about a minute and read back by
+    /// id.
+    async fn copy_to_clipboard(&self, event: &BlockEvent, output: &mut Output) {
+        let payload = event.payload.as_ref();
+        let text = payload
+            .and_then(|payload| payload.get("text"))
+            .and_then(Value::as_str);
+        if let Some(text) = text {
+            let _ = output.send(Event::Clipboard(text.to_owned())).await;
+            return;
+        }
+
+        // No text and no length means an empty copy, which is nothing to do.
+        let bytes = payload
+            .and_then(|payload| payload.get("bytes"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let Some(id) = payload.and_then(|payload| payload.get("id")).and_then(Value::as_u64)
+        else {
+            return;
+        };
+        if bytes == 0 {
+            return;
+        }
+
+        match self.read_clipboard(&event.block_id, id).await {
+            Ok(text) => {
+                let _ = output.send(Event::Clipboard(text)).await;
+            }
+            Err(error) => eprintln!("chicxulub: reading a clipboard copy: {error:#}"),
+        }
+    }
+
+    /// Reads one stored clipboard copy, in as many parts as it takes.
+    async fn read_clipboard(&self, block_id: &str, id: u64) -> Result<String> {
+        let mut text = String::new();
+        let mut offset = 0u64;
+        loop {
+            let reply = self
+                .control
+                .call_block(
+                    "com.superlogical.terminal.clipboard_read",
+                    &self.session_id,
+                    block_id,
+                    json!({ "id": id, "offset": offset }),
+                )
+                .await?
+                .payload;
+
+            let part = reply
+                .get("data")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("clipboard_read returned no data"))?;
+            offset += part.len() as u64;
+            text.push_str(part);
+
+            if reply.get("eof").and_then(Value::as_bool).unwrap_or(true) {
+                return Ok(text);
+            }
+            // A reply can be shorter than asked for, but never empty while
+            // more remains; without this a bad server would spin forever.
+            if part.is_empty() {
+                return Ok(text);
+            }
+            if text.len() > CLIPBOARD_MAX_BYTES {
+                return Ok(text);
+            }
+        }
+    }
+
+    /// Reads everything the server knows about a terminal besides its screen.
+    ///
+    /// Four calls, each the "call it once" half of a method that has an event
+    /// to follow. A block that answers none of them still gets an empty entry,
+    /// so its events have somewhere to land.
+    async fn fetch_info(&mut self, block_id: &str, output: &mut Output) {
+        let mut info = BlockInfo::default();
+
+        if let Ok(reply) = self.block_call("title", block_id).await {
+            info.set_title(Some(&reply));
+        }
+        if let Ok(reply) = self.block_call("pwd", block_id).await {
+            info.set_pwd(Some(&reply));
+        }
+        if let Ok(reply) = self.block_call("program_status", block_id).await {
+            for record in reply.get("records").and_then(Value::as_array).into_iter().flatten()
+            {
+                // The reply's records carry their own id and leave it out for
+                // the root, which is the shape the event wraps.
+                let id = record.get("id").and_then(Value::as_str).unwrap_or_default();
+                info.apply_status_change(Some(&json!({ "id": id, "record": record })));
+            }
+        }
+        if let Ok(reply) = self.block_call("ports", block_id).await {
+            info.set_ports(Some(&reply));
+        }
+        // What is actually running. `title` and `pwd` hold only what a
+        // program reported, and a shell without shell integration reports
+        // neither, so without this most panes have no name at all.
+        if let Ok(reply) = self.block_call("process", block_id).await {
+            info.set_process(Some(&reply));
+        }
+
+        self.info.insert(block_id.to_owned(), info.clone());
+        let _ = output
+            .send(Event::Info { block_id: block_id.to_owned(), info: Arc::new(info) })
+            .await;
+    }
+
+    /// One `com.superlogical.terminal` method on a block, with no arguments.
+    async fn block_call(&self, method: &str, block_id: &str) -> Result<Value> {
+        Ok(self
+            .control
+            .call_block(
+                &format!("com.superlogical.terminal.{method}"),
+                &self.session_id,
+                block_id,
+                json!({}),
+            )
+            .await?
+            .payload)
     }
 
     /// Tells the UI every session on the server, and which one it is showing.
@@ -510,9 +688,30 @@ impl Backend {
             }
         }
 
+        self.read_blocks(output).await;
         self.claim_blocks(&visible).await;
         let _ = output.send(Event::View(Arc::clone(&self.view))).await;
         Ok(())
+    }
+
+    /// Reads what the server knows about every terminal in the session, and
+    /// forgets the ones that have gone.
+    ///
+    /// Every window, not only the one on screen: a tab names the terminal
+    /// behind it, and a tab for a window you can't see is exactly the one
+    /// that has to say what is happening in it. Block events already arrive
+    /// for the whole attached session, so following them costs nothing extra.
+    async fn read_blocks(&mut self, output: &mut Output) {
+        let known: Vec<String> =
+            self.view.terminals().into_iter().map(str::to_owned).collect();
+
+        self.info.retain(|block_id, _| known.contains(block_id));
+        for block_id in &known {
+            if self.info.contains_key(block_id) {
+                continue;
+            }
+            self.fetch_info(block_id, output).await;
+        }
     }
 
     /// Takes the focused block and asks for the rest.

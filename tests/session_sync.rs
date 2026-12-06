@@ -79,7 +79,10 @@ impl Harness {
                 self.sessions = sessions;
                 self.current = current;
             }
-            Ok(Some(Event::Redraw { .. })) => {}
+            // Milestone 4's events; this test is about the session model.
+            Ok(Some(Event::Redraw { .. }))
+            | Ok(Some(Event::Info { .. }))
+            | Ok(Some(Event::Clipboard(_))) => {}
             Ok(Some(Event::Failed(error))) => {
                 panic!("the backend failed while waiting for {what}: {error}")
             }

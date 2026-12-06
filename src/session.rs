@@ -334,6 +334,20 @@ impl SessionView {
             .or_else(|| self.windows.first())
     }
 
+    /// Every terminal block in the session, in every window, drawn or not.
+    ///
+    /// Wider than [`SessionView::visible_blocks`]: a window that isn't on
+    /// screen still has a tab, and the tab names what is running behind it.
+    pub fn terminals(&self) -> Vec<&str> {
+        self.windows
+            .iter()
+            .flat_map(|window| window.layers.iter())
+            .flat_map(|layer| layer.blocks.iter())
+            .filter(|block| block.is_terminal())
+            .map(|block| block.block_id.as_str())
+            .collect()
+    }
+
     /// Every block that is drawn right now, without repeats. These are the
     /// blocks that need a data stream.
     pub fn visible_blocks(&self) -> Vec<String> {

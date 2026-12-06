@@ -2,6 +2,7 @@
 //! all scrollback; everything here exists to show it and to send input back.
 
 pub mod backend;
+pub mod blockinfo;
 pub mod control;
 pub mod data;
 pub mod http;

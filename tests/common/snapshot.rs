@@ -22,6 +22,7 @@
 #![allow(dead_code)]
 
 use chicxulub::backend::{self, Shared};
+use chicxulub::blockinfo::BlockInfo;
 use chicxulub::session::{Pane, SessionSummary, SessionView};
 use chicxulub::terminal::{Palette, Rgb, Terminal};
 use chicxulub::ui::{self, App, Message};
@@ -101,6 +102,16 @@ impl Scene {
         self.send(backend::Event::Block {
             block_id: block_id.to_owned(),
             shared: Arc::new(Shared::new(terminal)),
+        });
+        self
+    }
+
+    /// What the server knows about a block besides its screen: its title,
+    /// directory, Program Status records and ports.
+    pub fn info(mut self, block_id: &str, info: BlockInfo) -> Self {
+        self.send(backend::Event::Info {
+            block_id: block_id.to_owned(),
+            info: Arc::new(info),
         });
         self
     }

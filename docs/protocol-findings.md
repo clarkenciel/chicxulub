@@ -208,6 +208,54 @@ either `event_scope: "all"` or a real `session.attach` on that session. The desi
 asks for `event_scope: "session"`, which **excludes `block_event` for sessions it did not
 individually attach** — fine for v1, since it attaches the session it shows.
 
+## Block event payloads
+
+The 30 events above are the *control* events, and the reference documents them. A terminal's own
+events arrive inside one of them — a `block_event` inside a `session_event` — and the reference
+documents neither their payloads nor even their names. They come from `block_creator.list`, under
+`creators[].api.events`, which is an **object keyed by event name**, not an array; each value is the
+payload's JSON Schema. `rex api call block_creator.list` prints the lot.
+
+`com.superlogical.terminal` sends fifteen: `bell`, `child_exited`, `clipboard_written`,
+`desktop_notification`, `ports_changed`, `process_changed`, `program_resume_changed`,
+`program_status_changed`, `program_status_removed`, `progress_report`, `pwd_changed`,
+`selection_copied`, `size_changed`, `title_changed`, `url_clicked`.
+
+The ones Milestone 4 reads:
+
+| Event | Payload |
+| --- | --- |
+| `title_changed` | `title` (required), `owner` (`{pid, name}` or null) |
+| `pwd_changed` | `pwd` (required; a `file://` URL from OSC 7, a plain path from OSC 9 or 1337), `owner` |
+| `program_status_changed` | `id` (required), `record` (required), `reason` (required, today always `report`). `record` holds `id`, `state`, `kind`, `progress`, `app`, `effective_app`, `title`, `msg`, `updated_at`, `owner` |
+| `program_status_removed` | `ids` (required, never empty; the root record is `""`), `reason` (`clear`, `child_exited`, `reset`, `prompt`, `foreground`, `evicted`) |
+| `ports_changed` | The whole `ports` reply: `status`, `ports`, `processes`, and `truncated`/`id` when it didn't fit |
+| `clipboard_written` | `text` (left out when empty or too large), `id`, `bytes`. No `text` with a non-zero `bytes` means read it with `clipboard_read` |
+| `process_changed` | `generation`, `foreground` (or null), `ancestors`. Not `child`: the process the terminal started never changes, so it comes only from the `process` reply |
+
+A process object omits the fields it doesn't have rather than sending null — `script` and `cwd`
+are simply absent — while `foreground` and `child` themselves are null when there is none. And
+`title` and `pwd` hold only what a *program* reported, so a shell without shell integration leaves
+both empty; `process` is what the server knows regardless. See the learnings log.
+
+Three things about them are easy to get wrong:
+
+- **The event's `id` and the record's `id` are different fields.** On `program_status_changed` the
+  event's `id` is always present, as an empty string for the root record; the record's own `id` is
+  *left out* for the root. Read the event's.
+- **A changed event only fires on a change; a report event fires on every report.** A program that
+  prints the same title again produces no `title_changed`, while `program_status_changed` is sent
+  "for every report, even one that changes only `updated_at`". So a client that misses a title event
+  gets no second chance until the title really changes — which is why reading each field once when
+  a block becomes visible is not an optimisation but the thing that makes it correct.
+- **`title_changed` and `pwd_changed` are coalesced**, so they arrive on the server's schedule and
+  can land *after* a `program_status_changed` the program printed earlier. Event order on the
+  control connection is not the order the program wrote the sequences.
+
+**`block_event` does reach a bootstrap client.** The note under Open question 4 was right: our
+`session.bootstrap` with `event_scope: "session"` attaches the session it shows, and that attach is
+what carries `block_event`. Confirmed live in `tests/rex_features.rs`.
+
 ## Open question 5 — Kitty graphics
 
 **Settled by construction, not worth v1 work.** The stream is "everything the terminal's program

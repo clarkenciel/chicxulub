@@ -19,6 +19,70 @@ repeat them.
 
 ---
 
+## 2026-12-05 — `title` and `pwd` are what a program said, not what is true
+
+**What we found.** Every tab opened as "Window bbe473c4". The client was right and the design doc's
+Rex integration table was the thing at fault: it maps "Title and working directory" to the `title`
+and `pwd` methods, and those hold only what a program **reported** — OSC 0 for the title, OSC 7 for
+the directory. A shell with no shell integration reports neither, which is the ordinary case, so
+both come back empty forever and there is nothing to name a pane with. Checked against the live
+server: `{"title":""}` and `{}` for a zsh sitting at its prompt.
+
+What the server knows anyway is in `process`, and it is the better answer: `child` is the process
+the terminal started, `foreground` is the shell at its prompt or the command it is running, and
+`process_changed` follows it. For the same block that had no title, `foreground` was `hx`.
+
+**Why it matters.** It is the difference between a client that names every tab and one that names
+none, and it isn't visible from the method list — `title` and `pwd` look like the obvious answer
+and quietly aren't.
+
+**What changed.** `src/blockinfo.rs` keeps both processes and names a terminal in this order: a
+title a program set, else the command running in it, else its directory, else the shell's own name.
+"The command running in it" is a foreground process whose pid differs from the child's — a shell at
+its prompt *is* its own foreground process, and "chicxulub" says more there than "zsh" does.
+
+**Name a process by `argv0`, not by `name`.** The reference says to use "the first of script,
+argv0, and name that is present", and on NixOS the reason is plain: `sleep` resolves through a
+symlink into a multi-call binary, so `name` is `coreutils` and only `argv0` says `sleep`.
+
+**Also, two things about testing this.** A command only becomes the foreground process when the
+shell puts it in its own process group, so `sh -c 'sleep 900'` reports the shell — the test needs
+`sh -mc` to turn job control on, and a trailing `; true` to stop the shell execing a lone final
+command into itself. And the client now reads every window's terminals rather than only the drawn
+ones: a tab for a window you can't see is exactly the one that has to say what is happening behind
+it. Block events already arrive for the whole attached session, so following them costs nothing.
+
+## 2026-12-05 — "Changed" events fire on change; "report" events fire on every report
+
+**What we found.** A terminal's own events don't behave alike, and the difference decides how a
+client has to read them. `program_status_changed` is sent "for every report, even one that changes
+only `updated_at`", so a client that misses one gets another a moment later. `title_changed` and
+`pwd_changed` are sent only when the value actually *changes*, and are coalesced on top of that —
+"some changes are skipped, but the newest is always sent". A program that prints the same title
+again produces nothing at all.
+
+Both halves bit. A test whose program looped printing the same title, directory and status every
+second saw the status arrive and the title never, because the title changed exactly once and that
+one event landed before the client was listening. And because the coalescing runs on the server's
+own schedule, `title_changed` can arrive *after* a `program_status_changed` the program printed
+earlier — event order on the control connection is not the order the program wrote the sequences.
+
+**Why it matters.** It makes "call it once and then follow the event", which every one of these
+methods says in its own description, load-bearing rather than an optimisation: without the read at
+attach there is no second chance at a title. And it rules out writing a test — or a client — that
+infers one event from another having arrived.
+
+**What changed.** `src/backend.rs` reads `title`, `pwd`, `program_status` and `ports` once when a
+block becomes visible and then follows the events, and `tests/rex_features.rs` waits for the whole
+picture rather than for one event it assumes implies the rest. The payload shapes are in
+[protocol-findings.md](./protocol-findings.md) — they are not in the API reference at all, which
+documents the methods but not the block events; they come from `block_creator.list`, where
+`api.events` is an object keyed by event name.
+
+**Also.** `block_event` does reach a client that bootstrapped with `event_scope: "session"`: the
+bootstrap's attach to the session it shows is what carries it. That was a prediction in the
+findings doc and is now a passing test.
+
 ## 2026-12-05 — The renderer can now be read back, and it catches what it was built for
 
 **What we found.** `iced_test`'s `Simulator` will build the real widget tree without a window and
