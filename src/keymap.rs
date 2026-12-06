@@ -101,6 +101,28 @@ pub fn mods_string(modifiers: Modifiers) -> String {
     parts.join("+")
 }
 
+/// The text a key really typed, with control characters dropped.
+///
+/// iced takes its `text` from winit's `text_with_all_modifiers()`, so Ctrl+F
+/// arrives as `U+0006` and Enter as `\r`. Those are *encodings* of a key, not
+/// text the key typed, and passing them on makes the server encode the wrong
+/// thing: given `key_f` + `ctrl` + text `U+0006` it emits `CSI 6;5u`, the Kitty
+/// form of "ctrl + U+0006", instead of the plain `0x06` byte a shell reads as
+/// `forward-char`. Left empty, the server encodes the key itself and gets it
+/// right.
+fn typed_text(text: Option<&str>) -> String {
+    let text = text.unwrap_or_default();
+    if text.chars().all(is_control) {
+        return String::new();
+    }
+    text.to_owned()
+}
+
+/// C0 controls and DEL, which no key "types".
+fn is_control(c: char) -> bool {
+    (c as u32) < 0x20 || c == '\u{7f}'
+}
+
 /// The code point a key types without shift, or 0 when it types nothing.
 fn unshifted_codepoint(key: &Key) -> u32 {
     match key {
@@ -126,7 +148,7 @@ pub fn key_event(
     text: Option<&str>,
     action: KeyAction,
 ) -> KeyEvent {
-    let text = text.unwrap_or_default().to_owned();
+    let text = typed_text(text);
     let unshifted = unshifted_codepoint(key);
 
     let consumed = if modifiers.shift()
@@ -152,6 +174,7 @@ pub fn key_event(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iced::keyboard::key::Named;
 
     fn name(code: Code) -> String {
         code_name(Physical::Code(code))
@@ -288,5 +311,56 @@ mod tests {
             serde_json::to_string(&KeyAction::Release).unwrap(),
             "\"release\""
         );
+    }
+
+    #[test]
+    fn a_ctrl_combination_types_no_text() {
+        // iced reports winit's text_with_all_modifiers, so ctrl+f arrives as
+        // U+0006. Passing that on makes the server emit CSI 6;5u instead of
+        // the 0x06 byte a shell acts on.
+        let event = key_event(
+            Physical::Code(Code::KeyF),
+            &Key::Character("f".into()),
+            Modifiers::CTRL,
+            Some("\u{6}"),
+            KeyAction::Press,
+        );
+        assert_eq!(event.text, "", "the control character must not be sent as text");
+        assert_eq!(event.key, "key_f");
+        assert_eq!(event.mods, "ctrl");
+        assert_eq!(event.unshifted_codepoint, 'f' as u32);
+    }
+
+    #[test]
+    fn enter_tab_and_backspace_type_no_text_either() {
+        for (code, named, raw) in [
+            (Code::Enter, Named::Enter, "\r"),
+            (Code::Tab, Named::Tab, "\t"),
+            (Code::Backspace, Named::Backspace, "\u{8}"),
+            (Code::Escape, Named::Escape, "\u{1b}"),
+        ] {
+            let event = key_event(
+                Physical::Code(code),
+                &Key::Named(named),
+                Modifiers::empty(),
+                Some(raw),
+                KeyAction::Press,
+            );
+            assert_eq!(event.text, "", "{code:?} should carry no text");
+        }
+    }
+
+    #[test]
+    fn ordinary_text_still_comes_through() {
+        for (ch, raw) in [("a", "a"), ("A", "A"), ("é", "é"), ("1", "1")] {
+            let event = key_event(
+                Physical::Code(Code::KeyA),
+                &Key::Character(ch.into()),
+                Modifiers::empty(),
+                Some(raw),
+                KeyAction::Press,
+            );
+            assert_eq!(event.text, raw);
+        }
     }
 }

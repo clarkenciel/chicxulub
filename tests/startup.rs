@@ -159,3 +159,93 @@ fn a_server_with_no_sessions_gets_one() {
         println!("created a session with one terminal on an empty server");
     });
 }
+
+/// A session outlives its last window, so a session whose shell exited stays
+/// on the server with nothing in it. `session.bootstrap` can hand the client
+/// exactly that one, which used to leave an empty window on screen while
+/// another session held the real terminal.
+#[test]
+#[ignore = "needs a rex binary; run with --ignored"]
+fn an_empty_session_does_not_leave_an_empty_window() {
+    let Some(server) = TestServer::start() else {
+        panic!("no rex binary: set $REX_BIN or put rex on PATH");
+    };
+
+    // Two sessions, shaped the way the client makes them.
+    for _ in 0..2 {
+        server.rex(&[
+            "api", "call", "session.create",
+            r#"{"initial_windows":[{"layout":{"block":{"flavor":"com.superlogical.terminal.shell"}}}]}"#,
+        ]);
+    }
+    let listed: serde_json::Value =
+        serde_json::from_str(&server.rex(&["api", "call", "session.list"])).expect("list");
+    let first = listed["sessions"][0]["session_id"].as_str().expect("a session").to_owned();
+
+    // Close the first one's only window, leaving the session behind with
+    // none — the state a session reaches on its own when its shell exits.
+    // Closing it through the API rather than by typing `exit` keeps the setup
+    // deterministic; a login shell may not read what it is sent.
+    let view: serde_json::Value = serde_json::from_str(
+        &server.rex(&["api", "call", "-s", &first, "session.view"]),
+    )
+    .expect("view");
+    let window = view["windows"][0]["window_id"].as_str().expect("a window").to_owned();
+    server.rex(&[
+        "api", "call", "-s", &first, "session.close_window",
+        &format!("{{\"window_id\":\"{window}\"}}"),
+    ]);
+
+    let runtime = tokio::runtime::Runtime::new().expect("a tokio runtime");
+    runtime.block_on(async {
+        // Wait for the window to go away, so bootstrap really sees an empty one.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let view: serde_json::Value = serde_json::from_str(
+                &server.rex(&["api", "call", "-s", &first, "session.view"]),
+            )
+            .expect("view");
+            // An empty session leaves `windows` out altogether, so a missing
+            // key counts as none.
+            if view["windows"].as_array().map_or(0, Vec::len) == 0 {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "the window never closed");
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        let (output, mut events) = mpsc::channel::<Event>(256);
+        let endpoint = server.endpoint.clone();
+        tokio::spawn(async move { backend::run(endpoint, output).await });
+
+        let mut commands: Option<tokio::sync::mpsc::UnboundedSender<BackendCommand>> = None;
+        let mut panes = 0;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while panes == 0 {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!remaining.is_zero(), "the client never showed a pane");
+            match tokio::time::timeout(remaining, events.next()).await {
+                Ok(Some(Event::Ready { commands: sender })) => commands = Some(sender),
+                Ok(Some(Event::View(view))) => {
+                    panes = view.active_window().map(|w| w.panes().len()).unwrap_or(0);
+                }
+                Ok(Some(Event::Failed(error))) => panic!("the backend failed: {error}"),
+                Ok(Some(_)) => {}
+                Ok(None) => panic!("the backend stopped"),
+                Err(_) => panic!("timed out"),
+            }
+        }
+        assert!(commands.is_some());
+        assert_eq!(panes, 1, "it should show the session that has a window");
+
+        // And it should not have piled up a third session to get there.
+        let listed: serde_json::Value =
+            serde_json::from_str(&server.rex(&["api", "call", "session.list"])).expect("list");
+        assert_eq!(
+            listed["sessions"].as_array().map(Vec::len),
+            Some(2),
+            "no new session should have been created"
+        );
+        println!("landed on the session with a window, and made no new one");
+    });
+}

@@ -19,6 +19,67 @@ repeat them.
 
 ---
 
+## 2026-12-05 — A session outlives its last window, and bootstrap will hand you that one
+
+**What we found.** Starting against a server that already had sessions sometimes opened to an
+empty window, while `rex window ls` plainly showed a window existing. A session does not end when
+its last window closes: a session whose shell exited stays on the server with nothing in it, and
+`session.bootstrap` attaches "the first session it can", which can be exactly that one. The client
+then had a valid view with no windows and nothing to draw, and no way out of it.
+
+It compounded itself. Because the client used to create a session whenever bootstrap reported
+none, each start could leave another labelless session behind — `dusty-grotto`, `sunlit-cove` and
+friends are the server's own generated labels, so a pile of them is a pile of sessions *we* made.
+
+**Why it matters.** The failure looks like the client has lost the server rather than like it
+picked the wrong session, and nothing on screen says which session is being shown.
+
+**What changed.** `open_session` in `src/backend.rs` now prefers a session that actually has
+windows, attaching to the others before making anything new; if every session is empty it opens a
+window in the one it has rather than creating another session; and only a server with no sessions
+at all gets a fresh one. `tests/startup.rs` builds the exact state — two sessions, one emptied —
+and checks the client lands on the one with a window and creates nothing.
+
+**Also.** An empty session's view omits `windows` rather than sending null, which `#[serde(default)]`
+already handled — but the reference documents these arrays as "array of objects or null", and serde
+rejects an explicit null even with a default. They now go through a deserializer that treats null
+as empty, with tests for both shapes.
+
+## 2026-12-05 — A ctrl combination must not pass its control character on as text
+
+**What we found.** Ctrl+F, Ctrl+B and Ctrl+P did nothing in a shell. iced takes its `text` from
+winit's `text_with_all_modifiers()`, so Ctrl+F arrives carrying `U+0006` — and we forwarded that as
+the text the key typed. Given `key_f` + `ctrl` + text `U+0006`, the server encoded "ctrl plus
+U+0006", which has no legacy form, so it emitted the Kitty sequence `CSI 6;5u`. A shell ignores
+that, so the keys appeared dead. With the text left empty the server encodes the key itself and
+sends `0x06`, which is `forward-char`.
+
+**Why it matters.** It fails silently and looks like the shell's fault rather than the client's,
+and the same mistake covers Enter, Tab, Backspace and Escape, whose `text` is also a control
+character.
+
+**What changed.** `src/keymap.rs` drops text that is entirely C0 controls or DEL, since a key that
+"types" a control character is really an encoding of that key, not text. `tests/input.rs` checks
+the three keys arrive as `0x06`, `0x02` and `0x10` by reading them back through `cat -v`.
+
+## 2026-12-05 — iced's `with_clip` silently drops every mesh inside it
+
+**What we found.** There was no cursor, and an editor's selections never appeared. Both are
+rectangles, and `Frame::with_clip` renders the text drawn inside it while quietly discarding the
+meshes. A magenta square drawn at the clip's own origin didn't appear either, so it isn't a
+coordinate problem: inside a clip, `fill_rectangle` and `fill` simply don't reach the screen, and
+only `fill_text` does.
+
+**Why it matters.** Backgrounds and the cursor are the parts of a terminal that aren't glyphs, so
+this removed exactly the half of the renderer that text hides. It also explains why milestone 2
+looked perfect: that version had no clip at all, and the clip arrived with panes in milestone 3.
+
+**What changed.** `src/ui.rs` translates with `with_save` instead and draws only the cells that fit
+in the pane, so the content stays inside without a clip region. The deeper lesson is that the
+headless tests could not have caught any of it — every grid held the right cells the whole time —
+and that the design doc's snapshot layer (`checks.snapshots`, `iced_test`) is the only thing that
+would. That layer is still unbuilt, and until it exists the renderer needs eyes on it.
+
 ## 2026-12-05 — Starting a server is a CLI call, not something to reimplement
 
 **What we found.** `rex server start` is idempotent, returns only once the server is accepting

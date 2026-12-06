@@ -120,17 +120,7 @@ async fn serve(endpoint: String, output: &mut Output) -> Result<()> {
         .await?
         .payload;
 
-    let view = match bootstrap
-        .get("selected_session")
-        .and_then(|selected| selected.get("view"))
-    {
-        Some(view) if !view.is_null() => {
-            serde_json::from_value(view.clone()).context("reading the session's view")?
-        }
-        // A server with no sessions yet: make one, so the client opens to a
-        // terminal rather than to an error.
-        _ => create_session(&control).await?,
-    };
+    let view = open_session(&control, &bootstrap).await?;
 
     let (command_tx, mut commands) = mpsc::unbounded_channel::<Command>();
     output
@@ -165,6 +155,97 @@ async fn serve(endpoint: String, output: &mut Output) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Picks a session to show, and makes sure it has something in it.
+///
+/// `session.bootstrap` attaches "the first session it can", which can be one
+/// with no windows: a session outlives its last window, so a session whose
+/// shell exited stays on the server as an empty shell of itself. Attaching to
+/// that one leaves the client with nothing to draw while another session holds
+/// the real terminal, so prefer a session that has windows, and give the one
+/// we land on a window if none has any.
+async fn open_session(control: &ControlClient, bootstrap: &Value) -> Result<SessionView> {
+    let selected = bootstrap
+        .get("selected_session")
+        .and_then(|selected| selected.get("view"))
+        .filter(|view| !view.is_null())
+        .map(|view| serde_json::from_value::<SessionView>(view.clone()))
+        .transpose()
+        .context("reading the session's view")?;
+
+    if let Some(view) = &selected
+        && !view.windows.is_empty()
+    {
+        return Ok(selected.expect("just checked"));
+    }
+
+    // Look at the server's other sessions before making anything new.
+    let others: Vec<String> = bootstrap
+        .get("attach_all")
+        .and_then(|attach| attach.get("sessions"))
+        .and_then(Value::as_array)
+        .map(|sessions| {
+            sessions
+                .iter()
+                .filter_map(|session| session.get("session_id")?.as_str())
+                .filter(|id| selected.as_ref().is_none_or(|view| view.session_id != *id))
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
+
+    for session_id in others {
+        let view = attach_session(control, &session_id).await?;
+        if !view.windows.is_empty() {
+            return Ok(view);
+        }
+    }
+
+    // Every session is empty, or there are none at all.
+    match selected {
+        Some(view) => add_window(control, view).await,
+        None => create_session(control).await,
+    }
+}
+
+/// Attaches to a session and reads its view.
+async fn attach_session(control: &ControlClient, session_id: &str) -> Result<SessionView> {
+    let attached = control
+        .call("session.attach", json!({ "session_id": session_id }))
+        .await
+        .with_context(|| format!("attaching to {session_id}"))?
+        .payload;
+    serde_json::from_value(
+        attached
+            .get("view")
+            .cloned()
+            .ok_or_else(|| anyhow!("session.attach returned no view"))?,
+    )
+    .context("reading the session's view")
+}
+
+/// Gives an empty session a window with one shell, and returns the new view.
+async fn add_window(control: &ControlClient, view: SessionView) -> Result<SessionView> {
+    control
+        .call(
+            "session.new_window",
+            json!({
+                "session_id": view.session_id,
+                "layout": { "block": { "flavor": "com.superlogical.terminal.shell" } },
+                "focus": true,
+            }),
+        )
+        .await
+        .context("opening a window in the empty session")?;
+
+    let session_id = view.session_id.clone();
+    let refreshed = control
+        .call("session.view", json!({ "session_id": session_id }))
+        .await
+        .context("reading the session's view")?
+        .payload;
+    serde_json::from_value(refreshed).context("reading the session's view")
 }
 
 /// Creates a session holding one shell, and attaches to it.

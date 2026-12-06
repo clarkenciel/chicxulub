@@ -169,3 +169,100 @@ fn keys_reach_the_program_and_resize_follows_the_owner() {
         }
     });
 }
+
+/// Ctrl combinations must reach the program as their control byte.
+///
+/// iced takes its `text` from winit's `text_with_all_modifiers()`, so Ctrl+F
+/// arrives carrying `U+0006`. Passing that on as typed text made the server
+/// encode "ctrl + U+0006" as `CSI 6;5u`, which a shell ignores — so Ctrl+F,
+/// Ctrl+B and Ctrl+P appeared to do nothing.
+#[test]
+#[ignore = "needs a rex binary; run with --ignored"]
+fn ctrl_keys_arrive_as_control_bytes() {
+    let Some(server) = TestServer::start() else {
+        panic!("no rex binary: set $REX_BIN or put rex on PATH");
+    };
+
+    // `cat -v` prints control characters as ^X, so what the program received
+    // is visible on screen.
+    let created = server.rex(&["new", "ctrl", "--json", "--", "cat", "-v"]);
+    let created: Value = serde_json::from_str(&created).expect("session.create");
+    let session_id = created["session_id"].as_str().expect("session_id").to_owned();
+    let block_id = created["initial_windows"][0]["block_ids"][0]
+        .as_str()
+        .expect("the block")
+        .to_owned();
+
+    let runtime = tokio::runtime::Runtime::new().expect("a tokio runtime");
+    runtime.block_on(async {
+        let transport = UnixTransport::new(&server.endpoint).expect("the endpoint");
+        let connection = ControlConnection::open(
+            &transport,
+            ClientInfo::app("chicxulub-ctrl", env!("CARGO_PKG_VERSION")),
+            None,
+        )
+        .await
+        .expect("control connection");
+        let (control, _events) = connection.spawn();
+        control
+            .call("session.attach", json!({ "session_id": session_id }))
+            .await
+            .expect("session.attach");
+
+        // Exactly what iced reports for each combination.
+        for (code, letter, raw) in [
+            (Code::KeyF, "f", "\u{6}"),
+            (Code::KeyB, "b", "\u{2}"),
+            (Code::KeyP, "p", "\u{10}"),
+        ] {
+            let event = key_event(
+                Physical::Code(code),
+                &Key::Character(letter.into()),
+                Modifiers::CTRL,
+                Some(raw),
+                KeyAction::Press,
+            );
+            assert_eq!(event.text, "", "a ctrl combination types no text");
+            control
+                .call(
+                    "client.key",
+                    json!({
+                        "session_id": session_id,
+                        "block_id": block_id,
+                        "key": event,
+                    }),
+                )
+                .await
+                .expect("client.key");
+        }
+
+        // Enter, so `cat` flushes the line it has read.
+        type_key(
+            &control,
+            &session_id,
+            &block_id,
+            Code::Enter,
+            Key::Named(Named::Enter),
+            Some("\r"),
+        )
+        .await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = screen_text(&control, &session_id, &block_id).await;
+            if text.contains("^F^B^P") {
+                assert!(
+                    !text.contains("[6;5u"),
+                    "the keys should not arrive as CSI u sequences:\n{text}"
+                );
+                println!("ctrl+f, ctrl+b and ctrl+p arrived as 0x06, 0x02 and 0x10");
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the control bytes never reached the program:\n{text}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+}

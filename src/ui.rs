@@ -124,6 +124,7 @@ impl App {
                     if let Ok(terminal) = block.shared.terminal.lock() {
                         block.screen = terminal.screen();
                     }
+                    trace_screen(&block_id, &block.screen);
                 }
             }
             Message::Backend(backend::Event::Failed(error)) => {
@@ -391,11 +392,12 @@ impl canvas::Program<Message> for SessionCanvas<'_> {
                 continue;
             };
 
-            // `with_clip` clips to the region but leaves the transform alone,
-            // so without this every pane would draw at the canvas origin and
-            // be clipped away. Translate first, then draw in pane coordinates.
-            frame.with_clip(region, |frame| {
-                frame.translate(Vector::new(x, y));
+            // Not `with_clip`: in iced 0.14 a mesh drawn inside one never
+            // reaches the screen, while text does, which silently loses every
+            // background and the cursor. Translating and drawing only the
+            // cells that fit keeps the pane's content inside it without one.
+            frame.with_save(|frame| {
+                frame.translate(Vector::new(region.x, region.y));
                 draw_screen(frame, &block.screen, width, height);
             });
 
@@ -416,6 +418,9 @@ impl canvas::Program<Message> for SessionCanvas<'_> {
 }
 
 /// Draws one grid at the frame's origin.
+///
+/// Only the cells that fit in `width` by `height` are drawn, which keeps a
+/// pane's content inside it without a clip region.
 fn draw_screen(frame: &mut Frame, screen: &Screen, width: f32, height: f32) {
     frame.fill_rectangle(
         Point::ORIGIN,
@@ -426,12 +431,14 @@ fn draw_screen(frame: &mut Frame, screen: &Screen, width: f32, height: f32) {
         return;
     }
     let (cell_w, cell_h) = cell_size();
+    let cols = screen.cols.min((width / cell_w).floor().max(0.0) as usize);
+    let rows = screen.rows.min((height / cell_h).floor().max(0.0) as usize);
 
     // Backgrounds first, as runs of equal colour, so a filled line is one
     // rectangle instead of eighty.
-    for row in 0..screen.rows {
+    for row in 0..rows {
         let mut col = 0;
-        while col < screen.cols {
+        while col < cols {
             let Some(cell) = screen.cell(col, row) else { break };
             if cell.bg == screen.background {
                 col += 1;
@@ -439,7 +446,7 @@ fn draw_screen(frame: &mut Frame, screen: &Screen, width: f32, height: f32) {
             }
             let start = col;
             let bg = cell.bg;
-            while col < screen.cols && screen.cell(col, row).map(|cell| cell.bg) == Some(bg) {
+            while col < cols && screen.cell(col, row).map(|cell| cell.bg) == Some(bg) {
                 col += 1;
             }
             frame.fill_rectangle(
@@ -451,8 +458,8 @@ fn draw_screen(frame: &mut Frame, screen: &Screen, width: f32, height: f32) {
     }
 
     // Then one glyph per cell, each at its own cell origin.
-    for row in 0..screen.rows {
-        for col in 0..screen.cols {
+    for row in 0..rows {
+        for col in 0..cols {
             let Some(cell) = screen.cell(col, row) else { continue };
             if cell.underline || cell.strikeout {
                 draw_lines(frame, cell, col, row, cell_w, cell_h);
@@ -471,36 +478,38 @@ fn draw_screen(frame: &mut Frame, screen: &Screen, width: f32, height: f32) {
         }
     }
 
-    if let Some((col, row)) = screen.cursor {
-        let x = col as f32 * cell_w;
-        let y = row as f32 * cell_h;
-        let cursor = color(screen.foreground);
-        match screen.cursor_shape {
-            CursorShape::Underline => frame.fill_rectangle(
-                Point::new(x, y + cell_h - 2.0),
-                Size::new(cell_w, 2.0),
-                cursor,
-            ),
-            CursorShape::Beam => {
-                frame.fill_rectangle(Point::new(x, y), Size::new(2.0, cell_h), cursor)
-            }
-            CursorShape::Hidden => {}
-            // Block, and anything a newer rio-vt adds.
-            _ => {
-                frame.fill_rectangle(Point::new(x, y), Size::new(cell_w, cell_h), cursor);
-                if let Some(cell) = screen.cell(col, row)
-                    && cell.ch != ' '
-                    && cell.ch != '\0'
-                {
-                    frame.fill_text(Text {
-                        content: cell.ch.to_string(),
-                        position: Point::new(x, y),
-                        color: color(screen.background),
-                        size: FONT_SIZE.into(),
-                        font: Font::MONOSPACE,
-                        ..Text::default()
-                    });
-                }
+    let Some((col, row)) = screen.cursor else { return };
+    if col >= cols || row >= rows {
+        return;
+    }
+    let x = col as f32 * cell_w;
+    let y = row as f32 * cell_h;
+    let cursor = color(screen.foreground);
+    match screen.cursor_shape {
+        CursorShape::Underline => frame.fill_rectangle(
+            Point::new(x, y + cell_h - 2.0),
+            Size::new(cell_w, 2.0),
+            cursor,
+        ),
+        CursorShape::Beam => {
+            frame.fill_rectangle(Point::new(x, y), Size::new(2.0, cell_h), cursor)
+        }
+        CursorShape::Hidden => {}
+        // Block, and anything a newer rio-vt adds.
+        _ => {
+            frame.fill_rectangle(Point::new(x, y), Size::new(cell_w, cell_h), cursor);
+            if let Some(cell) = screen.cell(col, row)
+                && cell.ch != ' '
+                && cell.ch != '\0'
+            {
+                frame.fill_text(Text {
+                    content: cell.ch.to_string(),
+                    position: Point::new(x, y),
+                    color: color(screen.background),
+                    size: FONT_SIZE.into(),
+                    font: Font::MONOSPACE,
+                    ..Text::default()
+                });
             }
         }
     }
@@ -540,4 +549,31 @@ fn backend_stream(
     Box::pin(iced::stream::channel(64, move |output| {
         backend::run(endpoint, output)
     }))
+}
+
+/// Prints what the UI is about to draw, when `CHICXULUB_TRACE=1`.
+///
+/// A terminal that looks wrong on screen but right in the model is hard to
+/// tell apart from one that is wrong in both, so this reports the grid the
+/// renderer was handed.
+fn trace_screen(block_id: &str, screen: &Screen) {
+    if std::env::var("CHICXULUB_TRACE").as_deref() != Ok("1") {
+        return;
+    }
+    let first = (0..screen.rows)
+        .map(|row| screen.row_text(row))
+        .find(|text| !text.trim().is_empty())
+        .unwrap_or_default();
+    eprintln!(
+        "trace {} {}x{} cursor={:?} shape={:?} offset={} fg={:?} bg={:?} first={:?}",
+        &block_id[..block_id.len().min(14)],
+        screen.cols,
+        screen.rows,
+        screen.cursor,
+        screen.cursor_shape,
+        screen.display_offset,
+        screen.foreground,
+        screen.background,
+        first.trim_end(),
+    );
 }

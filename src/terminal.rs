@@ -346,4 +346,26 @@ mod tests {
         assert_eq!(palette.ansi[232], [8, 8, 8]);
         assert_eq!(palette.ansi[255], [238, 238, 238]);
     }
+
+    #[test]
+    fn background_colours_reach_the_grid() {
+        // What an editor's selection is made of. These travel in the cell
+        // itself rather than in the style table, so read them back.
+        let mut terminal = Terminal::new(20, 1);
+        terminal.feed(b"\x1b[44mblue\x1b[0m \x1b[48;5;238mindexed\x1b[0m");
+
+        let screen = terminal.screen();
+        let palette = Palette::default();
+        // "blue" is columns 0-3, the space is column 4, "indexed" starts at 5.
+        assert_eq!(screen.cell(0, 0).unwrap().bg, palette.ansi[4], "SGR 44");
+        assert_eq!(screen.cell(4, 0).unwrap().bg, palette.background, "the gap");
+        assert_eq!(screen.cell(5, 0).unwrap().bg, palette.ansi[238], "SGR 48;5;238");
+    }
+
+    #[test]
+    fn a_truecolor_background_reaches_the_grid() {
+        let mut terminal = Terminal::new(10, 1);
+        terminal.feed(b"\x1b[48;2;10;20;30mx");
+        assert_eq!(terminal.screen().cell(0, 0).unwrap().bg, [10, 20, 30]);
+    }
 }

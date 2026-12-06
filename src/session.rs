@@ -32,6 +32,18 @@ impl Rect {
     }
 }
 
+/// `null` where the reference says "array of objects or null".
+///
+/// `#[serde(default)]` covers a missing field but not an explicit `null`, and
+/// several of these fields are documented as either.
+fn null_as_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionView {
     pub session_id: String,
@@ -42,7 +54,7 @@ pub struct SessionView {
     pub revision: u64,
     #[serde(default)]
     pub active_window_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub windows: Vec<Window>,
 }
 
@@ -59,7 +71,7 @@ pub struct Window {
     #[serde(default)]
     pub tiled_zoomed_block_id: Option<String>,
     /// Back to front. The first is the tiled layer, which fills the window.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub layers: Vec<Layer>,
 }
 
@@ -74,7 +86,7 @@ pub struct Layer {
     /// Null when the layer is empty.
     #[serde(default)]
     pub layout: Option<Node>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_empty")]
     pub blocks: Vec<BlockInfo>,
 }
 
@@ -505,5 +517,32 @@ mod tests {
     fn rects_scale_into_pixels() {
         let rect = Rect { x: 0.5, y: 0.0, w: 0.5, h: 0.5 };
         assert_eq!(rect.scale(800.0, 600.0), (400.0, 0.0, 400.0, 300.0));
+    }
+
+    #[test]
+    fn an_empty_session_parses_whether_windows_is_missing_or_null() {
+        // A session that has lost its last window leaves `windows` out; the
+        // reference also allows an explicit null for these arrays.
+        for json in [
+            r#"{"revision":2,"session_id":"session:x","label":"empty"}"#,
+            r#"{"revision":2,"session_id":"session:x","label":"empty","windows":null,
+                "active_window_id":null}"#,
+        ] {
+            let view: SessionView = serde_json::from_str(json).expect("an empty session's view");
+            assert!(view.windows.is_empty());
+            assert!(view.active_window().is_none());
+            assert!(view.visible_blocks().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_layer_with_null_blocks_parses() {
+        let layer: Layer = serde_json::from_str(
+            r#"{"layer_id":"layer:x","kind":"tiled","bounds":[0,0,1,1],
+                "layout":null,"blocks":null}"#,
+        )
+        .expect("a layer with nulls");
+        assert!(layer.blocks.is_empty());
+        assert!(layer.layout.is_none());
     }
 }
