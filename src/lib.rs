@@ -9,6 +9,7 @@ pub mod http;
 pub mod keymap;
 pub mod launch;
 pub mod actions;
+pub mod palette;
 pub mod panes;
 pub mod prompt;
 pub mod proto;

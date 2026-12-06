@@ -71,9 +71,29 @@ pub enum Command {
     /// method it names, so that it keeps its place among the keys typed
     /// around it: the server runs `client.key` and `client.action` one at a
     /// time, in order, and `block.method` doesn't wait in that line.
-    ServerAction { action: String, args: Option<Value> },
+    ServerAction { action: String, args: Option<Value>, origin: Origin },
+    /// Name the session being shown. The text is whatever was typed; it is
+    /// made acceptable here, where it is sent.
+    RenameSession(String),
     /// Answer a prompt a Lua action asked this client to show.
     Reply { call_id: String, result: Value },
+}
+
+/// What asked for an action, which a configuration file action reads as
+/// `ctx.origin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Origin {
+    Key,
+    Palette,
+}
+
+impl Origin {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Key => "key",
+            Self::Palette => "palette",
+        }
+    }
 }
 
 /// What the backend tells the UI.
@@ -790,11 +810,16 @@ impl Backend {
 
         let outcome = match Action::parse(name, args) {
             None => Err(format!("{name} is not an action this client performs")),
-            // Scrolling and pasting are the UI's own, and nothing here can
-            // reach them.
-            Some(Action::Scroll(_) | Action::Paste | Action::ForwardKey) => {
-                Err(format!("{name} can only be run from the keyboard"))
-            }
+            // Scrolling, pasting and the panels are the UI's own, and nothing
+            // here can reach them.
+            Some(
+                Action::Scroll(_)
+                | Action::Paste
+                | Action::TogglePalette
+                | Action::Settings
+                | Action::RenameSession
+                | Action::ForwardKey,
+            ) => Err(format!("{name} can only be run from the keyboard")),
             Some(action) => self.act(action, output).await.map_err(|error| format!("{error:#}")),
         };
 
@@ -875,6 +900,9 @@ impl Backend {
             // it back.
             Action::ClosePane => {
                 let Some(block_id) = focused else { return Ok(()) };
+                if self.view.has_one_block() {
+                    return self.close_session().await;
+                }
                 self.control
                     .call(
                         "block.close",
@@ -940,6 +968,7 @@ impl Backend {
                 .await
                 .map(|_| ()),
 
+            Action::CloseTab if self.view.windows.len() == 1 => self.close_session().await,
             Action::CloseTab => self
                 .control
                 .call(
@@ -1006,6 +1035,15 @@ impl Backend {
                 Ok(())
             }
 
+            // A session of one's own, shown at once: a session nobody can see
+            // is indistinguishable from nothing having happened.
+            Action::NewSession => {
+                let view = create_session(&self.control).await?;
+                self.show_session(view, output).await?;
+                self.send_sessions(output).await;
+                Ok(())
+            }
+
             Action::Resync => {
                 let Some(block_id) = focused else { return Ok(()) };
                 self.resync(&block_id).await?;
@@ -1014,8 +1052,14 @@ impl Backend {
             }
 
             // The UI's own: scrolling never leaves the client, pasting needs
-            // the system clipboard, and a key to forward is sent as a key.
-            Action::Scroll(_) | Action::Paste | Action::ForwardKey => Ok(()),
+            // the system clipboard, a panel is a thing on screen, and a key
+            // to forward is sent as a key.
+            Action::Scroll(_)
+            | Action::Paste
+            | Action::TogglePalette
+            | Action::Settings
+            | Action::RenameSession
+            | Action::ForwardKey => Ok(()),
         }
     }
 
@@ -1102,12 +1146,41 @@ impl Backend {
             view = add_window(&self.control, view).await?;
         }
 
+        self.show_session(view, output).await
+    }
+
+    /// Shows a session this client has just attached to, in place of the one
+    /// it was showing.
+    async fn show_session(
+        &mut self,
+        view: SessionView,
+        output: &mut Output,
+    ) -> Result<()> {
         self.session_id = view.session_id.clone();
         self.revision = view.revision;
         self.view = Arc::new(view);
         // Tickets were issued for the session we are leaving.
         self.tickets.clear();
         self.apply_view(output).await
+    }
+
+    /// Closes the session being shown, because the last thing in it was closed.
+    ///
+    /// A session outlives its last window, so closing the last window or pane
+    /// would leave an empty session behind that nobody asked to keep. The close
+    /// is made on the session rather than on the window or block because the
+    /// server can only hold a session for `client.undo_close` while it still
+    /// has a window; once the window is gone there is nothing left to hold.
+    /// `session_destroyed` follows, and the client leaves for another session
+    /// the way it does when anyone else destroys this one.
+    async fn close_session(&self) -> Result<()> {
+        self.control
+            .call(
+                "session.destroy",
+                json!({ "session_id": self.session_id, "undoable": true }),
+            )
+            .await
+            .map(|_| ())
     }
 
     /// The session we were showing is gone, so move to another one.
@@ -1149,8 +1222,22 @@ impl Backend {
         if view.revision < self.revision {
             return Ok(());
         }
+        // Not every last close is this client's own: a shell that exits, or
+        // another client, can end the last window too. Those arrive here as a
+        // view that had windows and now has none, in the session being shown,
+        // and get the same treatment. A session that was empty to begin with
+        // never takes this branch, so one another client has just made and is
+        // about to fill is left alone.
+        let emptied = view.windows.is_empty() && !self.view.windows.is_empty();
         self.revision = view.revision;
         self.view = Arc::new(view);
+        if emptied {
+            // The session may already be on its way out, and the event that
+            // says so is what moves the client on.
+            if let Err(error) = self.close_session().await {
+                eprintln!("chicxulub: closing the emptied session: {error:#}");
+            }
+        }
         self.apply_view(output).await
     }
 
@@ -1390,10 +1477,24 @@ impl Backend {
 
             Command::Act(action) => self.act(action, output).await,
 
-            Command::ServerAction { action, args } => {
+            // The strip follows `session_label_changed`, so nothing is
+            // refreshed here.
+            Command::RenameSession(typed) => self
+                .control
+                .call(
+                    "session.set_label",
+                    json!({
+                        "session_id": self.session_id,
+                        "label": crate::session::clean_label(&typed),
+                    }),
+                )
+                .await
+                .map(|_| ()),
+
+            Command::ServerAction { action, args, origin } => {
                 let mut payload = json!({
                     "action": action,
-                    "origin": "key",
+                    "origin": origin.as_str(),
                     "session_id": self.session_id,
                 });
                 if let Some(args) = args {

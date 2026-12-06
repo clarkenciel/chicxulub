@@ -338,6 +338,13 @@ impl Window {
 }
 
 impl SessionView {
+    /// Whether closing the focused block would leave the session without a
+    /// window: it has one window, holding one block.
+    pub fn has_one_block(&self) -> bool {
+        let [window] = self.windows.as_slice() else { return false };
+        window.layers.iter().map(|layer| layer.blocks.len()).sum::<usize>() == 1
+    }
+
     pub fn window(&self, window_id: &str) -> Option<&Window> {
         self.windows.iter().find(|window| window.window_id == window_id)
     }
@@ -625,6 +632,27 @@ mod tests {
     }
 }
 
+/// The longest label `session.set_label` accepts, in characters.
+pub const MAX_LABEL: usize = 128;
+
+/// What to send for a session name a person typed.
+///
+/// The server refuses a label over 128 characters or with a control character
+/// in it, and a refusal only reaches the person as a line in the status bar,
+/// after they have already closed the field. So the label is made acceptable
+/// instead: a control character (a tab or newline in pasted text) becomes a
+/// space, which keeps two pasted words apart, and the result is trimmed, as the
+/// server would, and cut to length. Cutting is quiet because nobody types 128
+/// characters on purpose; the case that matters is a paste, and the front of it
+/// is the part worth keeping. An empty result is meaningful: the server puts
+/// back the name it generated.
+pub fn clean_label(typed: &str) -> String {
+    let spaced: String =
+        typed.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+    let cut: String = spaced.trim().chars().take(MAX_LABEL).collect();
+    cut.trim_end().to_owned()
+}
+
 /// One of the server's sessions, as `session.list` reports it.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct SessionSummary {
@@ -642,5 +670,30 @@ impl SessionSummary {
         }
         let id = self.session_id.strip_prefix("session:").unwrap_or(&self.session_id);
         format!("session {}", &id[..id.len().min(8)])
+    }
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::*;
+
+    #[test]
+    fn a_label_is_trimmed_and_an_empty_one_stays_empty() {
+        assert_eq!(clean_label("  work  "), "work");
+        assert_eq!(clean_label("   "), "");
+    }
+
+    #[test]
+    fn a_control_character_becomes_a_space_rather_than_a_refusal() {
+        assert_eq!(clean_label("two\nwords"), "two words");
+        assert_eq!(clean_label("tab\tbed\u{7}"), "tab bed");
+    }
+
+    #[test]
+    fn a_long_label_is_cut_to_what_the_server_takes_by_characters() {
+        let long = "é".repeat(300);
+        assert_eq!(clean_label(&long).chars().count(), MAX_LABEL);
+        let spaced = format!("{} tail", "a".repeat(127));
+        assert_eq!(clean_label(&spaced), "a".repeat(127));
     }
 }

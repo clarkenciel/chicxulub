@@ -297,25 +297,25 @@ impl Render {
     /// its own and then found there.
     fn capture(snapshot: &iced_test::simulator::Snapshot, name: &str) -> Self {
         claim(name);
-        let dir = output_dir();
+        let dir = output_dir().join(name);
         std::fs::create_dir_all(&dir).expect("making the snapshot directory");
 
         // Clear any earlier run's copy, so `matches_image` writes this one.
-        for existing in existing(&dir, name) {
+        for existing in existing(&dir) {
             std::fs::remove_file(existing).expect("clearing the last render");
         }
         let written = snapshot
-            .matches_image(dir.join(name))
+            .matches_image(dir.join(RENDER))
             .expect("writing the render");
         assert!(written, "a render with nothing to compare against");
 
-        let path = existing(&dir, name)
+        let path = existing(&dir)
             .pop()
             .unwrap_or_else(|| panic!("no PNG written for {name} in {}", dir.display()));
         let renderer = path
             .file_stem()
             .and_then(|stem| stem.to_str())
-            .and_then(|stem| stem.strip_prefix(&format!("{name}-")))
+            .and_then(|stem| stem.strip_prefix(&format!("{RENDER}-")))
             .unwrap_or("unknown")
             .to_owned();
 
@@ -342,15 +342,15 @@ impl Render {
         if mode != "compare" && mode != "update" {
             return;
         }
-        let dir = baseline_dir();
+        let dir = baseline_dir().join(name);
         std::fs::create_dir_all(&dir).expect("making the baseline directory");
         if mode == "update" {
-            for existing in existing(&dir, name) {
+            for existing in existing(&dir) {
                 std::fs::remove_file(existing).expect("clearing a baseline");
             }
         }
         let matched = snapshot
-            .matches_image(dir.join(name))
+            .matches_image(dir.join(RENDER))
             .expect("reading the baseline");
         assert!(
             matched,
@@ -603,20 +603,28 @@ fn baseline_dir() -> PathBuf {
 
 /// The PNGs in `dir` that `iced_test` would have written for `name`, whatever
 /// renderer it named them after.
-fn existing(dir: &Path, name: &str) -> Vec<PathBuf> {
+/// What every render is called inside its own directory. `iced_test` names
+/// the file it writes after the renderer that drew it, so the name it is
+/// given is only a stem.
+const RENDER: &str = "render";
+
+/// The PNGs of one render: at most one per renderer.
+///
+/// Each render has a directory of its own, which is not a nicety. These used
+/// to sit side by side as `<name>-<renderer>.png` and be found by that
+/// prefix, so a render called `palette` owned the files of one called
+/// `palette-search` and deleted them — and the test that lost the race failed
+/// with "no PNG written", which says nothing about the real mistake. A
+/// directory name matches exactly, so one render's name can no longer be the
+/// start of another's.
+fn existing(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
     };
     entries
         .flatten()
         .map(|entry| entry.path())
-        .filter(|path| {
-            path.extension().is_some_and(|extension| extension == "png")
-                && path
-                    .file_stem()
-                    .and_then(|stem| stem.to_str())
-                    .is_some_and(|stem| stem.starts_with(&format!("{name}-")))
-        })
+        .filter(|path| path.extension().is_some_and(|extension| extension == "png"))
         .collect()
 }
 

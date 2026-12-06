@@ -1,9 +1,10 @@
 //! The iced UI: one session, its windows as tabs, and its panes.
 
-use crate::backend::{self, Command, Shared};
+use crate::backend::{self, Command, Origin, Shared};
 use crate::blockinfo::{BlockInfo, State};
 use crate::actions::{Action, Scroll};
 use crate::keymap::{self, Dispatch, Dispatcher, KeyAction, Pressed};
+use crate::palette::{self, Run};
 use crate::panes::{Panes, color, state_color};
 use crate::prompt::{Answer, Kind, Prompt};
 use crate::proto::DeltaMode;
@@ -13,6 +14,7 @@ use iced::keyboard::key::{Named, Physical};
 use iced::keyboard::{Key, Modifiers};
 use iced::mouse::ScrollDelta;
 use iced::widget::{button, column, row, scrollable, text};
+use serde_json::Value;
 use iced::{Element, Length, Size, Subscription, Task};
 use rio_vt::ansi::CursorShape;
 use std::collections::HashMap;
@@ -33,6 +35,15 @@ pub const SESSION_BAR_HEIGHT: f32 = 28.0;
 pub const PANES_TOP: f32 = SESSION_BAR_HEIGHT + TAB_BAR_HEIGHT;
 /// The text field of an open prompt, so it can be given the keyboard.
 const PROMPT_FIELD: &str = "prompt";
+/// The command palette's search field, which takes the keyboard with it.
+const PALETTE_FIELD: &str = "palette";
+/// The rename field, for the same reason.
+const RENAME_FIELD: &str = "rename";
+/// The palette's list of matches, so the highlight can be kept in view.
+const PALETTE_LIST: &str = "palette-list";
+/// How tall that list is. Everything that matches is in it; this is how much
+/// of it can be seen without scrolling.
+const PALETTE_HEIGHT: f32 = 420.0;
 
 pub fn run(endpoint: String) -> iced::Result {
     iced::application(move || App::new(endpoint.clone()), App::update, App::view)
@@ -83,6 +94,9 @@ pub struct App {
     /// far. Only one at a time: the server asks another app when this one is
     /// busy.
     prompt: Option<Asking>,
+    /// The command palette, the settings or the rename field, over the panes.
+    /// One at a time, because whichever is open has the keyboard.
+    panel: Option<Panel>,
     /// The area the panes are drawn in, in pixels.
     canvas: Size,
     /// The last size reported per block, so we don't repeat ourselves.
@@ -123,6 +137,57 @@ pub enum Message {
     PromptPicked(String),
     /// The prompt was answered, or closed without an answer.
     PromptAnswered(Answer),
+    /// What has been typed into the command palette.
+    PaletteTyped(String),
+    /// The highlight moved by this many rows.
+    PaletteMoved(i32),
+    /// Run the action of this name and close the palette.
+    PaletteRan(String),
+    /// What has been typed into the rename field.
+    RenameTyped(String),
+    OpenSettings,
+    /// Close whichever panel is open.
+    PanelClosed,
+}
+
+/// What is open over the panes.
+#[derive(Debug, Clone)]
+enum Panel {
+    /// Every action, searchable. Rex's own clients call it the command
+    /// palette and open it with the same key.
+    Palette { query: String, selected: usize },
+    /// What this client is attached to, and what every key does.
+    Settings { probe: Option<Probed> },
+    /// A new name for the session being shown, as far as it has been typed.
+    /// Its own panel rather than a prompt: a prompt is a question the server
+    /// is waiting on, and nothing is waiting on this.
+    Rename { typed: String },
+}
+
+/// The last key the settings panel saw, and what the keymap says about it.
+///
+/// This is the only way to find out what a desktop lets through: a Super
+/// chord its compositor took never reaches this client at all, and nothing
+/// else here can tell that apart from a key that did nothing.
+#[derive(Debug, Clone)]
+struct Probed {
+    /// The key, spelled the way a binding for it is written.
+    spelling: String,
+    /// What the key would do outside this panel.
+    outcome: String,
+}
+
+/// One group of the settings panel's shortcut table.
+struct Section {
+    category: String,
+    shortcuts: Vec<Shortcut>,
+}
+
+/// One line of it: the key, what it does, and where it was bound.
+struct Shortcut {
+    keys: String,
+    title: String,
+    source: String,
 }
 
 /// A question being put to the person, and the answer so far.
@@ -150,6 +215,7 @@ impl App {
             scroll: HashMap::new(),
             keys: Dispatcher::default(),
             prompt: None,
+            panel: None,
             canvas: Size::new(0.0, 0.0),
             reported: HashMap::new(),
         }
@@ -258,6 +324,12 @@ impl App {
                 if self.prompt.is_some() {
                     return self.prompt_key(&key);
                 }
+                // So does a panel, which is why the settings panel can show
+                // what each key arrives as.
+                if self.panel.is_some() {
+                    let pressed = Pressed::new(physical, &key, modifiers);
+                    return self.panel_key(&key, &pressed);
+                }
 
                 let pressed = Pressed::new(physical, &key, modifiers);
                 match self.keys.dispatch(&pressed) {
@@ -281,7 +353,11 @@ impl App {
                     }
                     Dispatch::Perform(action) => return self.act(action),
                     Dispatch::Server { action, args } => {
-                        self.send(Command::ServerAction { action, args });
+                        self.send(Command::ServerAction {
+                            action,
+                            args,
+                            origin: Origin::Key,
+                        });
                     }
                     // The first keys of a sequence: nothing happens until it
                     // finishes, and the keys never reach the program.
@@ -289,7 +365,7 @@ impl App {
                 }
             }
             Message::KeyReleased { physical, key, modifiers } => {
-                if self.prompt.is_some() {
+                if self.prompt.is_some() || self.panel.is_some() {
                     return Task::none();
                 }
                 // A release belongs to the program, whatever the press did:
@@ -324,6 +400,9 @@ impl App {
                 // The server asks another app when this one is already
                 // showing a question, so there should never be two; if there
                 // somehow are, the newest is the one still waiting.
+                // A question is waiting on an answer and a panel is not, so
+                // the question gets the screen and the keyboard.
+                self.panel = None;
                 let wants_text = prompt.kind == Kind::Input || prompt.allow_other;
                 self.prompt = Some(Asking {
                     typed: prompt.value.clone(),
@@ -368,8 +447,216 @@ impl App {
                 }
             }
             Message::PromptAnswered(answer) => return self.answer(answer),
+
+            Message::PaletteTyped(text) => {
+                if let Some(Panel::Palette { query, selected }) = &mut self.panel {
+                    *query = text;
+                    // The list is a different list now, so the highlight goes
+                    // back to the best match, and the view with it.
+                    *selected = 0;
+                    return self.show_selected(0, 1);
+                }
+            }
+            Message::PaletteMoved(by) => {
+                let count = self.palette_matches().len();
+                if let Some(Panel::Palette { selected, .. }) = &mut self.panel
+                    && count > 0
+                {
+                    let last = count - 1;
+                    *selected = match by {
+                        by if by < 0 => selected.saturating_sub(by.unsigned_abs() as usize),
+                        by => (*selected + by as usize).min(last),
+                    };
+                    let selected = *selected;
+                    return self.show_selected(selected, count);
+                }
+            }
+            Message::PaletteRan(name) => return self.run_action_named(&name),
+            Message::RenameTyped(text) => {
+                if let Some(Panel::Rename { typed }) = &mut self.panel {
+                    *typed = text;
+                }
+            }
+            Message::OpenSettings => self.panel = Some(Panel::Settings { probe: None }),
+            Message::PanelClosed => self.panel = None,
         }
         Task::none()
+    }
+
+    /// The keys a panel answers to itself.
+    ///
+    /// Nothing reaches the terminal while one is open. In the palette the
+    /// search field has the rest of them; in the settings panel every key is
+    /// the probe's, which is the point of it.
+    fn panel_key(&mut self, key: &Key, pressed: &Pressed) -> Task<Message> {
+        if matches!(key, Key::Named(Named::Escape)) {
+            self.panel = None;
+            return Task::none();
+        }
+        match &self.panel {
+            Some(Panel::Palette { .. }) => match key {
+                Key::Named(Named::Enter) => {
+                    let name = self
+                        .palette_matches()
+                        .get(self.palette_selected())
+                        .map(|entry| entry.name.clone());
+                    match name {
+                        Some(name) => self.run_action_named(&name),
+                        None => Task::none(),
+                    }
+                }
+                Key::Named(Named::ArrowDown) => self.update(Message::PaletteMoved(1)),
+                Key::Named(Named::ArrowUp) => self.update(Message::PaletteMoved(-1)),
+                // The field takes the rest, through iced's own focus.
+                _ => Task::none(),
+            },
+            Some(Panel::Rename { typed }) => match key {
+                // Whatever is typed goes, an empty field included: that is how
+                // the server is asked for the name it generated.
+                Key::Named(Named::Enter) => {
+                    let typed = typed.clone();
+                    self.panel = None;
+                    self.send(Command::RenameSession(typed));
+                    Task::none()
+                }
+                _ => Task::none(),
+            },
+            Some(Panel::Settings { .. }) => {
+                if pressed.is_modifier() {
+                    return Task::none();
+                }
+                let probed = self.probe(pressed);
+                if let Some(Panel::Settings { probe }) = &mut self.panel {
+                    *probe = Some(probed);
+                }
+                Task::none()
+            }
+            None => Task::none(),
+        }
+    }
+
+    /// What a key would do outside the settings panel, without doing it.
+    ///
+    /// Read-only on purpose: running it through the dispatcher would start or
+    /// break a half-typed sequence, and the question here is only what the
+    /// keymap says.
+    fn probe(&self, pressed: &Pressed) -> Probed {
+        let spelling = pressed.spelling();
+        // Both names for it: the one to read, and the one to write in a
+        // configuration file, which are not the same string.
+        let spelling = format!(
+            "{} \u{00b7} {spelling}",
+            keymap::describe_keys(std::slice::from_ref(&spelling))
+        );
+        let outcome = match self.keys.keymap().lookup(pressed) {
+            Some(binding) if binding.keys.len() > 1 => format!(
+                "starts {}, which waits for another key",
+                keymap::describe_keys(&binding.keys)
+            ),
+            Some(binding) => {
+                let title = self.action_title(&binding.action, binding.args.as_ref());
+                match &binding.source {
+                    Some(source) => format!("{title} \u{2014} from {source}"),
+                    None => title,
+                }
+            }
+            None => "nothing is bound to it: it goes to the program".to_owned(),
+        };
+        Probed { spelling, outcome }
+    }
+
+    /// Runs the palette entry of this name and closes the palette.
+    fn run_action_named(&mut self, name: &str) -> Task<Message> {
+        // Return arrives here twice: once from the search field's own
+        // `on_submit`, and once from the key listener, which hears every key
+        // whether or not a widget took it first. Closing the palette is what
+        // tells the two apart — the second one finds it already closed, and a
+        // palette that isn't open runs nothing.
+        if !matches!(self.panel, Some(Panel::Palette { .. })) {
+            return Task::none();
+        }
+        let found = palette::entries(self.keys.keymap())
+            .into_iter()
+            .find(|entry| entry.name == name);
+        self.panel = None;
+        match found.map(|entry| entry.run) {
+            Some(Run::Here(action)) => self.act(action),
+            Some(Run::There(action)) => {
+                // `palette` rather than `key`, which is what a configuration
+                // file action reads as `ctx.origin`.
+                self.send(Command::ServerAction {
+                    action,
+                    args: None,
+                    origin: Origin::Palette,
+                });
+                Task::none()
+            }
+            None => Task::none(),
+        }
+    }
+
+    /// The palette's matches for what has been typed, or nothing when the
+    /// palette isn't open.
+    fn palette_matches(&self) -> Vec<palette::Entry> {
+        let Some(Panel::Palette { query, .. }) = &self.panel else { return Vec::new() };
+        let all = palette::entries(self.keys.keymap());
+        palette::search(&all, query).into_iter().cloned().collect()
+    }
+
+    /// Keeps the highlighted row in view.
+    ///
+    /// The whole list is in the palette, not the first screenful of it — a
+    /// list that stops at twelve shows nothing but the first group, which is
+    /// how an action ends up looking as though the client doesn't have it.
+    /// So the list scrolls, and the arrow keys have to take it with them.
+    fn show_selected(&self, selected: usize, count: usize) -> Task<Message> {
+        let last = count.saturating_sub(1).max(1) as f32;
+        iced::widget::operation::snap_to(
+            PALETTE_LIST,
+            iced::widget::scrollable::RelativeOffset {
+                x: 0.0,
+                y: (selected as f32 / last).clamp(0.0, 1.0),
+            },
+        )
+    }
+
+    fn palette_selected(&self) -> usize {        match &self.panel {
+            Some(Panel::Palette { selected, .. }) => *selected,
+            _ => 0,
+        }
+    }
+
+    /// What to call an action: the title the client or the server gave it,
+    /// and its arguments when a binding carries any.
+    fn action_title(&self, name: &str, args: Option<&Value>) -> String {
+        let title = crate::actions::catalogue()
+            .into_iter()
+            .find(|declared| declared.name == name)
+            .map(|declared| declared.title.to_owned())
+            .or_else(|| {
+                self.keys
+                    .keymap()
+                    .actions
+                    .iter()
+                    .find(|action| action.name == name && !action.title.is_empty())
+                    .map(|action| action.title.clone())
+            })
+            .or_else(|| match name {
+                // The one action name a client must understand and never
+                // perform: the key goes to the server for a Lua function.
+                "client.key.forward" => Some("Sent to the server".to_owned()),
+                _ => None,
+            })
+            .unwrap_or_else(|| name.to_owned());
+
+        match args.and_then(|args| args.as_object()) {
+            Some(args) if !args.is_empty() => {
+                let written: Vec<String> =
+                    args.iter().map(|(key, value)| format!("{key} {value}")).collect();
+                format!("{title} ({})", written.join(", "))
+            }
+            _ => title,
+        }
     }
 
     /// Answers the open prompt and closes it.
@@ -422,6 +709,38 @@ impl App {
                 if let Some(block_id) = self.focused_block().map(str::to_owned) {
                     self.scroll(&block_id, scroll);
                 }
+            }
+            // The panels are the UI's own: nothing on the server knows or
+            // cares that they are open.
+            Action::TogglePalette => {
+                return match self.panel {
+                    Some(Panel::Palette { .. }) => {
+                        self.panel = None;
+                        Task::none()
+                    }
+                    _ => {
+                        self.panel =
+                            Some(Panel::Palette { query: String::new(), selected: 0 });
+                        // A search field nobody can type in is no search at
+                        // all, so it takes the keyboard as it opens.
+                        iced::widget::operation::focus(PALETTE_FIELD)
+                    }
+                };
+            }
+            Action::Settings => self.panel = Some(Panel::Settings { probe: None }),
+            Action::RenameSession => {
+                // The name it has now, so a small change is a small edit.
+                let current = self
+                    .sessions
+                    .iter()
+                    .find(|session| session.session_id == self.current_session)
+                    .map(|session| session.label.clone())
+                    .or_else(|| self.session_label())
+                    .unwrap_or_default();
+                self.panel = Some(Panel::Rename { typed: current });
+                // A field nobody can type in is no field; focusing it leaves
+                // the caret after the last character.
+                return iced::widget::operation::focus(RENAME_FIELD);
             }
             // Not ours: the backend turns it into session methods.
             other => self.send(Command::Act(other)),
@@ -524,18 +843,272 @@ impl App {
             status: &self.status,
         };
 
+        // A way into the settings without knowing the key for it, which is
+        // the one thing the settings panel is there to tell you.
+        let bar = row![
+            iced::widget::container(sessions).width(Length::Fill),
+            button(text("settings").size(11))
+                .style(button::text)
+                .on_press(Message::OpenSettings),
+        ]
+        .spacing(6)
+        .align_y(iced::Alignment::Center);
+
         let screen = column![
-            iced::widget::container(sessions).height(Length::Fixed(SESSION_BAR_HEIGHT)),
+            iced::widget::container(bar).height(Length::Fixed(SESSION_BAR_HEIGHT)),
             iced::widget::container(tabs).height(Length::Fixed(TAB_BAR_HEIGHT)),
             Element::from(panes)
         ];
 
         // A question from a Lua action sits over the panes until it is
         // answered: the keyboard is already its while it is open, so it had
-        // better be the thing on screen.
-        match self.prompt_view() {
-            Some(asking) => iced::widget::stack![screen, asking].into(),
+        // better be the thing on screen. A panel sits there the same way, and
+        // a question beats a panel, because something is waiting on it.
+        if let Some(asking) = self.prompt_view() {
+            return iced::widget::stack![screen, asking].into();
+        }
+        match self.panel_view() {
+            Some(panel) => iced::widget::stack![screen, panel].into(),
             None => screen.into(),
+        }
+    }
+
+    /// Whichever panel is open, over the panes.
+    fn panel_view(&self) -> Option<Element<'_, Message>> {
+        match self.panel.as_ref()? {
+            Panel::Palette { query, selected } => {
+                Some(over_panes(self.palette_card(query, *selected)))
+            }
+            Panel::Settings { probe } => {
+                Some(over_panes(self.settings_card(probe.as_ref())))
+            }
+            Panel::Rename { typed } => Some(over_panes(rename_card(typed))),
+        }
+    }
+
+    /// The command palette: what has been typed, and the actions it matches.
+    fn palette_card(&self, query: &str, selected: usize) -> Element<'_, Message> {
+        let matches = self.palette_matches();
+        let chosen = matches.get(selected).map(|entry| entry.name.clone());
+
+        let mut field = iced::widget::text_input("Run an action\u{2026}", query)
+            .on_input(Message::PaletteTyped)
+            .padding(8)
+            .id(PALETTE_FIELD);
+        if let Some(name) = chosen {
+            field = field.on_submit(Message::PaletteRan(name));
+        }
+
+        let mut rows = column![].spacing(2);
+        if matches.is_empty() {
+            rows = rows.push(dim(text("no action matches").size(12)));
+        }
+        for (index, entry) in matches.iter().enumerate() {
+            let mut label = column![text(entry.title.clone()).size(13)].spacing(2);
+            if !entry.subtitle().is_empty() {
+                label = label.push(dim(text(entry.subtitle().to_owned()).size(11)));
+            }
+            let mut line = row![label]
+                .spacing(10)
+                .align_y(iced::Alignment::Center)
+                .push(iced::widget::Space::new().width(Length::Fill));
+            // The key that runs it, which is the other half of what a palette
+            // is for: it teaches the shortcut while you use the list.
+            if let Some(keys) = entry.keys.first() {
+                line = line.push(dim(text(keys.clone()).size(11)));
+            }
+            rows = rows.push(
+                button(line)
+                    .width(Length::Fill)
+                    .style(if index == selected { button::primary } else { button::text })
+                    .on_press(Message::PaletteRan(entry.name.clone())),
+            );
+        }
+
+        column![
+            field,
+            scrollable(rows)
+                .id(PALETTE_LIST)
+                .height(Length::Fixed(PALETTE_HEIGHT)),
+        ]
+        .spacing(6)
+        .padding(16)
+        .width(Length::Fixed(620.0))
+        .into()
+    }
+
+    /// The settings panel: what this client is attached to, and what every key
+    /// does.
+    fn settings_card(&self, probe: Option<&Probed>) -> Element<'_, Message> {
+        let keymap = self.keys.keymap();
+        let mut body = column![].spacing(6);
+
+        body = body.push(heading("Connection"));
+        let session = self
+            .session_label()
+            .unwrap_or_else(|| self.current_session.clone());
+        for (name, value) in [
+            ("Server", self.endpoint.clone()),
+            (
+                "Status",
+                if self.connected {
+                    "attached".to_owned()
+                } else if self.status.is_empty() {
+                    "not attached".to_owned()
+                } else {
+                    self.status.clone()
+                },
+            ),
+            ("Session", session),
+            (
+                "Configuration file",
+                if keymap.config.path.is_empty() {
+                    "unknown".to_owned()
+                } else if keymap.config.exists {
+                    keymap.config.path.clone()
+                } else {
+                    format!("{} (not there yet)", keymap.config.path)
+                },
+            ),
+        ] {
+            body = body.push(field(name, value));
+        }
+
+        body = body.push(iced::widget::Space::new().height(Length::Fixed(6.0)));
+        body = body.push(heading("Keyboard"));
+        body = body.push(dim(text(
+            "Shortcuts are on Super, which the server spells cmd and Rex for \
+             Mac puts on Command. A desktop binds Super chords itself and \
+             takes them before this client sees them; the keys below that \
+             don't use Super are the ones it can't take.",
+        )
+        .size(11)));
+
+        // The probe: what the last key arrived as, and what the keymap says
+        // about it. A chord that never appears here is one the desktop ate.
+        let probed = match probe {
+            Some(probed) => column![
+                text(probed.spelling.clone()).size(13),
+                dim(text(probed.outcome.clone()).size(11)),
+            ]
+            .spacing(2),
+            None => column![dim(text(
+                "Press any key to see what this client receives. Esc closes \
+                 this panel.",
+            )
+            .size(11))],
+        };
+        body = body.push(
+            iced::widget::container(probed)
+                .padding(8)
+                .width(Length::Fill)
+                .style(iced::widget::container::bordered_box),
+        );
+
+        for problem in &keymap.diagnostics {
+            let color = if problem.severity == "error" { State::Error } else { State::Blocked };
+            let mut line = format!("{}: {}", problem.severity, problem.message);
+            if let Some(source) = &problem.source {
+                line.push_str(&format!(" ({source})"));
+            }
+            body = body.push(text(line).size(11).color(color_of(color)));
+        }
+
+        for section in self.shortcut_sections() {
+            body = body.push(iced::widget::Space::new().height(Length::Fixed(6.0)));
+            body = body.push(heading(&section.category));
+            for Shortcut { keys, title, source } in section.shortcuts {
+                let mut line = row![
+                    iced::widget::container(text(keys).size(12))
+                        .width(Length::Fixed(170.0)),
+                    text(title).size(12),
+                ]
+                .spacing(8)
+                .align_y(iced::Alignment::Center);
+                if !source.is_empty() {
+                    line = line
+                        .push(iced::widget::Space::new().width(Length::Fill))
+                        .push(dim(text(source).size(10)));
+                }
+                body = body.push(line);
+            }
+        }
+
+        let card = column![
+            row![
+                text("Settings").size(16),
+                iced::widget::Space::new().width(Length::Fill),
+                button(text("Close").size(12))
+                    .style(button::secondary)
+                    .on_press(Message::PanelClosed),
+            ]
+            .align_y(iced::Alignment::Center),
+            scrollable(body).height(Length::Fill),
+        ]
+        .spacing(10)
+        .padding(16)
+        .width(Length::Fixed(760.0))
+        .height(Length::Fixed(560.0));
+        card.into()
+    }
+
+    /// Every binding the keymap resolved, grouped the way the palette groups
+    /// actions, so that the panel reads as "what each key does" rather than as
+    /// the order the server tries them in.
+    ///
+    /// A binding in a mode is left out, because this client enters no modes
+    /// and the key would never run.
+    fn shortcut_sections(&self) -> Vec<Section> {
+        let mut sections: Vec<Section> = Vec::new();
+        for binding in &self.keys.keymap().bindings {
+            if binding.mode.is_some() {
+                continue;
+            }
+            let shortcut = Shortcut {
+                keys: keymap::describe_keys(&binding.keys),
+                title: self.action_title(&binding.action, binding.args.as_ref()),
+                source: binding.source.clone().unwrap_or_default(),
+            };
+            let category = self.action_category(&binding.action);
+            match sections.iter_mut().find(|section| section.category == category) {
+                Some(section) => section.shortcuts.push(shortcut),
+                None => sections.push(Section { category, shortcuts: vec![shortcut] }),
+            }
+        }
+        sections.sort_by(|one, two| {
+            palette::category_rank(&one.category)
+                .cmp(&palette::category_rank(&two.category))
+                .then_with(|| one.category.cmp(&two.category))
+        });
+        for section in &mut sections {
+            section
+                .shortcuts
+                .sort_by(|one, two| one.title.cmp(&two.title).then_with(|| one.keys.cmp(&two.keys)));
+        }
+        sections
+    }
+
+    /// The group an action belongs to, from whichever side of the keymap
+    /// declared it.
+    fn action_category(&self, name: &str) -> String {
+        if let Some(declared) = crate::actions::catalogue()
+            .into_iter()
+            .find(|declared| declared.name == name)
+        {
+            return declared.category.to_owned();
+        }
+        if let Some(action) =
+            self.keys.keymap().actions.iter().find(|action| action.name == name)
+        {
+            return if action.category.is_empty() {
+                "Actions".to_owned()
+            } else {
+                action.category.clone()
+            };
+        }
+        match name {
+            "client.key.forward" => "Keys".to_owned(),
+            _ => "Other".to_owned(),
         }
     }
 
@@ -792,6 +1365,13 @@ impl App {
         let (cell_w, cell_h) = cell_size();
 
         for pane in window.panes() {
+            // A pane whose grid isn't held is one the backend has stopped showing:
+            // it announces the blocks that went and arrived before it sends the new
+            // view, so after a session switch this view is still the old session's,
+            // and the server has no such block in the session we are on now.
+            if !self.blocks.contains_key(&pane.block_id) {
+                continue;
+            }
             let (_, _, width, height) = pane.rect.scale(self.canvas.width, self.canvas.height);
             if width < cell_w || height < cell_h {
                 continue;
@@ -812,6 +1392,68 @@ impl App {
             });
         }
     }
+}
+
+/// The rename field: the name so far, and what leaving it empty does.
+///
+/// The hint is always on screen rather than a placeholder, because the field
+/// starts out holding the current name and a placeholder would never show.
+fn rename_card(typed: &str) -> Element<'_, Message> {
+    let field = iced::widget::text_input("Session name", typed)
+        .on_input(Message::RenameTyped)
+        .padding(8)
+        .id(RENAME_FIELD);
+    column![
+        text("Rename Session").size(16),
+        field,
+        dim(text(
+            "Enter renames, Esc cancels. Leave it empty to go back to the name \
+             the server chose.",
+        )
+        .size(11)),
+    ]
+    .spacing(8)
+    .padding(16)
+    .width(Length::Fixed(420.0))
+    .into()
+}
+
+/// A panel, centred over the panes, as a prompt is.
+fn over_panes(card: Element<'_, Message>) -> Element<'_, Message> {
+    iced::widget::container(
+        iced::widget::container(card).style(iced::widget::container::rounded_box),
+    )
+    .width(Length::Fill)
+    .height(Length::Fill)
+    .align_x(iced::Alignment::Center)
+    .align_y(iced::Alignment::Center)
+    .into()
+}
+
+/// Text the eye skips until it needs it: a subtitle, a source, a hint.
+fn dim<'a>(text: iced::widget::Text<'a>) -> Element<'a, Message> {
+    text.color(color_of(State::Idle)).into()
+}
+
+/// The name of a group of settings or shortcuts.
+fn heading(name: &str) -> Element<'static, Message> {
+    text(name.to_owned()).size(13).into()
+}
+
+/// One named thing and its value, in the settings panel's left column.
+fn field(name: &str, value: String) -> Element<'static, Message> {
+    row![
+        iced::widget::container(dim(text(name.to_owned()).size(12)))
+            .width(Length::Fixed(170.0)),
+        text(value).size(12),
+    ]
+    .spacing(8)
+    .align_y(iced::Alignment::Center)
+    .into()
+}
+
+fn color_of(state: State) -> iced::Color {
+    color(state_color(state))
 }
 
 /// How many rows one notch of a line-based wheel scrolls. What a mouse wheel

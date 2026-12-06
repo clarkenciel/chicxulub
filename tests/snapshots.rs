@@ -1005,6 +1005,7 @@ fn a_bound_key_asks_for_its_action_instead_of_typing() {
         vec![Command::ServerAction {
             action: "com.superlogical.terminal.reset".to_owned(),
             args: None,
+            origin: chicxulub::backend::Origin::Key,
         }]
     );
 
@@ -1082,5 +1083,442 @@ fn a_scroll_binding_moves_the_view_without_telling_the_server() {
         snapshot::near(row_color(&down, bounds, 0), was_first, snapshot::TOLERANCE),
         "a page down should have brought it back{}",
         down.sketch()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// The command palette and the settings panel
+// ---------------------------------------------------------------------------
+
+/// The panels sit over the panes, and a key the keymap binds to one of them
+/// opens it without the server hearing anything about it.
+fn panelled() -> snapshot::Wired {
+    let scene = Scene::new()
+        .resized(WINDOW)
+        .view(stacked("block:top"))
+        .block("block:top", Grid::sized(20, 5).background(DARK))
+        .block("block:bottom", Grid::sized(20, 5).background(DARK));
+    let mut wired = snapshot::Wired::new(scene);
+    // The two layers this client ships with, as the server would resolve
+    // them: Super for everything, and one key for the palette that no
+    // desktop takes.
+    wired.keymap(serde_json::json!([
+        {"keys": ["shift+cmd+p"], "action": "client.palette.toggle", "source": "super"},
+        {"keys": ["ctrl+shift+p"], "action": "client.palette.toggle", "source": "fallback"},
+        {"keys": ["cmd+,"], "action": "client.settings", "source": "super"},
+        {"keys": ["cmd+d"], "action": "pane.split.right", "source": "super"},
+        {"keys": ["shift+cmd+w"], "action": "pane.close", "source": "super"},
+        {"keys": ["ask"], "action": "ask_name", "source": "init.lua:12"},
+    ]));
+    wired
+}
+
+/// The middle of the window, where a panel's card is and a pane is not.
+fn over_the_panes() -> Rectangle {
+    Rectangle {
+        x: WINDOW.width * 0.35,
+        y: WINDOW.height * 0.4,
+        width: WINDOW.width * 0.3,
+        height: WINDOW.height * 0.2,
+    }
+}
+
+#[test]
+fn the_command_palette_opens_on_its_key_and_runs_what_is_chosen() {
+    use chicxulub::actions::Action;
+    use chicxulub::backend::Command;
+    use iced::keyboard::Modifiers;
+    use iced::keyboard::key::Code;
+
+    let mut wired = panelled();
+    wired.press(Code::KeyP, "p", Modifiers::SHIFT | Modifiers::LOGO);
+    assert!(
+        wired.drain().is_empty(),
+        "opening the palette is the client's own business"
+    );
+
+    let (render, _, found) = wired.scene.act("palette", |ui| {
+        (
+            ui.find("Close Pane").is_ok(),
+            ui.find("Shift+Super+W").is_ok(),
+            ui.find("Command Palette\u{2026}").is_ok(),
+            ui.find("New Session").is_ok(),
+        )
+    });
+    let (action, keys, itself, far_down) = found;
+    assert!(action, "the palette should list this client's actions");
+    assert!(keys, "with the key that runs each one, so it teaches them");
+    assert!(!itself, "and never the key that opened it");
+    // Every action is in the list, not the first screenful of it: a list cut
+    // short shows one group and makes the rest look missing.
+    assert!(far_down, "an action in a later group is still in the list");
+    assert!(
+        render.ink(over_the_panes(), DARK) > 0.05,
+        "the palette should be drawn over the panes{}",
+        render.sketch()
+    );
+
+    // Typing narrows it: an action too far down the list to be shown is one
+    // search away, with its own key beside it.
+    wired
+        .scene
+        .send_message(chicxulub::ui::Message::PaletteTyped("split right".to_owned()));
+    let (_, _, found) = wired.scene.act("palette-search", |ui| {
+        (
+            ui.find("Split Pane Right").is_ok(),
+            ui.find("Super+D").is_ok(),
+            ui.find("Close Pane").is_ok(),
+        )
+    });
+    assert_eq!(
+        found,
+        (true, true, false),
+        "what was typed should narrow the list to what matches"
+    );
+
+    // Including the way into the settings, which is a search away rather
+    // than in the first screenful: the groups that act on what is on screen
+    // come first.
+    wired
+        .scene
+        .send_message(chicxulub::ui::Message::PaletteTyped("settings".to_owned()));
+    let (_, _, found) = wired
+        .scene
+        .act("palette-settings", |ui| ui.find("Settings\u{2026}").is_ok());
+    assert!(found, "the settings should be in the palette");
+
+    // And the first match is the one Return runs.
+    wired
+        .scene
+        .send_message(chicxulub::ui::Message::PaletteTyped("close pane".to_owned()));
+    let (_, _, found) = wired.scene.act("palette-narrowed", |ui| {
+        (ui.find("Close Pane").is_ok(), ui.find("Split Pane Right").is_ok())
+    });
+    assert_eq!(found, (true, false), "what was typed should narrow the list");
+
+    wired.press_named(Code::Enter, iced::keyboard::key::Named::Enter, Modifiers::empty());
+    assert_eq!(
+        wired.drain(),
+        vec![Command::Act(Action::ClosePane)],
+        "Return should run the highlighted action"
+    );
+    let (_, _, still_open) = wired
+        .scene
+        .act("palette-closed", |ui| ui.find("Close Pane").is_ok());
+    assert!(!still_open, "and close the palette behind it");
+}
+
+/// An action of the server's — the configuration file's, or a block's — is run
+/// by name, and says it came from the palette.
+#[test]
+fn a_palette_entry_for_the_servers_own_action_goes_back_by_name() {
+    use chicxulub::backend::{Command, Origin};
+    use iced::keyboard::Modifiers;
+    use iced::keyboard::key::Code;
+
+    let mut wired = panelled();
+    // The server's actions come with the keymap; this client never declares
+    // them and can't perform them itself.
+    wired.scene.send(chicxulub::backend::Event::Keymap(std::sync::Arc::new(
+        serde_json::from_value(serde_json::json!({
+            "bindings": [{"keys": ["shift+cmd+p"], "action": "client.palette.toggle"}],
+            "diagnostics": [],
+            "actions": [{"name": "ask_name", "kind": "lua", "title": "Ask a Name",
+                         "source": "init.lua:3"}],
+            "config": {"path": "init.lua", "exists": true, "instance_id": "i", "hash": "h"},
+        }))
+        .expect("a keymap"),
+    )));
+
+    wired.press(Code::KeyP, "p", Modifiers::SHIFT | Modifiers::LOGO);
+    wired
+        .scene
+        .send_message(chicxulub::ui::Message::PaletteRan("ask_name".to_owned()));
+    assert_eq!(
+        wired.drain(),
+        vec![Command::ServerAction {
+            action: "ask_name".to_owned(),
+            args: None,
+            origin: Origin::Palette,
+        }],
+        "a configuration file action is the server's to run, from the palette"
+    );
+}
+
+/// While a panel is open the keyboard is its own, and Esc gives it back.
+#[test]
+fn a_key_typed_into_a_panel_does_not_reach_the_terminal() {
+    use chicxulub::backend::Command;
+    use iced::keyboard::Modifiers;
+    use iced::keyboard::key::{Code, Named};
+
+    let mut wired = panelled();
+    wired.press(Code::KeyP, "p", Modifiers::CTRL | Modifiers::SHIFT);
+    wired.press(Code::KeyA, "a", Modifiers::empty());
+    assert!(
+        wired.drain().is_empty(),
+        "a key belongs to the palette while it is open"
+    );
+
+    wired.press_named(Code::Escape, Named::Escape, Modifiers::empty());
+    wired.press(Code::KeyA, "a", Modifiers::empty());
+    assert!(
+        matches!(wired.drain().as_slice(), [Command::Key { .. }]),
+        "and goes back to the program once it is closed"
+    );
+}
+
+/// The settings panel says what each key does, and its probe says what this
+/// client actually receives — the only way to find out whether the desktop
+/// let a Super chord through.
+#[test]
+fn the_settings_panel_shows_the_keymap_and_probes_a_key() {
+    use iced::keyboard::Modifiers;
+    use iced::keyboard::key::{Code, Named};
+
+    let mut wired = panelled();
+    wired.press(Code::Comma, ",", Modifiers::LOGO);
+
+    let (render, _, found) = wired.scene.act("settings", |ui| {
+        (
+            ui.find("Settings").is_ok(),
+            ui.find("Super+D").is_ok(),
+            ui.find("Split Pane Right").is_ok(),
+            ui.find("Press any key to see what this client receives. Esc closes this panel.")
+                .is_ok(),
+        )
+    });
+    let (title, keys, action, hint) = found;
+    assert!(title, "the panel should name itself");
+    assert!(keys && action, "and say what each key does");
+    assert!(hint, "and invite the probe, which is what it is for");
+    assert!(
+        render.ink(over_the_panes(), DARK) > 0.05,
+        "the panel should be drawn over the panes{}",
+        render.sketch()
+    );
+
+    // A bound key: the probe names it as a binding would, and says what it
+    // would do.
+    wired.press(Code::KeyD, "d", Modifiers::LOGO);
+    let (_, _, found) = wired.scene.act("settings-probe", |ui| {
+        (
+            ui.find("Super+D \u{00b7} cmd+d").is_ok(),
+            ui.find("Split Pane Right \u{2014} from super").is_ok(),
+        )
+    });
+    assert_eq!(found, (true, true), "the probe should report the key it saw");
+
+    // An unbound one: it would go to the program, and nothing was performed.
+    wired.press(Code::KeyQ, "q", Modifiers::LOGO);
+    let (_, _, found) = wired.scene.act("settings-probe-unbound", |ui| {
+        (
+            ui.find("Super+Q \u{00b7} cmd+q").is_ok(),
+            ui.find("nothing is bound to it: it goes to the program").is_ok(),
+        )
+    });
+    assert_eq!(found, (true, true));
+    assert!(
+        wired.drain().is_empty(),
+        "the probe performs nothing and sends nothing"
+    );
+
+    wired.press_named(Code::Escape, Named::Escape, Modifiers::empty());
+    let (_, _, still_open) = wired
+        .scene
+        .act("settings-closed", |ui| ui.find("Press any key").is_ok());
+    assert!(!still_open, "Esc should close it");
+}
+
+/// Switching session must not send the old session's panes a size.
+///
+/// The backend tells the UI which grids went and which arrived before it
+/// sends the new view, so for a moment the UI holds the old view with every
+/// one of its blocks forgotten. Sizing them then asks the server about blocks
+/// that belong to a session it is no longer on, and it refuses every time.
+#[test]
+fn switching_session_does_not_resize_the_session_left_behind() {
+    use chicxulub::backend::{Command, Event};
+
+    let old = stacked("block:top");
+    let scene = Scene::new()
+        .resized(WINDOW)
+        .view(old.clone())
+        .block("block:top", Grid::sized(20, 5).background(DARK))
+        .block("block:bottom", Grid::sized(20, 5).background(DARK));
+    let mut wired = snapshot::Wired::new(scene);
+    wired.drain();
+
+    let new: SessionView = serde_json::from_str(
+        r#"{"revision":1,"session_id":"session:other","label":"other",
+            "active_window_id":"window:o",
+            "windows":[{"window_id":"window:o","label":"one","focused_block_id":"block:new",
+              "layers":[{"layer_id":"layer:o","kind":"tiled","bounds":[0,0,1,1],
+                "layout":{"rect":[0,0,1,1],"block_id":"block:new"},
+                "blocks":[{"block_id":"block:new","creator_name":"com.superlogical.terminal"}]}]}]}"#,
+    )
+    .expect("another session's view");
+
+    // The order `apply_view` sends them in.
+    for gone in ["block:top", "block:bottom"] {
+        wired.scene.send(Event::BlockGone { block_id: gone.to_owned() });
+    }
+    wired.scene = std::mem::take(&mut wired.scene)
+        .block("block:new", Grid::sized(20, 5).background(DARK));
+    wired.scene.send(Event::View(std::sync::Arc::new(new)));
+
+    let sent = wired.drain();
+    let stale: Vec<_> = sent
+        .iter()
+        .filter(|command| {
+            matches!(command, Command::Resize { block_id, .. }
+                if block_id == "block:top" || block_id == "block:bottom")
+        })
+        .collect();
+    assert!(stale.is_empty(), "the old session's panes were resized: {stale:?}");
+}
+
+// ---------------------------------------------------------------------------
+// Renaming the session
+// ---------------------------------------------------------------------------
+
+/// A session strip with two sessions, and a key bound to the rename action
+/// the way a person would bind it, since none ships.
+fn renameable() -> snapshot::Wired {
+    let scene = Scene::new()
+        .resized(WINDOW)
+        .sessions(&[("session:one", "work"), ("session:two", "play")], "session:one")
+        .view(stacked("block:top"))
+        .block("block:top", Grid::sized(20, 5).background(DARK))
+        .block("block:bottom", Grid::sized(20, 5).background(DARK));
+    let mut wired = snapshot::Wired::new(scene);
+    wired.keymap(serde_json::json!([
+        {"keys": ["cmd+r"], "action": "session.rename", "source": "init.lua:3"},
+        {"keys": ["shift+cmd+p"], "action": "client.palette.toggle", "source": "super"},
+    ]));
+    wired
+}
+
+/// The field opens over the panes on the action's key, holds the name the
+/// session has now, and Enter sends exactly that unless it was edited.
+#[test]
+fn renaming_a_session_opens_a_field_holding_its_name_and_enter_sends_it() {
+    use chicxulub::backend::Command;
+    use iced::keyboard::Modifiers;
+    use iced::keyboard::key::{Code, Named};
+
+    let mut wired = renameable();
+    wired.press(Code::KeyR, "r", Modifiers::LOGO);
+    assert!(wired.drain().is_empty(), "opening the field is the client's own business");
+
+    let (render, _, found) = wired.scene.act("naming-open", |ui| {
+        ui.find("Rename Session").is_ok()
+    });
+    assert!(found, "the field should name what it is for");
+    assert!(
+        render.ink(over_the_panes(), DARK) > 0.05,
+        "the field should be drawn over the panes{}",
+        render.sketch()
+    );
+
+    wired.press_named(Code::Enter, Named::Enter, Modifiers::empty());
+    assert_eq!(
+        wired.drain(),
+        vec![Command::RenameSession("work".to_owned())],
+        "Enter alone keeps the name it was opened with"
+    );
+    let (_, _, open) = wired.scene.act("naming-done", |ui| ui.find("Rename Session").is_ok());
+    assert!(!open, "and closes the field");
+}
+
+/// What is typed is what is sent, and an empty field is sent as empty: that is
+/// how the server is asked for the name it generated.
+#[test]
+fn a_typed_name_is_sent_and_a_cleared_field_asks_for_the_generated_one() {
+    use chicxulub::backend::Command;
+    use chicxulub::ui::Message;
+    use iced::keyboard::Modifiers;
+    use iced::keyboard::key::{Code, Named};
+
+    let mut wired = renameable();
+    wired.press(Code::KeyR, "r", Modifiers::LOGO);
+    wired.scene.send_message(Message::RenameTyped("deploys".to_owned()));
+    wired.press_named(Code::Enter, Named::Enter, Modifiers::empty());
+    assert_eq!(wired.drain(), vec![Command::RenameSession("deploys".to_owned())]);
+
+    wired.press(Code::KeyR, "r", Modifiers::LOGO);
+    wired.scene.send_message(Message::RenameTyped(String::new()));
+    wired.press_named(Code::Enter, Named::Enter, Modifiers::empty());
+    assert_eq!(wired.drain(), vec![Command::RenameSession(String::new())]);
+}
+
+/// Esc leaves the session as it was, and while the field is open the keys are
+/// its own.
+#[test]
+fn escape_cancels_a_rename_and_keys_do_not_reach_the_terminal() {
+    use chicxulub::ui::Message;
+    use iced::keyboard::Modifiers;
+    use iced::keyboard::key::{Code, Named};
+
+    let mut wired = renameable();
+    wired.press(Code::KeyR, "r", Modifiers::LOGO);
+    wired.press(Code::KeyA, "a", Modifiers::empty());
+    wired.scene.send_message(Message::RenameTyped("never".to_owned()));
+    assert!(wired.drain().is_empty(), "a key belongs to the field while it is open");
+
+    wired.press_named(Code::Escape, Named::Escape, Modifiers::empty());
+    wired.press_named(Code::Enter, Named::Enter, Modifiers::empty());
+    assert!(
+        !wired.drain().iter().any(|command| matches!(command, chicxulub::backend::Command::RenameSession(_))),
+        "nothing is renamed once it is cancelled"
+    );
+    let (_, _, open) = wired.scene.act("naming-cancelled", |ui| ui.find("Rename Session").is_ok());
+    assert!(!open, "and the field is gone");
+}
+
+/// It is an action like the rest, so the palette lists it and opens the field.
+#[test]
+fn the_palette_lists_rename_session_and_running_it_opens_the_field() {
+    use chicxulub::ui::Message;
+    use iced::keyboard::Modifiers;
+    use iced::keyboard::key::Code;
+
+    let mut wired = renameable();
+    wired.press(Code::KeyP, "p", Modifiers::SHIFT | Modifiers::LOGO);
+    wired.scene.send_message(Message::PaletteTyped("rename".to_owned()));
+    let (_, _, listed) = wired.scene.act("renaming-listed", |ui| ui.find("Rename Session\u{2026}").is_ok());
+    assert!(listed, "the palette should list it");
+
+    wired.scene.send_message(Message::PaletteRan("session.rename".to_owned()));
+    let (_, _, open) = wired.scene.act("renaming-opened", |ui| ui.find("Rename Session").is_ok());
+    assert!(open, "and running it should open the field");
+}
+
+/// Return reaches the palette twice: the search field's own `on_submit`, and
+/// the key listener, which hears every key whether or not a widget took it
+/// first. One keystroke must still run one action.
+#[test]
+fn returning_in_the_palette_runs_the_action_once() {
+    use chicxulub::actions::Action;
+    use chicxulub::backend::Command;
+    use iced::keyboard::Modifiers;
+    use iced::keyboard::key::{Code, Named};
+
+    let mut wired = panelled();
+    wired.press(Code::KeyP, "p", Modifiers::SHIFT | Modifiers::LOGO);
+    wired
+        .scene
+        .send_message(chicxulub::ui::Message::PaletteTyped("close pane".to_owned()));
+
+    // Both halves of the same keystroke, in the order iced delivers them.
+    wired.press_named(Code::Enter, Named::Enter, Modifiers::empty());
+    wired
+        .scene
+        .send_message(chicxulub::ui::Message::PaletteRan("pane.close".to_owned()));
+
+    assert_eq!(
+        wired.drain(),
+        vec![Command::Act(Action::ClosePane)],
+        "one Return should close one pane, not two"
     );
 }

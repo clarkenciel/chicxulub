@@ -228,6 +228,50 @@ pub struct KeymapConfig {
     pub hash: String,
 }
 
+/// An action a key can be bound to, as the server describes it.
+///
+/// The reply lists the server's own: the configuration file's, then every
+/// block creator's methods and actions. It never repeats the ones this client
+/// declared, so the command palette holds both lists side by side.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ActionInfo {
+    pub name: String,
+    /// `client`, `lua`, or `block`.
+    #[serde(default)]
+    pub kind: String,
+    /// What to show a person. A block *method* has none, and the reference
+    /// says to bind it but not to show it in a menu.
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub category: String,
+    #[serde(default)]
+    pub keywords: String,
+    /// A JSON Schema of the arguments it takes, when it describes any.
+    #[serde(default)]
+    pub args: Option<Value>,
+    #[serde(default)]
+    pub source: Option<String>,
+}
+
+impl ActionInfo {
+    /// Whether it can be run with no arguments at all.
+    ///
+    /// A schema with required fields can't: the palette has nothing to put in
+    /// them, and the server would refuse the call. Rex's own answer to those
+    /// is a separate action per direction, such as `pane.split.left`, and
+    /// those are what the palette lists.
+    pub fn takes_no_arguments(&self) -> bool {
+        let Some(schema) = &self.args else { return true };
+        match schema.get("required").and_then(Value::as_array) {
+            Some(required) => required.is_empty(),
+            None => true,
+        }
+    }
+}
+
 /// What each key does for this client.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct Keymap {
@@ -235,8 +279,112 @@ pub struct Keymap {
     pub bindings: Vec<Binding>,
     #[serde(default, deserialize_with = "crate::session::null_as_empty")]
     pub diagnostics: Vec<Diagnostic>,
+    /// The server's own actions: the configuration file's, and each block
+    /// creator's. Left out of the reply when there are none.
+    #[serde(default, deserialize_with = "crate::session::null_as_empty")]
+    pub actions: Vec<ActionInfo>,
     #[serde(default)]
     pub config: KeymapConfig,
+}
+
+impl Keymap {
+    /// The keys bound to an action, in the order the server would try them,
+    /// each ready to show a person.
+    ///
+    /// A binding in a mode is skipped, as the dispatcher skips it: this client
+    /// enters no modes, so those keys never run.
+    pub fn keys_for(&self, action: &str, args: Option<&Value>) -> Vec<String> {
+        self.bindings
+            .iter()
+            .filter(|binding| binding.mode.is_none() && binding.action == action)
+            .filter(|binding| match (args, &binding.args) {
+                // An action bound with arguments is a different thing on each
+                // of them: `client.tab.goto` with 1 is not the key for 2.
+                (Some(wanted), Some(held)) => held == wanted,
+                (None, None) => true,
+                _ => false,
+            })
+            .map(|binding| describe_keys(&binding.keys))
+            .collect()
+    }
+}
+
+impl Keymap {
+    /// The binding a key would start, without starting it.
+    ///
+    /// The first key of a sequence counts, so this answers "is this key the
+    /// keymap's or the program's", which is what the settings panel's probe
+    /// asks. Bindings are in the order the server would try them, and the
+    /// first that matches is the one that would run.
+    pub fn lookup(&self, pressed: &Pressed) -> Option<&Binding> {
+        self.bindings.iter().find(|binding| {
+            binding.mode.is_none()
+                && binding
+                    .keys
+                    .first()
+                    .is_some_and(|key| pressed.matches(&KeySpec::parse(key)))
+        })
+    }
+}
+
+/// A binding's keys as a person reads them: `Shift+Super+P`, or
+/// `Ctrl+B then C` for a sequence.
+pub fn describe_keys(keys: &[String]) -> String {
+    let described: Vec<String> = keys.iter().map(|key| describe_key(key)).collect();
+    described.join(" then ")
+}
+
+/// One key of a binding, from the server's spelling to a readable one.
+///
+/// Spellings the server couldn't read are kept as written, so they are shown
+/// as written too — that is the only hint a person gets that the key does
+/// nothing.
+fn describe_key(key: &str) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    let mut rest = key;
+    while let Some((part, tail)) = rest.split_once('+') {
+        if tail.is_empty() {
+            break;
+        }
+        parts.push(
+            match part {
+                "ctrl" => "Ctrl",
+                "alt" => "Alt",
+                "shift" => "Shift",
+                // The server's name for it is Command's; this platform's name
+                // for the same key is Super.
+                "cmd" => "Super",
+                other => other,
+            }
+            .to_owned(),
+        );
+        rest = tail;
+    }
+    parts.push(match rest {
+        "esc" => "Esc".to_owned(),
+        "enter" => "Enter".to_owned(),
+        "tab" => "Tab".to_owned(),
+        "space" => "Space".to_owned(),
+        "backspace" => "Backspace".to_owned(),
+        "delete" => "Delete".to_owned(),
+        "insert" => "Insert".to_owned(),
+        "home" => "Home".to_owned(),
+        "end" => "End".to_owned(),
+        "pageup" => "Page Up".to_owned(),
+        "pagedown" => "Page Down".to_owned(),
+        "up" => "\u{2191}".to_owned(),
+        "down" => "\u{2193}".to_owned(),
+        "left" => "\u{2190}".to_owned(),
+        "right" => "\u{2192}".to_owned(),
+        // A physical key, named by its W3C code. `[Digit1]` reads better as
+        // the digit it usually is, with the brackets kept so it is clear the
+        // key is named by its place.
+        other => match other.strip_prefix('[').and_then(|name| name.strip_suffix(']')) {
+            Some(code) => format!("[{code}]"),
+            None => other.to_uppercase(),
+        },
+    });
+    parts.join("+")
 }
 
 /// One key of a binding, read from the server's spelling of it.
@@ -390,6 +538,37 @@ impl Pressed {
         )
     }
 
+    /// This key, spelled the way a binding for it would be written.
+    ///
+    /// The settings panel shows it for the last key pressed, which is the
+    /// only way to find out what a desktop lets through: a Super chord the
+    /// compositor took never arrives here at all, and nothing else in the
+    /// client can tell that apart from a key that did nothing.
+    pub fn spelling(&self) -> String {
+        let mut parts: Vec<String> = Vec::new();
+        if self.mods.control() {
+            parts.push("ctrl".to_owned());
+        }
+        if self.mods.alt() {
+            parts.push("alt".to_owned());
+        }
+        if self.mods.shift() {
+            parts.push("shift".to_owned());
+        }
+        if self.mods.logo() {
+            parts.push("cmd".to_owned());
+        }
+        // A binding names the unshifted character when there is one, and the
+        // physical key otherwise.
+        parts.push(match self.unshifted {
+            Some(ch) if !ch.is_control() && ch != ' ' => ch.to_string(),
+            _ => named_spelling(&self.code)
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("[{}]", pascal_case(&self.code))),
+        });
+        parts.join("+")
+    }
+
     /// Whether a binding's key is this one.
     ///
     /// The modifiers must match exactly, except that a binding naming a
@@ -528,6 +707,107 @@ mod tests {
 
     fn name(code: Code) -> String {
         code_name(Physical::Code(code))
+    }
+
+    fn pressed(code: Code, key: Key, mods: Modifiers) -> Pressed {
+        Pressed::new(Physical::Code(code), &key, mods)
+    }
+
+    fn spelled(keys: &[&str]) -> Vec<String> {
+        keys.iter().map(|key| (*key).to_owned()).collect()
+    }
+
+    #[test]
+    fn a_binding_is_shown_the_way_this_platform_names_its_keys() {
+        // The server's `cmd` is this platform's Super, whatever Rex for Mac
+        // prints on the key.
+        assert_eq!(describe_keys(&spelled(&["shift+cmd+p"])), "Shift+Super+P");
+        assert_eq!(describe_keys(&spelled(&["alt+cmd+left"])), "Alt+Super+\u{2190}");
+        assert_eq!(describe_keys(&spelled(&["cmd+pageup"])), "Super+Page Up");
+        // A physical key keeps its brackets: it is bound by its place, not by
+        // what the layout prints on it.
+        assert_eq!(describe_keys(&spelled(&["cmd+[Digit1]"])), "Super+[Digit1]");
+        // A sequence reads as one thing after another.
+        assert_eq!(describe_keys(&spelled(&["ctrl+b", "s"])), "Ctrl+B then S");
+        // A spelling the server couldn't read is shown as written, because
+        // that is the only hint a person gets that the key does nothing.
+        assert_eq!(describe_keys(&spelled(&["capslock"])), "CAPSLOCK");
+    }
+
+    #[test]
+    fn a_pressed_key_is_spelled_the_way_a_binding_for_it_would_be() {
+        // Modifiers in the server's own order, and the unshifted character.
+        assert_eq!(
+            pressed(Code::KeyP, Key::Character("P".into()), Modifiers::SHIFT | Modifiers::LOGO)
+                .spelling(),
+            "shift+cmd+p"
+        );
+        assert_eq!(
+            pressed(Code::KeyD, Key::Character("d".into()), Modifiers::LOGO).spelling(),
+            "cmd+d"
+        );
+        // A key that types nothing is named, and one with no name is given by
+        // its place, which is exactly how a binding has to name it.
+        assert_eq!(
+            pressed(Code::PageUp, Key::Named(Named::PageUp), Modifiers::SHIFT).spelling(),
+            "shift+pageup"
+        );
+        assert_eq!(
+            pressed(Code::ArrowLeft, Key::Named(Named::ArrowLeft), Modifiers::ALT | Modifiers::LOGO)
+                .spelling(),
+            "alt+cmd+left"
+        );
+        assert_eq!(
+            pressed(Code::CapsLock, Key::Named(Named::CapsLock), Modifiers::empty())
+                .spelling(),
+            "[CapsLock]"
+        );
+        assert_eq!(
+            pressed(Code::F5, Key::Named(Named::F5), Modifiers::empty()).spelling(),
+            "f5"
+        );
+    }
+
+    #[test]
+    fn a_key_can_be_looked_up_without_running_anything() {
+        let keymap: Keymap = serde_json::from_value(serde_json::json!({
+            "bindings": [
+                {"keys": ["cmd+d"], "action": "pane.split.right", "source": "super"},
+                {"keys": ["ctrl+b", "s"], "action": "ask_name"},
+                {"keys": ["ctrl+shift+x"], "action": "pane.close", "mode": "resize"},
+            ],
+            "diagnostics": [],
+        }))
+        .expect("a keymap");
+
+        let found = keymap
+            .lookup(&pressed(Code::KeyD, Key::Character("d".into()), Modifiers::LOGO))
+            .expect("the binding for it");
+        assert_eq!(found.action, "pane.split.right");
+
+        // The first key of a sequence counts: it is the keymap's, not the
+        // program's, even though nothing runs yet.
+        let found = keymap
+            .lookup(&pressed(Code::KeyB, Key::Character("b".into()), Modifiers::CTRL))
+            .expect("the start of the sequence");
+        assert_eq!(found.keys.len(), 2);
+
+        // A binding in a mode is one this client can never run.
+        assert!(
+            keymap
+                .lookup(&pressed(
+                    Code::KeyX,
+                    Key::Character("x".into()),
+                    Modifiers::CTRL | Modifiers::SHIFT
+                ))
+                .is_none()
+        );
+        // And a key nothing binds is the program's.
+        assert!(
+            keymap
+                .lookup(&pressed(Code::KeyA, Key::Character("a".into()), Modifiers::empty()))
+                .is_none()
+        );
     }
 
     #[test]
@@ -1001,4 +1281,47 @@ mod keymap_tests {
         assert!(keymap.diagnostics.is_empty());
     }
 
+}
+
+/// The server's own name for a key, given its W3C code. The reverse of
+/// [`named_code`], for the keys it has a short name for.
+fn named_spelling(code: &str) -> Option<&'static str> {
+    Some(match code {
+        "escape" => "esc",
+        "enter" => "enter",
+        "tab" => "tab",
+        "space" => "space",
+        "backspace" => "backspace",
+        "delete" => "delete",
+        "insert" => "insert",
+        "home" => "home",
+        "end" => "end",
+        "page_up" => "pageup",
+        "page_down" => "pagedown",
+        "arrow_up" => "up",
+        "arrow_down" => "down",
+        "arrow_left" => "left",
+        "arrow_right" => "right",
+        _ => F_KEYS.iter().find(|name| **name == code).copied()?,
+    })
+}
+
+/// `key_a` back to `KeyA`, so a physical key can be written the way a binding
+/// writes it. The reverse of [`snake_case`].
+fn pascal_case(code: &str) -> String {
+    let mut out = String::with_capacity(code.len());
+    let mut upper = true;
+    for ch in code.chars() {
+        if ch == '_' {
+            upper = true;
+            continue;
+        }
+        if upper {
+            out.extend(ch.to_uppercase());
+            upper = false;
+        } else {
+            out.push(ch);
+        }
+    }
+    out
 }

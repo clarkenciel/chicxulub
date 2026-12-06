@@ -66,8 +66,20 @@ pub enum Action {
     GotoTab(i64),
     Scroll(Scroll),
     UndoClose,
+    /// Open a session of this client's own, with one shell in it, and show
+    /// it. Rex's own clients call it `session.new`.
+    NewSession,
+    /// Ask for a new name for the session being shown. Rex's own clients call
+    /// it `session.rename`. It only opens the field: the name itself goes to
+    /// the server as a command of its own, since an action carries no text.
+    RenameSession,
     /// Rebuild the focused pane's grid from the server's own screen.
     Resync,
+    /// Open the command palette, or close it when it is already open.
+    TogglePalette,
+    /// Open the settings panel: what this client is attached to, and what
+    /// every key does.
+    Settings,
     /// Send the key that ran this to the server, for a Lua function bound to
     /// it. The server reports every such binding under this name.
     ForwardKey,
@@ -125,7 +137,11 @@ impl Action {
             "client.prompt.previous" => Self::Scroll(Scroll::Prompt { forward: false }),
             "client.prompt.next" => Self::Scroll(Scroll::Prompt { forward: true }),
             "client.undo_close" => Self::UndoClose,
+            "session.new" => Self::NewSession,
+            "session.rename" => Self::RenameSession,
             "client.resync" => Self::Resync,
+            "client.palette.toggle" => Self::TogglePalette,
+            "client.settings" => Self::Settings,
             "client.key.forward" => Self::ForwardKey,
             _ => return None,
         })
@@ -148,6 +164,12 @@ pub struct Declared {
     pub title: &'static str,
     #[serde(skip_serializing_if = "str::is_empty")]
     pub category: &'static str,
+    /// One sentence to show under the title in the command palette.
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub description: &'static str,
+    /// More words the palette's search should match, separated by spaces.
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub keywords: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub args: Option<Value>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -160,8 +182,18 @@ fn declare(name: &'static str, title: &'static str, category: &'static str) -> D
         kind: "client",
         title,
         category,
+        description: "",
+        keywords: "",
         args: None,
         repeats: Action::parse(name, None).is_some_and(|action| action.repeats()),
+    }
+}
+
+impl Declared {
+    /// The same action, with the words the command palette shows under it and
+    /// searches by. The server keeps both, and so does the palette here.
+    fn about(self, description: &'static str, keywords: &'static str) -> Self {
+        Self { description, keywords, ..self }
     }
 }
 
@@ -259,8 +291,32 @@ pub fn catalogue() -> Vec<Declared> {
         declare("client.scroll.bottom", "Scroll to Bottom", "View"),
         declare("client.prompt.previous", "Jump to Previous Prompt", "View"),
         declare("client.prompt.next", "Jump to Next Prompt", "View"),
-        declare("client.undo_close", "Undo Close", "Session"),
-        declare("client.resync", "Resync Terminal", "Pane"),
+        declare("session.new", "New Session", "Session").about(
+            "Open a new session with one shell, and show it.",
+            "create session new add",
+        ),
+        // No key ships for it, as in Rex: renaming is rare enough that the
+        // palette is the right way in, and a person who wants one binds it.
+        declare("session.rename", "Rename Session\u{2026}", "Session").about(
+            "Give the session being shown a new name, or clear it for the one the server chose.",
+            "rename session name label title",
+        ),
+        declare("client.undo_close", "Undo Close", "Session").about(
+            "Bring back the pane, window or session closed most recently.",
+            "undo close reopen restore closed",
+        ),
+        declare("client.resync", "Resync Terminal", "Pane").about(
+            "Rebuild this pane's screen from the server's own copy of it.",
+            "resync refresh redraw repair garbled",
+        ),
+        declare("client.palette.toggle", "Command Palette\u{2026}", "App").about(
+            "Search every action this client and this server have, and run one.",
+            "command palette search commands actions run",
+        ),
+        declare("client.settings", "Settings\u{2026}", "App").about(
+            "What this client is attached to, and what every key does.",
+            "preferences settings options configure shortcuts keys keymap",
+        ),
     ]
 }
 
@@ -282,40 +338,117 @@ fn bind_with(key: &'static str, action: &'static str, args: Value) -> Bound {
     Bound { keys: vec![key], action, args: Some(args) }
 }
 
-/// The keys this client ships with, beneath the configuration file and
-/// anything a person set themselves.
+/// One of this client's own layers of keys, as `client.keymap`'s `defaults`
+/// wants it. Its name becomes the `source` of every binding in it.
+#[derive(Debug, Clone, Serialize)]
+pub struct Layer {
+    pub name: &'static str,
+    pub bindings: Vec<Bound>,
+}
+
+/// The keys this client ships with, lowest layer first, beneath the
+/// configuration file and anything a person set themselves.
 ///
-/// `ctrl+shift` rather than Rex for Mac's `cmd`: on a Linux desktop `cmd` is
-/// the window manager's, and a terminal must leave plain `ctrl` to the
-/// programs running in it.
-pub fn default_bindings() -> Vec<Bound> {
+/// Two layers, because the Super key is not ours alone. Rex for Mac hangs
+/// everything off Command, which leaves `ctrl` to the programs in the
+/// terminal, and Super is the same key on this platform — so the `super`
+/// layer is Rex's own shortcuts, spelled the way the server spells them
+/// (`cmd`, whatever the platform calls the key). But a Linux desktop binds
+/// Super chords itself and takes them before any application sees them: on
+/// KDE, `cmd+1` through `cmd+9` raise taskbar entries, `cmd` with an arrow
+/// tiles the window, `cmd+pageup` maximizes it, `cmd+w` opens the overview
+/// and `cmd+v` opens the clipboard. The `fallback` layer underneath is one
+/// key the desktop can't take for each action whose Rex spelling it usually
+/// does — and `ctrl+shift+p`, which opens the command palette, from which
+/// everything else can be run.
+///
+/// Plain `ctrl` is never bound, and `ctrl+shift` carries only that handful:
+/// a terminal's job is to leave those keys to the programs running in it,
+/// which is the whole reason the primary layer moved to Super.
+pub fn layers() -> Vec<Layer> {
+    vec![
+        Layer { name: "fallback", bindings: fallback_bindings() },
+        Layer { name: "super", bindings: super_bindings() },
+    ]
+}
+
+/// Rex for Mac's own shortcuts, on the Super key.
+pub fn super_bindings() -> Vec<Bound> {
     let mut bound = vec![
-        bind("ctrl+shift+d", "pane.split.right"),
-        bind("ctrl+shift+e", "pane.split.down"),
-        bind("ctrl+shift+enter", "pane.split.auto"),
-        bind("ctrl+shift+w", "pane.close"),
-        bind("ctrl+shift+z", "pane.zoom"),
-        bind("ctrl+shift+left", "pane.focus.left"),
-        bind("ctrl+shift+right", "pane.focus.right"),
-        bind("ctrl+shift+up", "pane.focus.up"),
-        bind("ctrl+shift+down", "pane.focus.down"),
-        bind("ctrl+shift+]", "pane.focus_next"),
-        bind("ctrl+shift+[", "pane.focus_previous"),
+        bind("cmd+d", "pane.split.right"),
+        bind("shift+cmd+d", "pane.split.down"),
+        bind("shift+cmd+left", "pane.split.left"),
+        bind("shift+cmd+right", "pane.split.right"),
+        bind("shift+cmd+up", "pane.split.up"),
+        bind("shift+cmd+down", "pane.split.down"),
+        bind("cmd+enter", "pane.split.auto"),
+        bind("shift+cmd+enter", "pane.zoom"),
+        bind("cmd+w", "pane.close"),
+        // Rex's own key for this is `cmd+w` alone, which KDE's overview takes,
+        // so there is a second one that nothing else wants.
+        bind("shift+cmd+w", "pane.close"),
+        bind("alt+cmd+w", "client.tab.close"),
+        bind("cmd+n", "session.new"),
+        bind("cmd+t", "client.tab.new"),
+        bind("shift+cmd+t", "client.undo_close"),
+        bind("cmd+]", "pane.focus_next"),
+        bind("cmd+[", "pane.focus_previous"),
+        bind("shift+cmd+]", "client.tab.next"),
+        bind("shift+cmd+[", "client.tab.previous"),
+        bind("alt+cmd+left", "pane.focus.left"),
+        bind("alt+cmd+right", "pane.focus.right"),
+        bind("alt+cmd+up", "pane.focus.up"),
+        bind("alt+cmd+down", "pane.focus.down"),
+        bind("cmd+pageup", "client.scroll.page_up"),
+        bind("cmd+pagedown", "client.scroll.page_down"),
+        bind("cmd+home", "client.scroll.top"),
+        bind("cmd+end", "client.scroll.bottom"),
+        bind("cmd+up", "client.prompt.previous"),
+        bind("cmd+down", "client.prompt.next"),
+        bind("cmd+v", "pane.paste"),
+        bind("shift+cmd+p", "client.palette.toggle"),
+        bind("cmd+,", "client.settings"),
+        bind("shift+cmd+r", "client.resync"),
+    ];
+    // Tabs by their place, on the physical digit keys as Rex binds them, so
+    // they hold on a layout that puts digits elsewhere. 0 is the last tab,
+    // which is this client's own addition.
+    for (key, index) in [
+        ("cmd+[Digit1]", 1),
+        ("cmd+[Digit2]", 2),
+        ("cmd+[Digit3]", 3),
+        ("cmd+[Digit4]", 4),
+        ("cmd+[Digit5]", 5),
+        ("cmd+[Digit6]", 6),
+        ("cmd+[Digit7]", 7),
+        ("cmd+[Digit8]", 8),
+        ("cmd+[Digit9]", 9),
+        ("cmd+[Digit0]", -1),
+    ] {
+        bound.push(bind_with(key, "client.tab.goto", json!({ "index": index })));
+    }
+    bound
+}
+
+/// One key per action that a desktop's own Super chords commonly swallow,
+/// plus the palette, which is the way back to everything else.
+pub fn fallback_bindings() -> Vec<Bound> {
+    let mut bound = vec![
+        bind("ctrl+shift+p", "client.palette.toggle"),
         bind("ctrl+shift+v", "pane.paste"),
-        bind("ctrl+shift+t", "client.tab.new"),
-        bind("ctrl+alt+w", "client.tab.close"),
+        // Rex binds these two itself, outside Command, and so does every
+        // other tabbed thing.
         bind("ctrl+tab", "client.tab.next"),
         bind("ctrl+shift+tab", "client.tab.previous"),
         bind("shift+pageup", "client.scroll.page_up"),
         bind("shift+pagedown", "client.scroll.page_down"),
-        bind("ctrl+shift+home", "client.scroll.top"),
-        bind("ctrl+shift+end", "client.scroll.bottom"),
+        bind("ctrl+shift+left", "pane.focus.left"),
+        bind("ctrl+shift+right", "pane.focus.right"),
+        bind("ctrl+shift+up", "pane.focus.up"),
+        bind("ctrl+shift+down", "pane.focus.down"),
         bind("ctrl+alt+up", "client.prompt.previous"),
         bind("ctrl+alt+down", "client.prompt.next"),
-        bind("ctrl+shift+u", "client.undo_close"),
-        bind("ctrl+shift+r", "client.resync"),
     ];
-    // Ctrl+Shift+1 through 9 go to a tab by its place, and 0 to the last.
     for (key, index) in [
         ("ctrl+shift+1", 1),
         ("ctrl+shift+2", 2),
@@ -337,7 +470,7 @@ pub fn default_bindings() -> Vec<Bound> {
 pub fn keymap_request() -> Value {
     json!({
         "actions": catalogue(),
-        "defaults": [{ "name": "default", "bindings": default_bindings() }],
+        "defaults": layers(),
     })
 }
 
@@ -347,13 +480,80 @@ mod tests {
 
     #[test]
     fn every_default_binding_names_an_action_we_perform() {
-        for bound in default_bindings() {
-            assert!(
-                Action::parse(bound.action, bound.args.as_ref()).is_some(),
-                "{} is bound by default but not performed",
-                bound.action
-            );
+        for layer in layers() {
+            for bound in layer.bindings {
+                assert!(
+                    Action::parse(bound.action, bound.args.as_ref()).is_some(),
+                    "{} is bound in the {} layer but not performed",
+                    bound.action,
+                    layer.name
+                );
+            }
         }
+    }
+
+    /// A key this client can't read is a key that never fires: the dispatcher
+    /// matches nothing and the key goes to the program, silently. So every
+    /// key we ship has to survive our own parser — which is what catches
+    /// `super+d` written where the server wants `cmd+d`.
+    #[test]
+    fn every_default_binding_is_spelled_the_way_the_server_spells_keys() {
+        use crate::keymap::{KeyRef, KeySpec};
+
+        for layer in layers() {
+            for bound in &layer.bindings {
+                for key in &bound.keys {
+                    let spec = KeySpec::parse(key);
+                    assert_ne!(
+                        spec.key,
+                        KeyRef::Unreadable,
+                        "{key}, in the {} layer, is not a spelling this client reads",
+                        layer.name
+                    );
+                }
+            }
+        }
+    }
+
+    /// Two bindings on one key in one layer means the later one hides the
+    /// earlier, which is never what a default layer intends.
+    #[test]
+    fn no_layer_binds_one_key_twice() {
+        for layer in layers() {
+            let mut seen: Vec<&[&str]> = Vec::new();
+            for bound in &layer.bindings {
+                let keys: &[&str] = &bound.keys;
+                assert!(
+                    !seen.contains(&keys),
+                    "{keys:?} is bound twice in the {} layer",
+                    layer.name
+                );
+                seen.push(keys);
+            }
+        }
+    }
+
+    /// The whole point of the super layer: a terminal leaves `ctrl` and
+    /// `ctrl+shift` to the programs running in it, except where a desktop's
+    /// own Super chords would otherwise leave an action unreachable.
+    #[test]
+    fn the_primary_layer_is_on_the_super_key() {
+        for bound in super_bindings() {
+            for key in &bound.keys {
+                assert!(
+                    key.contains("cmd+"),
+                    "{key} is in the super layer but doesn't use it"
+                );
+            }
+        }
+        // The fallback is small on purpose, and the palette is in it: it is
+        // the way back to every action whose key the desktop ate.
+        assert!(
+            fallback_bindings()
+                .iter()
+                .any(|bound| bound.action == "client.palette.toggle"),
+            "the palette must have a key no desktop takes"
+        );
     }
 
     #[test]
@@ -415,8 +615,20 @@ mod tests {
     fn the_request_carries_the_actions_and_the_default_layer() {
         let request = keymap_request();
         assert!(request["actions"].as_array().is_some_and(|all| all.len() > 20));
-        assert_eq!(request["defaults"][0]["name"], "default");
+        // Lowest layer first: the desktop-proof keys, then the Super ones.
+        assert_eq!(request["defaults"][0]["name"], "fallback");
+        assert_eq!(request["defaults"][1]["name"], "super");
         assert!(request["defaults"][0]["bindings"].as_array().is_some());
+        assert!(request["defaults"][1]["bindings"].as_array().is_some());
+        // An action with no description or keywords sends neither.
+        let actions = request["actions"].as_array().expect("actions");
+        let palette = actions
+            .iter()
+            .find(|action| action["name"] == "client.palette.toggle")
+            .expect("the palette is declared, so a person can bind it");
+        assert!(palette["description"].is_string());
+        assert!(palette["keywords"].is_string());
+
         // The server rejects a top-level `bindings` list, and a client_id.
         assert!(request.get("bindings").is_none());
         assert!(request.get("client_id").is_none());

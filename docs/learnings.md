@@ -19,6 +19,114 @@ repeat them.
 
 ---
 
+## 2026-12-06 — Return reaches a focused field twice, because the key listener hears everything
+
+**What we found.** The command palette ran its action twice for one press of Return, so choosing
+"Close Pane" closed two. Keys are listened for globally — the panes have no focus of their own, and
+every key belongs to the focused terminal — and `iced::event::listen_with` hands over the event
+**whatever its `Status`**, so a key a focused widget already consumed arrives as well. With the
+search field's `on_submit` on one side and the key listener on the other, one keystroke produced
+two messages, both carrying the same action.
+
+The headless suite could not see it: `Simulator` doesn't apply the focus task, so the field is never
+focused there and `on_submit` never fires. The bug only existed in the real window.
+
+**Why it matters.** Both halves are things this client needs — the global listener is how keys reach
+the terminal at all, and a search field has to answer Return — so this is a standing hazard for
+every panel with a field in it, not a one-off.
+
+**What changed.** `run_action_named` in `src/ui.rs` does nothing unless the palette is open, and
+running an action closes it; the second message finds it closed and stops there. The rename field
+answers Return only through the key handler and has no `on_submit`, which is the other way to be
+safe. `tests/snapshots.rs` sends both halves of one keystroke and asserts one command comes out —
+with the guard removed it gets `[ClosePane, ClosePane]`, which is exactly the bug.
+
+## 2026-12-06 — A snapshot name was a prefix, so `x` and `x-y` shared a test's files
+
+**What we found.** The snapshot harness found a render by listing every PNG whose name started with
+`{name}-`, since `iced_test` appends the renderer's name itself. A render called `palette` therefore
+owned the files of one called `palette-search`, cleared them, and the test that lost the race failed
+with "no PNG written for …", which says nothing about the real mistake. `claim` only rejects an
+*identical* name, so it never caught this.
+
+**Why it matters.** It fails on a clean checkout, intermittently or every time, and reads as a
+rendering fault rather than a naming collision.
+
+**What changed.** Each render now has a directory of its own in `target/snapshots/<name>/`, holding
+`render-<renderer>.png`, so the lookup matches a directory name exactly and one render's name can no
+longer be the start of another's. Baselines moved the same way. No test has to avoid any name.
+
+## 2026-12-06 — Only a session that still has a window can be held for undo, and a switch resized the wrong one
+
+**What we found.** Two things about ending a session, one from the reference and one from a real
+failure.
+
+`session.destroy` takes `undoable`, but "it only has an effect … for a session that has a window".
+Closing the last window first and destroying the empty session afterwards therefore leaves nothing
+to undo, while destroying the session *instead* of closing its last window keeps the whole session,
+hidden, for about a minute; `client.undo_close` then brings it back with its window and its ID, and
+the client attaches to it like a new session. Measured through a live server, not just read.
+
+The other: every session switch sent `com.superlogical.terminal.resize` for the blocks of the
+session being left, naming the new session, and the server answered `not_found`, which the backend
+printed as "command failed". `apply_view` announces the blocks that went and the blocks that arrived
+before it sends the new view, so for that moment the UI held the old view with every grid forgotten,
+and `push_sizes` read that as panes needing a size. It is easiest to see after clicking a session
+tab, and has nothing to do with whether the target is empty.
+
+**Why it matters.** The first decides *how* the client closes a session; the order is the whole
+difference between a close that can be taken back and one that cannot. The second is a log line on
+every click that hides whatever else is going wrong.
+
+**What changed.** `Action::CloseTab` and `Action::ClosePane` in `src/backend.rs` call
+`session.destroy` when the close would take the session's last window, and `refresh_view` does the
+same for a shown session that goes from having windows to none (a shell exiting, another client),
+which cannot be undone but is cleaned up all the same. A session that was empty when it arrived is
+never closed, since another client may be about to fill it. `push_sizes` in `src/ui.rs` skips panes
+whose grid it does not hold.
+
+## 2026-12-06 — The Super key is the desktop's first, and only a probe says which chords survive
+
+**What we found.** Rex for Mac hangs every shortcut off Command, which is why `ctrl` stays free for
+the programs in the terminal. Super is the same key here, and the server already speaks that
+spelling: it calls the modifier `cmd` whatever the platform calls it, so `cmd+d` is a key this
+client can ship and a real server resolves it back unchanged. What doesn't carry over is that the
+key belongs to the application. **A Linux desktop binds Super chords itself and takes them before
+any window sees them.** Measured against this machine's own `kglobalshortcutsrc`, KWin holds
+`Meta+1` through `Meta+9` (taskbar entries), `Meta` with each arrow (tiling), `Meta+Alt` with each
+arrow (window switching), `Meta+Shift+Left/Right` (move to screen), `Meta+PgUp`/`Meta+PgDown`
+(maximize, minimize), `Meta+W` (overview), `Meta+V` (clipboard), `Meta+Tab`, `Meta+L` and
+`Meta+G`. A straight mirror of Rex's defaults loses tab switching, pane focus, page scrolling,
+paste and close — most of the navigation.
+
+The failure is also invisible from inside the client: a chord the compositor took never arrives at
+all, so it looks exactly like a binding that didn't fire.
+
+**Why it matters.** It decides what "use the Super key like the Mac app" can mean on this platform,
+and it is not something the client can detect, work around, or report — the event simply isn't
+there.
+
+**What changed.** `src/actions.rs` ships two `defaults` layers rather than one. `super` is Rex's own
+set, spelled `cmd`, so muscle memory carries between clients and `ctrl+shift` goes back to the
+programs in the terminal — the complaint that started this. `fallback` underneath holds one key the
+desktop can't take for each action whose Rex spelling it usually does, and `ctrl+shift+p` for the
+command palette, which reaches everything else. `tests/keymap.rs` resolves both layers through a
+live server and matches them back, which is also what proves the spellings survive the round trip:
+a key the server can't read comes back as written and would silently never fire.
+
+**And the settings panel has a probe, because nothing else can answer this.** `src/ui.rs` shows the
+last key the client received, in the spelling a binding would use (`shift+cmd+p`) beside the one a
+person reads (`Shift+Super+P`), and what the keymap says it would do. A chord that never appears
+there is one the desktop ate; that is the whole diagnosis, and it needs no list of anyone's
+shortcuts.
+
+**Also: the palette's two halves come from one call.** `client.keymap` returns the server's actions
+in `actions` and deliberately "doesn't repeat the actions you sent", so the command palette merges
+the reply with this client's own catalogue. Two rules from the reference decide what is shown: a
+block *method* has no `title` ("bind it, but don't show it in a menu"), and an action whose schema
+has required arguments can't be run from a list at all — which is why Rex declares `pane.split.left`
+beside `pane.split`.
+
 ## 2026-12-06 — `Frame::with_clip` clips nothing, and only a widget can
 
 **What we found.** Smooth scrolling moves a grid by a fraction of a row, which cuts the row above

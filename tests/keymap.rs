@@ -117,6 +117,7 @@ fn letter(ch: char, mods: Modifiers) -> Pressed {
         'd' => Code::KeyD,
         'g' => Code::KeyG,
         'n' => Code::KeyN,
+        'p' => Code::KeyP,
         's' => Code::KeyS,
         'w' => Code::KeyW,
         other => panic!("no code for {other}"),
@@ -176,15 +177,66 @@ fn the_keymap_comes_back_resolved_and_this_client_can_match_it() {
         keys.set_keymap(Arc::clone(&keymap));
 
         // One of this client's own defaults, resolved by the server and
-        // matched back by the client's own matcher.
+        // matched back by the client's own matcher. The primary layer is on
+        // Super, which the server spells `cmd`, so this is also the proof
+        // that the spelling round-trips: a key the server couldn't read comes
+        // back as written and would match nothing.
         assert_eq!(
-            keys.dispatch(&letter('d', Modifiers::CTRL | Modifiers::SHIFT)),
+            keys.dispatch(&letter('d', Modifiers::LOGO)),
             Dispatch::Perform(Action::Split(Direction::Right)),
-            "ctrl+shift+d should still split, through the server's own keymap"
+            "super+d should split, through the server's own keymap"
         );
         assert_eq!(
-            keys.dispatch(&letter('w', Modifiers::CTRL | Modifiers::SHIFT)),
+            keys.dispatch(&letter('w', Modifiers::SHIFT | Modifiers::LOGO)),
             Dispatch::Perform(Action::ClosePane)
+        );
+        // And the fallback layer underneath it, for the actions whose Super
+        // key a desktop takes.
+        assert_eq!(
+            keys.dispatch(&letter('p', Modifiers::CTRL | Modifiers::SHIFT)),
+            Dispatch::Perform(Action::TogglePalette),
+            "the palette must be reachable without the Super key"
+        );
+        assert_eq!(
+            keys.dispatch(&letter('p', Modifiers::SHIFT | Modifiers::LOGO)),
+            Dispatch::Perform(Action::TogglePalette)
+        );
+
+        // Every key the server resolved is one this client can read: a
+        // spelling it kept as written is a key that would silently never
+        // fire. Only this client's own layers are checked — the
+        // configuration file's keys are the file's business.
+        for binding in &keymap.bindings {
+            let ours = binding.source.as_deref().is_some_and(|source| {
+                source == "super" || source == "fallback"
+            });
+            if !ours {
+                continue;
+            }
+            for key in &binding.keys {
+                assert_ne!(
+                    chicxulub::keymap::KeySpec::parse(key).key,
+                    chicxulub::keymap::KeyRef::Unreadable,
+                    "the server kept {key} as written, so it never fires"
+                );
+            }
+        }
+
+        // The server's own actions come back with the reply, which is what
+        // the command palette lists beside this client's.
+        let palette = chicxulub::palette::entries(&keymap);
+        assert!(
+            palette.iter().any(|entry| entry.name == "ask_name"),
+            "a configuration file action belongs in the palette"
+        );
+        let split = palette
+            .iter()
+            .find(|entry| entry.name == "pane.split.right")
+            .expect("our own action");
+        assert!(
+            split.keys.iter().any(|keys| keys == "Super+D"),
+            "the palette should show the key that runs it: {:?}",
+            split.keys
         );
 
         // The configuration file's own binding, which is the server's to run.
