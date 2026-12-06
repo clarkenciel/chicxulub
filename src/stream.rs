@@ -332,4 +332,26 @@ mod tests {
         assert_eq!(items.len(), 1);
         assert!(matches!(&items[0], TerminalItem::Vt(bytes) if bytes.len() == junk.len()));
     }
+
+    #[test]
+    fn rex_oscs_pass_through_whole_and_leave_the_screen_alone() {
+        use crate::terminal::Terminal;
+
+        let mut stream = TerminalStream::new(NONCE);
+        stream.feed(&resize());
+
+        // Split mid-sequence, as a socket might.
+        let osc = b"hi\x1b]7501;state=working:app=cargo:msg=QnVpbGRpbmc=\x1b\\there";
+        let mut terminal = Terminal::new(20, 2);
+        let mut seen = Vec::new();
+        for part in osc.chunks(7) {
+            for item in stream.feed(part) {
+                let TerminalItem::Vt(bytes) = item else { panic!("expected VT: {item:?}") };
+                seen.extend_from_slice(&bytes);
+                terminal.feed(&bytes);
+            }
+        }
+        assert_eq!(seen, osc);
+        assert_eq!(terminal.screen().row_text(0).trim_end(), "hithere");
+    }
 }

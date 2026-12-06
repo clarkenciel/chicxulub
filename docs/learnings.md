@@ -19,6 +19,28 @@ repeat them.
 
 ---
 
+## 2026-12-06 — A zero-blur shadow is a hard offset in iced, here, and the test is the tripwire
+
+**What we found.** The design system's elevation is hard offset shadows, never blurs, and
+`HardShadow::to_iced` spells that as an iced `Shadow` with `blur_radius: 0.0`. `iced_wgpu`'s quad
+shader computes the shadow's alpha as `1.0 - smoothstep(-blur, blur, max(dist, 0.0))`, and with a
+zero blur that is `smoothstep(0.0, 0.0, x)`: WGSL leaves it undefined when the edges are equal, so
+the shadow could have rendered as nothing, as a solid block or as garbage, depending on the GPU.
+Measured instead of assumed: a `container` with `panel_shadow` rendered through `iced_test` draws
+exactly the offset band — `#57534e` for the four pixels right of and below the box, the ground
+colour one pixel past it and on the left and top, square and with an 8px radius — on both the wgpu
+renderer (an Intel GPU, `xe` driver) and tiny-skia. The edge is a step, not a ramp.
+
+**Why it matters.** Every elevated surface — floating layers, the palette, prompts, notices,
+menus — rests on it. Had it failed, each would have needed its own hand-drawn offset quad.
+
+**What changed.** Nothing: surfaces use `container`'s own `shadow`, with `HardShadow::to_iced`.
+`a_container_shadow_with_no_blur_is_a_hard_offset` in `tests/snapshots.rs` asserts the band's colour
+at its inner and outer edge and the ground just past it, for both a square and a rounded box. It
+passing here is evidence about *this* GPU and driver, not a guarantee of the spec: if a machine
+ever draws a solid block or nothing, that test is where it shows, and the fix is a one-child widget
+that draws a rounded quad at the offset before its child.
+
 ## 2026-12-06 — Return reaches a focused field twice, because the key listener hears everything
 
 **What we found.** The command palette ran its action twice for one press of Return, so choosing

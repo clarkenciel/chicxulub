@@ -1,500 +1,570 @@
-//! The pane area: one widget that draws every terminal of the active window.
+//! The pane area: where each pane goes, and what a pane is made of.
 //!
-//! This is a `Widget` rather than a `Canvas` because a pane has to **clip**.
-//! Smooth scrolling moves a grid by a fraction of a row, so the row above the
-//! view and the row at the bottom are each cut by the pane's edge, and in iced
-//! 0.14 `canvas::Frame::with_clip` clips nothing: tiny-skia throws the drafted
-//! frame's clip bounds away when it pastes, and wgpu keeps them only for
-//! meshes, in untranslated coordinates. The renderer's own
-//! `with_layer` does clip, text included, and only a widget can reach it.
+//! [`SplitLayout`] is a widget that only *positions* children, one per pane,
+//! each at its pixel rectangle. A pane itself is an ordinary widget subtree —
+//! a framed container holding a header row and a [`GridBody`] — so hover,
+//! buttons and tooltips are iced's own. The one thing that has to be a custom
+//! widget is the grid, which clips; see `src/grid.rs`.
+//!
+//! The gap between panes is the window ground showing through, and nothing is
+//! ever drawn in it.
 
-use crate::blockinfo::{BlockInfo, State};
-use crate::session::{Pane, SessionView};
-use crate::terminal::{Cell, Rgb, Screen};
-use crate::ui::{BlockView, Message, cell_size};
-use iced::advanced::graphics::geometry::Renderer as _;
-use iced::advanced::widget::{Tree, Widget};
+use crate::actions::{Action, Direction};
+use crate::blockinfo::{BlockInfo, State, StatusRecord};
+use crate::grid::GridBody;
+use crate::icons::{self, Glyph};
+use crate::session::{self, LayerKind, Pane, SessionView};
+use crate::theme::{self, BODY, PANE_TITLE, SMALL, Theme as Tokens, metrics, space};
+use crate::ui::{BlockView, Message};
+use iced::advanced::widget::{Operation, Tree, Widget};
+use iced::advanced::{Clipboard, Layout, Shell, layout, overlay, renderer};
 use iced::advanced::renderer::Renderer as _;
-use iced::advanced::{Clipboard, Layout, Shell, layout, renderer};
 use iced::mouse::{self, Cursor};
-use iced::widget::canvas::{Frame, Text};
-use iced::{
-    Color, Element, Event, Font, Length, Point, Rectangle, Renderer, Size, Theme,
-    Vector,
+use iced::widget::{
+    Space, button, column, container, mouse_area, rich_text, row, span, text, tooltip,
 };
-use rio_vt::ansi::CursorShape;
+use iced::{
+    Background, Border, Color, Element, Event, Length, Padding, Pixels, Point, Rectangle,
+    Renderer, Size, Theme, Vector, border,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-const FONT_SIZE: f32 = 14.0;
-/// The badges drawn over the top-right of a pane.
-const BADGE_FONT_SIZE: f32 = 11.0;
-/// A monospace glyph at [`BADGE_FONT_SIZE`] is about this wide.
-const BADGE_CHAR_WIDTH: f32 = BADGE_FONT_SIZE * 0.6;
-const BADGE_PAD: f32 = 4.0;
-const BADGE_MARGIN: f32 = 4.0;
+/// An edge this close to the area's edge is an outer edge.
+const EDGE_EPSILON: f32 = 0.001;
+/// Space inside a pane's border before its header, whatever the border is, so
+/// that focusing a pane never moves its content.
+const FRAME: f32 = 2.0;
+/// The zoomed pane's double border: line, gap, line.
+const FRAME_ZOOMED: f32 = 3.0;
+/// A pane control's square, and the glyph inside it.
+const CONTROL: f32 = 24.0;
+const CONTROL_GLYPH: f32 = 14.0;
+/// Space between a pane's controls.
+const CONTROL_GAP: f32 = 2.0;
 
-const FOCUSED_BORDER: Color = Color::from_rgb(0x5b as f32 / 255.0, 0x90 as f32 / 255.0, 0xd0 as f32 / 255.0);
-const PLAIN_BORDER: Color = Color::from_rgb(0x30 as f32 / 255.0, 0x30 as f32 / 255.0, 0x38 as f32 / 255.0);
+fn tokens() -> Tokens {
+    Tokens::dark()
+}
 
-/// Draws the active window's panes, and turns clicks and the wheel into
-/// messages.
+fn rgb(value: crate::terminal::Rgb) -> Color {
+    theme::color(value)
+}
+
+pub(crate) use crate::grid::color;
+
+/// What a Program Status state looks like. Ordered the way a person reads
+/// them: red stops you, amber asks you something, blue is working, green is
+/// finished.
+pub(crate) fn state_color(state: State) -> crate::terminal::Rgb {
+    let theme = tokens();
+    match state {
+        State::Error => theme.status_error,
+        State::Blocked => theme.status_blocked,
+        State::Working => theme.status_working,
+        State::Done => theme.status_done,
+        State::Idle => theme.muted,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Geometry
+// ---------------------------------------------------------------------------
+
+/// A pane's pixel rectangle inside the pane area, in the area's own
+/// coordinates.
+///
+/// `rect` × the area, then half a `pane-gap` taken off each *shared* edge —
+/// one at fraction 0 or 1 is an outer edge, which the area's own padding
+/// already sets back from the window — so neighbours end up exactly a
+/// `pane-gap` apart. Every edge is snapped to a whole device pixel at `scale`.
+pub fn pane_rect(rect: session::Rect, area: Size, scale: f32) -> Rectangle {
+    let half = metrics::PANE_GAP / 2.0;
+    let (x, y, width, height) = rect.scale(area.width, area.height);
+    let (mut left, mut right) = (x, x + width);
+    let (mut top, mut bottom) = (y, y + height);
+    if rect.x > EDGE_EPSILON {
+        left += half;
+    }
+    if rect.x + rect.w < 1.0 - EDGE_EPSILON {
+        right -= half;
+    }
+    if rect.y > EDGE_EPSILON {
+        top += half;
+    }
+    if rect.y + rect.h < 1.0 - EDGE_EPSILON {
+        bottom -= half;
+    }
+    let scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+    let snap = |edge: f32| (edge * scale).round() / scale;
+    let (left, right, top, bottom) = (snap(left), snap(right), snap(top), snap(bottom));
+    Rectangle {
+        x: left,
+        y: top,
+        width: (right - left).max(0.0),
+        height: (bottom - top).max(0.0),
+    }
+}
+
+/// The area a pane's grid gets: its rectangle less the frame, the header and
+/// the inset on every side. What the server has to be told the size is.
+pub fn grid_area(rect: Rectangle, zoomed: bool) -> Size {
+    let frame = if zoomed { FRAME_ZOOMED } else { FRAME };
+    Size::new(
+        (rect.width - 2.0 * frame - 2.0 * metrics::PANE_INSET).max(0.0),
+        (rect.height - 2.0 * frame - metrics::PANE_HEADER_HEIGHT - 2.0 * metrics::PANE_INSET)
+            .max(0.0),
+    )
+}
+
+// ---------------------------------------------------------------------------
+// The layout widget
+// ---------------------------------------------------------------------------
+
+/// Puts each child at its pane's rectangle and does nothing else.
+struct SplitLayout<'a> {
+    rects: Vec<session::Rect>,
+    children: Vec<Element<'a, Message>>,
+    scale: f32,
+}
+
+impl<'a> Widget<Message, Theme, Renderer> for SplitLayout<'a> {
+    fn children(&self) -> Vec<Tree> {
+        self.children.iter().map(Tree::new).collect()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&self.children);
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Fill)
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        let area = limits.max();
+        let nodes = self
+            .children
+            .iter_mut()
+            .zip(&mut tree.children)
+            .zip(&self.rects)
+            .map(|((child, tree), rect)| {
+                let at = pane_rect(*rect, area, self.scale);
+                let limits = layout::Limits::new(at.size(), at.size());
+                child.as_widget_mut().layout(tree, renderer, &limits).move_to(at.position())
+            })
+            .collect();
+        layout::Node::with_children(area, nodes)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &Renderer,
+        operation: &mut dyn Operation,
+    ) {
+        operation.container(None, layout.bounds());
+        operation.traverse(&mut |operation| {
+            self.children
+                .iter_mut()
+                .zip(&mut tree.children)
+                .zip(layout.children())
+                .for_each(|((child, state), layout)| {
+                    child.as_widget_mut().operate(state, layout, renderer, operation);
+                });
+        });
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        mut cursor: Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        // Front to back, and a pane the pointer is over hides it from the
+        // ones behind, so a floating layer is not also a click on what is
+        // under it.
+        for ((child, tree), layout) in self
+            .children
+            .iter_mut()
+            .rev()
+            .zip(tree.children.iter_mut().rev())
+            .zip(layout.children().rev())
+        {
+            child.as_widget_mut().update(
+                tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+            );
+            if shell.is_event_captured() {
+                return;
+            }
+            if cursor.is_over(layout.bounds()) && !cursor.is_levitating() {
+                cursor = cursor.levitate();
+            }
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        mut cursor: Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        for ((child, tree), layout) in self
+            .children
+            .iter()
+            .rev()
+            .zip(tree.children.iter().rev())
+            .zip(layout.children().rev())
+        {
+            let interaction =
+                child.as_widget().mouse_interaction(tree, layout, cursor, viewport, renderer);
+            if interaction != mouse::Interaction::None {
+                return interaction;
+            }
+            if cursor.is_over(layout.bounds()) && !cursor.is_levitating() {
+                cursor = cursor.levitate();
+            }
+        }
+        mouse::Interaction::None
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: Cursor,
+        viewport: &Rectangle,
+    ) {
+        let Some(viewport) = layout.bounds().intersection(viewport) else { return };
+        // Which pane the pointer is really over: the front-most one holding
+        // it. The panes behind it draw without a cursor, so none of them
+        // lights up a hover under a layer that floats above.
+        let hit = if cursor.is_over(layout.bounds()) {
+            layout
+                .children()
+                .enumerate()
+                .filter(|(_, layout)| cursor.is_over(layout.bounds()))
+                .map(|(index, _)| index)
+                .last()
+        } else {
+            None
+        };
+
+        for (index, ((child, tree), layout)) in self
+            .children
+            .iter()
+            .zip(&tree.children)
+            .zip(layout.children())
+            .enumerate()
+        {
+            let cursor = if hit.is_some_and(|hit| index < hit) { Cursor::Unavailable } else { cursor };
+            // A layer apiece: a renderer paints a layer's quads before its
+            // geometry, so a floating pane drawn into its neighbour's layer
+            // would sit *under* that neighbour's grid.
+            renderer.with_layer(viewport, |renderer| {
+                child.as_widget().draw(tree, renderer, theme, style, layout, cursor, &viewport);
+            });
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        overlay::from_children(&mut self.children, tree, layout, renderer, viewport, translation)
+    }
+}
+
+impl<'a> From<SplitLayout<'a>> for Element<'a, Message> {
+    fn from(layout: SplitLayout<'a>) -> Self {
+        Element::new(layout)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// A control that changes its look under the pointer
+// ---------------------------------------------------------------------------
+
+/// A fixed square holding one of two looks, centred: the second while the
+/// pointer is over the square.
+///
+/// A button styles its own background on hover, but not what it holds, and a
+/// glyph is drawn in one colour for good. This is the other half.
+struct Swap<'a> {
+    side: f32,
+    rest: Element<'a, Message>,
+    hover: Element<'a, Message>,
+}
+
+impl<'a> Widget<Message, Theme, Renderer> for Swap<'a> {
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.rest), Tree::new(&self.hover)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&[&self.rest, &self.hover]);
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fixed(self.side), Length::Fixed(self.side))
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, _limits: &layout::Limits) -> layout::Node {
+        let side = Size::new(self.side, self.side);
+        let inner = layout::Limits::new(Size::ZERO, side);
+        let mut rest = self.rest.as_widget_mut().layout(&mut tree.children[0], renderer, &inner);
+        let mut hover = self.hover.as_widget_mut().layout(&mut tree.children[1], renderer, &inner);
+        for node in [&mut rest, &mut hover] {
+            let at = Point::new((side.width - node.size().width) / 2.0, (side.height - node.size().height) / 2.0);
+            *node = node.clone().move_to(at);
+        }
+        layout::Node::with_children(side, vec![rest, hover])
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: Cursor,
+        viewport: &Rectangle,
+    ) {
+        let hovered = cursor.is_over(layout.bounds());
+        let index = usize::from(hovered);
+        let element = if hovered { &self.hover } else { &self.rest };
+        let child = layout.children().nth(index).expect("both looks are laid out");
+        element.as_widget().draw(&tree.children[index], renderer, theme, style, child, cursor, viewport);
+    }
+}
+
+impl<'a> From<Swap<'a>> for Element<'a, Message> {
+    fn from(swap: Swap<'a>) -> Self {
+        Element::new(swap)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Building the pane area
+// ---------------------------------------------------------------------------
+
+/// What the panes are drawn from.
 pub(crate) struct Panes<'a> {
     pub view: Option<&'a SessionView>,
     pub blocks: &'a HashMap<String, BlockView>,
     pub info: &'a HashMap<String, Arc<BlockInfo>>,
     /// The sub-row part of each block's scroll, in pixels.
     pub scroll: &'a HashMap<String, f32>,
+    /// The pane the pointer is over.
+    pub hover: Option<&'a str>,
+    /// This client's own ID, and what each client calls itself.
+    pub client: Option<&'a str>,
+    pub labels: &'a HashMap<String, String>,
     pub status: &'a str,
+    pub scale: f32,
+    pub cell: (f32, f32),
 }
 
 impl<'a> Panes<'a> {
-    fn panes(&self) -> Vec<Pane> {
-        self.view
-            .and_then(|view| view.active_window())
-            .map(|window| window.panes())
-            .unwrap_or_default()
-    }
-
-    /// Where a pane is drawn, in the window's own coordinates.
-    fn region(&self, pane: &Pane, bounds: Rectangle) -> Rectangle {
-        let (x, y, width, height) = pane.rect.scale(bounds.width, bounds.height);
-        Rectangle { x: bounds.x + x, y: bounds.y + y, width, height }
-    }
-
-    /// The pane under a point, searching front to back.
-    fn pane_at(&self, bounds: Rectangle, point: Point) -> Option<Pane> {
-        self.panes()
-            .into_iter()
-            .rev()
-            .find(|pane| self.region(pane, bounds).contains(point))
-    }
-
-    /// How far a fractional scroll has pushed a block's grid down.
-    fn offset(&self, block_id: &str) -> f32 {
-        self.scroll
-            .get(block_id)
-            .copied()
-            .unwrap_or(0.0)
-            .clamp(0.0, cell_size().1)
-    }
-}
-
-impl Widget<Message, Theme, Renderer> for Panes<'_> {
-    fn size(&self) -> Size<Length> {
-        Size::new(Length::Fill, Length::Fill)
-    }
-
-    fn layout(
-        &mut self,
-        _tree: &mut Tree,
-        _renderer: &Renderer,
-        limits: &layout::Limits,
-    ) -> layout::Node {
-        layout::Node::new(limits.max())
-    }
-
-    fn draw(
-        &self,
-        _tree: &Tree,
-        renderer: &mut Renderer,
-        _theme: &Theme,
-        _style: &renderer::Style,
-        layout: Layout<'_>,
-        _cursor: Cursor,
-        _viewport: &Rectangle,
-    ) {
-        let bounds = layout.bounds();
-        if bounds.width < 1.0 || bounds.height < 1.0 {
-            return;
-        }
-        let fallback = crate::terminal::Palette::default();
-        let quiet = BlockInfo::default();
-        let panes = self.panes();
-
-        // Behind everything, so a gap in the layout is never the window's
-        // own background.
-        renderer.fill_quad(
-            renderer::Quad { bounds, ..Default::default() },
-            color(fallback.background),
-        );
+    /// The whole pane area, which fills whatever it is put in.
+    pub(crate) fn view(self) -> Element<'a, Message> {
+        let window = self.view.and_then(|view| view.active_window());
+        let panes = window.map(|window| window.panes()).unwrap_or_default();
+        let tokens = tokens();
 
         if panes.is_empty() {
-            if !self.status.is_empty() {
-                draw_in(renderer, bounds, |frame| {
-                    frame.fill_text(Text {
-                        content: self.status.to_owned(),
-                        position: Point::new(8.0, 8.0),
-                        color: color(fallback.foreground),
-                        size: FONT_SIZE.into(),
-                        font: Font::MONOSPACE,
-                        ..Text::default()
-                    });
-                });
-            }
-            return;
-        }
-
-        // With one pane on screen the tab already names it, so its own label
-        // would only cover output. With several, nothing else says which is
-        // which.
-        let named = panes.len() > 1;
-
-        for pane in &panes {
-            let region = self.region(pane, bounds);
-            let Some(block) = self.blocks.get(&pane.block_id) else {
-                // The view knows about it before its stream has opened.
-                renderer.fill_quad(
-                    renderer::Quad { bounds: region, ..Default::default() },
-                    color(fallback.background),
-                );
-                continue;
+            let message: Element<_> = if self.status.is_empty() {
+                Space::new().into()
+            } else {
+                text(self.status.to_owned()).size(BODY.size).color(rgb(tokens.fg)).into()
             };
-            let offset = self.offset(&pane.block_id);
-            let info = self.info.get(&pane.block_id).map(Arc::as_ref);
+            return container(message)
+                .padding(space::S2)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into();
+        }
 
-            draw_in(renderer, region, |frame| {
-                draw_screen(frame, &block.screen, region.width, region.height, offset);
-                draw_badges(
-                    frame,
-                    info.unwrap_or(&quiet),
-                    region.width,
-                    named,
-                    block.screen.display_offset,
-                );
-                // A border, brighter on the focused pane, so splits read as
-                // panes. Drawn in the frame rather than as a quad: a
-                // renderer paints a layer's quads before its geometry, so a
-                // quad here would end up under the pane's own background.
-                draw_border(
-                    frame,
-                    region.size(),
-                    if pane.focused { FOCUSED_BORDER } else { PLAIN_BORDER },
-                );
+        let rects = panes.iter().map(|pane| pane.rect).collect();
+        let children = panes
+            .iter()
+            .map(|pane| {
+                let floating = !pane.zoomed
+                    && window
+                        .and_then(|window| window.layer_of(&pane.block_id))
+                        .is_some_and(|layer| layer.kind != LayerKind::Tiled);
+                self.pane(pane, floating, window)
+            })
+            .collect();
+        SplitLayout { rects, children, scale: self.scale }.into()
+    }
+
+    /// One pane: its frame, header and grid.
+    fn pane(&self, pane: &Pane, floating: bool, window: Option<&session::Window>) -> Element<'a, Message> {
+        let tokens = tokens();
+        let id = pane.block_id.clone();
+        let quiet = BlockInfo::default();
+        let info = self.info.get(&pane.block_id).map(Arc::as_ref).unwrap_or(&quiet);
+        let block = self.blocks.get(&pane.block_id);
+
+        let owner = window
+            .and_then(|window| window.block(&pane.block_id))
+            .and_then(|block| block.owner.as_deref())
+            .filter(|owner| self.client.is_some_and(|me| me != *owner))
+            .map(|owner| {
+                self.labels
+                    .get(owner)
+                    .cloned()
+                    .unwrap_or_else(|| "another client".to_owned())
             });
-        }
-    }
-
-    fn update(
-        &mut self,
-        _tree: &mut Tree,
-        event: &Event,
-        layout: Layout<'_>,
-        cursor: Cursor,
-        _renderer: &Renderer,
-        _clipboard: &mut dyn Clipboard,
-        shell: &mut Shell<'_, Message>,
-        _viewport: &Rectangle,
-    ) {
-        let bounds = layout.bounds();
-        let Some(position) = cursor.position_in(bounds) else { return };
-        let point = Point::new(bounds.x + position.x, bounds.y + position.y);
-
-        match event {
-            // Clicking a pane focuses it, which the server then tells every
-            // client.
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                if let Some(pane) = self.pane_at(bounds, point)
-                    && !pane.focused
-                {
-                    shell.publish(Message::FocusBlock(pane.block_id));
-                }
-            }
-            // The wheel goes to the pane under the pointer, focused or not,
-            // the way every other terminal does it.
-            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
-                if let Some(pane) = self.pane_at(bounds, point) {
-                    shell.publish(Message::Wheel {
-                        block_id: pane.block_id,
-                        delta: *delta,
-                    });
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn mouse_interaction(
-        &self,
-        _tree: &Tree,
-        layout: Layout<'_>,
-        cursor: Cursor,
-        _viewport: &Rectangle,
-        _renderer: &Renderer,
-    ) -> mouse::Interaction {
-        if cursor.is_over(layout.bounds()) {
-            mouse::Interaction::Text
+        let controls = pane.focused || self.hover == Some(pane.block_id.as_str());
+        let head = header(
+            pane,
+            info,
+            owner,
+            block.map_or(0, |block| block.screen.display_offset),
+            controls,
+        );
+        // A click on the header focuses the pane; one on the grid does the
+        // same from the grid's own widget.
+        let head: Element<_> = if pane.focused {
+            head
         } else {
-            mouse::Interaction::None
-        }
+            mouse_area(head).on_press(Message::FocusBlock(id.clone())).into()
+        };
+
+        let body = container(
+            GridBody {
+                block_id: pane.block_id.clone(),
+                screen: block.map(|block| &block.screen),
+                offset: self.scroll.get(&pane.block_id).copied().unwrap_or(0.0),
+                cell: self.cell,
+                focused: pane.focused,
+            },
+        )
+        .padding(metrics::PANE_INSET)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let content = column![head, body].width(Length::Fill).height(Length::Fill);
+        let framed: Element<_> = if pane.zoomed {
+            // `border-style: double`, which iced has no such thing as: two
+            // 1px `fg` lines with a 1px gap between, as two nested borders.
+            let inner = container(content)
+                .padding(1.0)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    border: Border { color: rgb(tokens.fg), width: 1.0, radius: 7.0.into() },
+                    ..container::Style::default()
+                });
+            container(inner)
+                .padding(2.0)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(rgb(tokens.term_bg))),
+                    border: Border {
+                        color: rgb(tokens.fg),
+                        width: 1.0,
+                        radius: metrics::RADIUS_PANE.into(),
+                    },
+                    ..container::Style::default()
+                })
+                .into()
+        } else {
+            let (color, width) = if pane.focused || floating {
+                (tokens.fg, 2.0)
+            } else {
+                (tokens.line, 1.0)
+            };
+            container(content)
+                .padding(FRAME)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| container::Style {
+                    background: Some(Background::Color(rgb(tokens.term_bg))),
+                    border: Border { color: rgb(color), width, radius: metrics::RADIUS_PANE.into() },
+                    shadow: if floating {
+                        tokens.panel_shadow.to_iced()
+                    } else {
+                        iced::Shadow::default()
+                    },
+                    ..container::Style::default()
+                })
+                .into()
+        };
+
+        mouse_area(framed)
+            .on_enter(Message::HoverPane(id.clone()))
+            .on_exit(Message::UnhoverPane(id))
+            .into()
     }
 }
 
-impl<'a> From<Panes<'a>> for Element<'a, Message> {
-    fn from(panes: Panes<'a>) -> Self {
-        Element::new(panes)
-    }
-}
+// ---------------------------------------------------------------------------
+// The header
+// ---------------------------------------------------------------------------
 
-/// Draws into `region`, clipped to it, with the origin at its top-left.
+/// The state a header's one icon shows, and what its tooltip says.
 ///
-/// `with_layer` is what makes the clip real: a glyph a fractional scroll cuts
-/// in half is drawn past the pane's edge and the layer is what stops it there.
-fn draw_in(renderer: &mut Renderer, region: Rectangle, draw: impl FnOnce(&mut Frame)) {
-    renderer.with_layer(region, |renderer| {
-        renderer.with_translation(Vector::new(region.x, region.y), |renderer| {
-            let mut frame = Frame::new(renderer, region.size());
-            draw(&mut frame);
-            renderer.draw_geometry(frame.into_geometry());
-        });
-    });
+/// When several records are rolled up, the most urgent wins: blocked, error,
+/// working, done. (The most urgent *for a tab* is a different order, which
+/// `State::urgency` keeps.)
+pub(crate) fn rolled_up(info: &BlockInfo) -> Option<(State, String)> {
+    let rank = |state: State| match state {
+        State::Blocked => 4,
+        State::Error => 3,
+        State::Working => 2,
+        State::Done => 1,
+        State::Idle => 0,
+    };
+    let record = info
+        .status
+        .iter()
+        .filter(|record| record.state != State::Idle)
+        .max_by(|a, b| {
+            rank(a.state)
+                .cmp(&rank(b.state))
+                .then_with(|| a.updated_at.cmp(&b.updated_at))
+        })?;
+    Some((record.state, status_words(record)))
 }
 
-pub(crate) fn color(rgb: Rgb) -> Color {
-    Color::from_rgb8(rgb[0], rgb[1], rgb[2])
-}
-
-/// The rows of a grid that show in a pane `height` tall, as `(row, y)` pairs.
-///
-/// Row `-1` is the row above the view, which a fractional scroll brings into
-/// the gap it opens at the top.
-fn drawn_rows(
-    screen: &Screen,
-    height: f32,
-    cell_h: f32,
-    offset: f32,
-) -> impl Iterator<Item = (i32, f32)> + '_ {
-    let first = if screen.lead.is_empty() || offset <= 0.0 { 0 } else { -1 };
-    (first..screen.rows as i32).filter_map(move |row| {
-        let y = row as f32 * cell_h + offset;
-        (y < height && y + cell_h > 0.0).then_some((row, y))
-    })
-}
-
-/// One row's cells. Row `-1` is the row above the view.
-fn row_cells(screen: &Screen, row: i32) -> &[Cell] {
-    if row < 0 {
-        return &screen.lead;
-    }
-    let start = row as usize * screen.cols;
-    screen.cells.get(start..start + screen.cols).unwrap_or(&[])
-}
-
-/// Draws one grid at the frame's origin, pushed down by `offset` pixels for a
-/// fractional scroll. The caller's clip keeps it inside the pane.
-fn draw_screen(frame: &mut Frame, screen: &Screen, width: f32, height: f32, offset: f32) {
-    frame.fill_rectangle(
-        Point::ORIGIN,
-        Size::new(width, height),
-        color(screen.background),
-    );
-    if screen.cols == 0 || screen.rows == 0 {
-        return;
-    }
-    let (cell_w, cell_h) = cell_size();
-    let cols = screen.cols.min((width / cell_w).ceil().max(0.0) as usize);
-
-    // Backgrounds first, as runs of equal colour, so a filled line is one
-    // rectangle instead of eighty.
-    for (row, y) in drawn_rows(screen, height, cell_h, offset) {
-        let cells = row_cells(screen, row);
-        let mut col = 0;
-        while col < cols {
-            let Some(cell) = cells.get(col) else { break };
-            if cell.bg == screen.background {
-                col += 1;
-                continue;
-            }
-            let start = col;
-            let bg = cell.bg;
-            while col < cols && cells.get(col).map(|cell| cell.bg) == Some(bg) {
-                col += 1;
-            }
-            frame.fill_rectangle(
-                Point::new(start as f32 * cell_w, y),
-                Size::new((col - start) as f32 * cell_w, cell_h),
-                color(bg),
-            );
-        }
-    }
-
-    // Then one glyph per cell, each at its own cell origin.
-    for (row, y) in drawn_rows(screen, height, cell_h, offset) {
-        let cells = row_cells(screen, row);
-        for col in 0..cols {
-            let Some(cell) = cells.get(col) else { continue };
-            let x = col as f32 * cell_w;
-            if cell.underline {
-                frame.fill_rectangle(
-                    Point::new(x, y + cell_h - 1.5),
-                    Size::new(cell_w, 1.0),
-                    color(cell.fg),
-                );
-            }
-            if cell.strikeout {
-                frame.fill_rectangle(
-                    Point::new(x, y + cell_h / 2.0),
-                    Size::new(cell_w, 1.0),
-                    color(cell.fg),
-                );
-            }
-            draw_glyph(frame, cell.ch, x, y, color(cell.fg));
-        }
-    }
-
-    draw_cursor(frame, screen, cols, height, offset);
-}
-
-/// The cursor: its rectangle, and the glyph a block cursor draws over.
-fn draw_cursor(frame: &mut Frame, screen: &Screen, cols: usize, height: f32, offset: f32) {
-    let Some((col, row)) = screen.cursor else { return };
-    if col >= cols || row >= screen.rows {
-        return;
-    }
-    let (cell_w, cell_h) = cell_size();
-    let x = col as f32 * cell_w;
-    let y = row as f32 * cell_h + offset;
-    if y >= height || y + cell_h <= 0.0 {
-        return;
-    }
-    let cursor = color(screen.foreground);
-
-    match screen.cursor_shape {
-        CursorShape::Underline => frame.fill_rectangle(
-            Point::new(x, y + cell_h - 2.0),
-            Size::new(cell_w, 2.0),
-            cursor,
-        ),
-        CursorShape::Beam => {
-            frame.fill_rectangle(Point::new(x, y), Size::new(2.0, cell_h), cursor)
-        }
-        CursorShape::Hidden => {}
-        // Block, and anything a newer rio-vt adds: the cell's own glyph is
-        // drawn again over it, in the background's colour.
-        _ => {
-            frame.fill_rectangle(Point::new(x, y), Size::new(cell_w, cell_h), cursor);
-            let ch = screen.cell(col, row).map(|cell| cell.ch).unwrap_or(' ');
-            draw_glyph(frame, ch, x, y, color(screen.background));
-        }
-    }
-}
-
-/// A one-pixel border just inside a pane, as four rectangles.
-///
-/// Not a stroked path: a stroke is centred on its path, so half of it would
-/// fall outside the pane and the clip would eat that half.
-fn draw_border(frame: &mut Frame, size: Size, color: Color) {
-    let edges = [
-        (Point::ORIGIN, Size::new(size.width, 1.0)),
-        (Point::new(0.0, size.height - 1.0), Size::new(size.width, 1.0)),
-        (Point::ORIGIN, Size::new(1.0, size.height)),
-        (Point::new(size.width - 1.0, 0.0), Size::new(1.0, size.height)),
-    ];
-    for (at, edge) in edges {
-        frame.fill_rectangle(at, edge, color);
-    }
-}
-
-fn draw_glyph(frame: &mut Frame, ch: char, x: f32, y: f32, color: Color) {
-    if ch == ' ' || ch == '\0' {
-        return;
-    }
-    frame.fill_text(Text {
-        content: ch.to_string(),
-        position: Point::new(x, y),
-        color,
-        size: FONT_SIZE.into(),
-        font: Font::MONOSPACE,
-        ..Text::default()
-    });
-}
-
-/// What a Program Status state looks like. Ordered the way a person reads
-/// them: red stops you, amber asks you something, blue is working, green is
-/// finished.
-pub(crate) fn state_color(state: State) -> Rgb {
-    match state {
-        State::Error => [0xc8, 0x4c, 0x4c],
-        State::Blocked => [0xd4, 0xa0, 0x4f],
-        State::Working => [0x5b, 0x90, 0xd0],
-        State::Done => [0x7f, 0xb3, 0x5e],
-        State::Idle => [0x5a, 0x5a, 0x62],
-    }
-}
-
-/// Draws what the server knows about a terminal over the top-right of its
-/// pane: how far back it is scrolled, what a program says it is doing, what it
-/// is listening on, and — when panes are split — what to call this one.
-///
-/// Nothing is drawn for a quiet terminal on its live screen, so an idle pane
-/// is all output.
-fn draw_badges(
-    frame: &mut Frame,
-    info: &BlockInfo,
-    width: f32,
-    named: bool,
-    display_offset: usize,
-) {
-    let mut chips: Vec<(String, Rgb, Rgb)> = Vec::new();
-
-    // A scrolled-back pane isn't showing what the program is printing, and
-    // nothing else on screen says so.
-    if display_offset > 0 {
-        chips.push((
-            format!("\u{2191}{display_offset}"),
-            [0x3a, 0x3a, 0x48],
-            [0xe0, 0xe0, 0xe8],
-        ));
-    }
-    if let Some(record) = info.headline() {
-        let background = state_color(record.state);
-        chips.push((record.summary(), background, [0x14, 0x14, 0x18]));
-    }
-    if !info.ports.is_empty() {
-        chips.push((ports_label(info), [0x2a, 0x2a, 0x34], [0xa8, 0xb4, 0xc8]));
-    }
-    if named {
-        let label = info.label();
-        if !label.is_empty() {
-            chips.push((label, [0x22, 0x22, 0x2a], [0x8a, 0x8a, 0x96]));
-        }
-    }
-    if chips.is_empty() {
-        return;
-    }
-
-    let line = BADGE_FONT_SIZE + 2.0 * BADGE_PAD;
-    // Every chip has to fit the pane with a margin on both sides.
-    let room = width - 2.0 * BADGE_MARGIN - 2.0 * BADGE_PAD;
-    if room < BADGE_CHAR_WIDTH * 3.0 {
-        return;
-    }
-    let most = (room / BADGE_CHAR_WIDTH).floor() as usize;
-
-    let mut y = BADGE_MARGIN;
-    for (label, background, foreground) in chips {
-        let label = shorten(&label, most);
-        let chip = label.chars().count() as f32 * BADGE_CHAR_WIDTH + 2.0 * BADGE_PAD;
-        let x = width - BADGE_MARGIN - chip;
-
-        frame.fill_rectangle(Point::new(x, y), Size::new(chip, line), color(background));
-        frame.fill_text(Text {
-            content: label,
-            position: Point::new(x + BADGE_PAD, y + BADGE_PAD),
-            color: color(foreground),
-            size: BADGE_FONT_SIZE.into(),
-            font: Font::MONOSPACE,
-            ..Text::default()
-        });
-        y += line + 3.0;
-        if y + line > frame.height() {
-            return;
-        }
-    }
+/// The word, and the record's detail after it.
+fn status_words(record: &StatusRecord) -> String {
+    let word = match record.state {
+        State::Blocked => "Blocked",
+        State::Error => "Error",
+        State::Working => "Working",
+        State::Done => "Done",
+        State::Idle => "Idle",
+    };
+    let detail = match (record.state, record.kind) {
+        (State::Blocked, Some(kind)) => kind.label(),
+        _ => record.msg.as_str(),
+    };
+    if detail.is_empty() { word.to_owned() } else { format!("{word} \u{b7} {detail}") }
 }
 
 /// The ports a terminal is listening on, shortest useful form first.
-fn ports_label(info: &BlockInfo) -> String {
+pub(crate) fn ports_label(info: &BlockInfo) -> String {
     let mut ports: Vec<u16> = info.ports.iter().map(|port| port.port).collect();
     ports.sort_unstable();
     ports.dedup();
@@ -505,22 +575,248 @@ fn ports_label(info: &BlockInfo) -> String {
     }
 }
 
-/// Cuts a label to `most` characters, marking that it was cut.
-fn shorten(label: &str, most: usize) -> String {
-    if label.chars().count() <= most {
-        return label.to_owned();
-    }
-    let kept: String = label.chars().take(most.saturating_sub(1)).collect();
-    format!("{kept}…")
+fn small<'a>(content: String, color: Color) -> Element<'a, Message> {
+    text(content)
+        .size(SMALL.size)
+        .line_height(Pixels(SMALL.line_height))
+        .font(SMALL.font)
+        .color(color)
+        .wrapping(iced::widget::text::Wrapping::None)
+        .into()
 }
+
+fn header<'a>(
+    pane: &Pane,
+    info: &BlockInfo,
+    owner: Option<String>,
+    scrolled: usize,
+    controls: bool,
+) -> Element<'a, Message> {
+    let tokens = tokens();
+    let id = pane.block_id.clone();
+
+    // The name, then the directory after it, on one line. A title is what a
+    // program said and the directory is where it is, so they only repeat each
+    // other when the label was made *from* the directory.
+    let label = info.label();
+    let directory = info.directory().to_owned();
+    let mut spans = vec![
+        span::<(), _>(label.clone())
+            .font(PANE_TITLE.font)
+            .size(PANE_TITLE.size)
+            .line_height(Pixels(PANE_TITLE.line_height))
+            .color(rgb(if pane.focused { tokens.fg } else { tokens.muted })),
+    ];
+    if !directory.is_empty() && !label.ends_with(&directory) {
+        spans.push(
+            span(format!("  {directory}"))
+                .font(BODY.font)
+                .size(BODY.size)
+                .line_height(Pixels(PANE_TITLE.line_height))
+                .color(rgb(tokens.muted)),
+        );
+    }
+    // TODO: iced's text has no ellipsis, so a title too long for the row is
+    // cut off by the container's clip rather than ending in "…".
+    let title = container(
+        rich_text(spans)
+            .wrapping(iced::widget::text::Wrapping::None)
+            .width(Length::Shrink),
+    )
+    .width(Length::Fill)
+    .clip(true);
+
+    let mut head = row![title]
+        .spacing(space::S2)
+        .align_y(iced::Alignment::Center)
+        .height(Length::Fixed(metrics::PANE_HEADER_HEIGHT));
+
+    if let Some(owner) = owner {
+        // TODO: the design draws this border dashed; iced 0.14's `Border`
+        // has no dash style, so it is solid `line` here.
+        head = head.push(
+            button(small(format!("Size from {owner}"), rgb(tokens.muted)))
+                .padding(Padding::from([0.0, space::S1]))
+                .style(move |_, _| button::Style {
+                    background: None,
+                    text_color: rgb(tokens.muted),
+                    border: Border {
+                        color: rgb(tokens.line),
+                        width: 1.0,
+                        radius: metrics::RADIUS_POP.into(),
+                    },
+                    ..button::Style::default()
+                })
+                .on_press(Message::OwnBlock(id.clone())),
+        );
+    }
+    // A scrolled-back pane isn't showing what the program is printing, and
+    // nothing else on screen says so.
+    if scrolled > 0 {
+        head = head.push(small(format!("\u{2191}{scrolled}"), rgb(tokens.muted)));
+    }
+    let ports = ports_label(info);
+    if !ports.is_empty() {
+        head = head.push(small(ports, rgb(tokens.muted)));
+    }
+    if let Some((state, words)) = rolled_up(info)
+        && let Some(icon) = icons::status_badge::<Message>(state, &tokens)
+    {
+        head = head.push(
+            tooltip(
+                icon,
+                container(small(words, rgb(tokens.fg)))
+                    .padding(Padding::from([space::S1 / 2.0, space::S1 * 2.0]))
+                    .style(move |_| container::Style {
+                        background: Some(Background::Color(rgb(tokens.raised))),
+                        border: Border {
+                            color: rgb(tokens.line),
+                            width: 1.0,
+                            radius: metrics::RADIUS_POP.into(),
+                        },
+                        ..container::Style::default()
+                    }),
+                tooltip::Position::Bottom,
+            )
+            .gap(space::S1),
+        );
+    }
+    head = head.push(controls_row(&id, controls));
+
+    container(head)
+        .padding(Padding { top: 0.0, right: space::S1, bottom: 0.0, left: space::S3 })
+        .width(Length::Fill)
+        .height(Length::Fixed(metrics::PANE_HEADER_HEIGHT))
+        .style(move |_| container::Style {
+            background: Some(Background::Color(rgb(tokens.bg))),
+            // The frame's own corner, less what the frame takes.
+            border: Border {
+                radius: border::top(metrics::RADIUS_PANE - FRAME),
+                ..Border::default()
+            },
+            ..container::Style::default()
+        })
+        .into()
+}
+
+/// Split right, split down, zoom, close. When they are not to show they are
+/// spaces of the same size, so the row never changes width.
+fn controls_row<'a>(block_id: &str, visible: bool) -> Element<'a, Message> {
+    let tokens = tokens();
+    let (muted, fg) = (rgb(tokens.muted), rgb(tokens.fg));
+    let mut controls = row![].spacing(CONTROL_GAP);
+
+    if !visible {
+        for _ in 0..4 {
+            controls = controls.push(Space::new().width(CONTROL).height(CONTROL));
+        }
+        return controls.into();
+    }
+
+    let glyph = |kind: Glyph, color: Color| icons::glyph::<Message>(kind, CONTROL_GLYPH, color);
+    let on = |action: Action| Message::PaneAction { block_id: block_id.to_owned(), action };
+    let item = |rest: Element<'a, Message>, hover: Element<'a, Message>, press: Message| {
+        button(Swap { side: CONTROL, rest, hover })
+            .padding(0.0)
+            .width(CONTROL)
+            .height(CONTROL)
+            .style(move |_, status| button::Style {
+                background: matches!(status, button::Status::Hovered | button::Status::Pressed)
+                    .then(|| Background::Color(rgb(tokens.raised))),
+                text_color: fg,
+                border: Border { radius: metrics::RADIUS_POP.into(), ..Border::default() },
+                ..button::Style::default()
+            })
+            .on_press(press)
+    };
+    // The close control is a typed ×, as in the design's own markup; only the
+    // split and zoom controls are drawn.
+    let cross = |color: Color| -> Element<'a, Message> {
+        text("\u{d7}").size(16.0).line_height(Pixels(16.0)).color(color).into()
+    };
+
+    controls = controls
+        .push(item(
+            glyph(Glyph::SplitRight, muted),
+            glyph(Glyph::SplitRight, fg),
+            on(Action::Split(Direction::Right)),
+        ))
+        .push(item(
+            glyph(Glyph::SplitDown, muted),
+            glyph(Glyph::SplitDown, fg),
+            on(Action::Split(Direction::Down)),
+        ))
+        .push(item(glyph(Glyph::Zoom, muted), glyph(Glyph::Zoom, fg), on(Action::ZoomPane)))
+        .push(item(cross(muted), cross(fg), on(Action::ClosePane)));
+    controls.into()
+}
+
+/// The width the four controls take, hidden or not.
+pub const CONTROLS_WIDTH: f32 = 4.0 * CONTROL + 3.0 * CONTROL_GAP;
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::session::Rect;
+
+    fn rect(x: f32, y: f32, w: f32, h: f32) -> Rect {
+        Rect { x, y, w, h }
+    }
 
     #[test]
-    fn a_label_is_cut_with_an_ellipsis() {
-        assert_eq!(shorten("short", 10), "short");
-        assert_eq!(shorten("0123456789", 5), "0123…");
+    fn neighbours_end_up_one_gap_apart_and_outer_edges_take_no_inset() {
+        let area = Size::new(1000.0, 600.0);
+        let left = pane_rect(rect(0.0, 0.0, 0.5, 1.0), area, 1.0);
+        let right = pane_rect(rect(0.5, 0.0, 0.5, 1.0), area, 1.0);
+        assert_eq!(left.x, 0.0);
+        assert_eq!(left.y, 0.0);
+        assert_eq!(left.height, 600.0);
+        assert_eq!(right.x + right.width, 1000.0);
+        assert_eq!(right.x - (left.x + left.width), metrics::PANE_GAP);
+    }
+
+    #[test]
+    fn edges_are_snapped_to_device_pixels() {
+        let area = Size::new(1001.0, 601.0);
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            let at = pane_rect(rect(0.333, 0.5, 0.333, 0.5), area, scale);
+            for edge in [at.x, at.y, at.x + at.width, at.y + at.height] {
+                let device = edge * scale;
+                assert!((device - device.round()).abs() < 1e-3, "{edge} at {scale}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_grid_loses_the_frame_header_and_inset() {
+        let size = grid_area(Rectangle::new(Point::ORIGIN, Size::new(500.0, 400.0)), false);
+        assert_eq!(size, Size::new(500.0 - 4.0 - 16.0, 400.0 - 4.0 - 32.0 - 16.0));
+        let zoomed = grid_area(Rectangle::new(Point::ORIGIN, Size::new(500.0, 400.0)), true);
+        assert_eq!(zoomed, Size::new(500.0 - 6.0 - 16.0, 400.0 - 6.0 - 32.0 - 16.0));
+    }
+
+    #[test]
+    fn a_state_is_rolled_up_in_urgency_order() {
+        let record = |state| StatusRecord {
+            id: String::new(),
+            state,
+            kind: None,
+            progress: None,
+            app: String::new(),
+            effective_app: String::new(),
+            title: String::new(),
+            msg: String::new(),
+            updated_at: String::new(),
+        };
+        let info = |states: &[State]| BlockInfo {
+            status: states.iter().map(|state| record(*state)).collect(),
+            ..BlockInfo::default()
+        };
+        let top = |states: &[State]| rolled_up(&info(states)).map(|(state, _)| state);
+        assert_eq!(top(&[State::Done, State::Working, State::Error, State::Blocked]), Some(State::Blocked));
+        assert_eq!(top(&[State::Done, State::Working, State::Error]), Some(State::Error));
+        assert_eq!(top(&[State::Done, State::Working]), Some(State::Working));
+        assert_eq!(top(&[State::Idle]), None);
+        assert_eq!(top(&[]), None);
     }
 }

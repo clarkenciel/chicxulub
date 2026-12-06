@@ -1,0 +1,211 @@
+/* Rex Terminal — generated from tokens.json */
+:root, [data-theme="dark"] {
+  --window-ground: rgba(12, 10, 9, 0.85); /* The window behind the panes: title bar, tab strip and the gaps between panes. Translucent so the compositor can blur the wallpaper through it; text on it is limited to fg and chrome-muted, which hold 4.5:1 even over a white (dark theme) or black (light theme) wallpaper at these alphas. */
+  --chrome: #0c0a09; /* Opaque stand-in for window-ground when the compositor has no blur or translucency is off. */
+  --bg: #1c1917; /* Surfaces that hold UI text: pane headers, the command palette, prompts, menus. */
+  --term-bg: #1c1917; /* Behind the terminal grid. ANSI colours and fg are checked against it. */
+  --raised: #292524; /* The active tab, the selected row in a list, kbd chips, notices. */
+  --fg: #f5f5f4; /* Text and the ink outline on focused panes and pop shapes. 16.0:1 on term-bg (dark), 16.7:1 (light); at least 13.9:1 on every other ground. */
+  --muted: #a8a29e; /* Secondary text on bg, term-bg and raised: unfocused pane titles, categories, hints. 6.0:1 or more (dark), 5.2:1 or more (light). */
+  --chrome-muted: #a8a29e; /* Text on window-ground: inactive tab labels and the host's second line. Holds 4.5:1 over the worst wallpaper at window-ground's alpha. */
+  --line: #44403c; /* Idle pane borders, dividers, input borders. Decorative only: never the sole sign of state. */
+  --accent: #60a5fa; /* Keyboard focus rings and hyperlinks (OSC 8) on hover. Never a fill behind text. 6.0:1 on raised (dark), 4.95:1 on term-bg (light). */
+  --focus-ring: var(--accent); /* The 2px keyboard focus ring, 2px outside the control. */
+  --danger: #f87171; /* Errors, a lost connection, the close control on hover. Outline or text only, never a fill. 5.5:1 on raised (dark), 4.6:1 on term-bg (light). */
+  --success: #4ade80; /* Something finished well: the done check mark. Stroke or text only, never a fill. 8.7:1 on raised (dark), 4.8:1 on term-bg and bg (light), and at least 4.3:1 on window-ground, above the 3:1 an icon needs. */
+  --pop-pink: #f472b6; /* Pop shadow: under the primary button (pop-shadow-sm). */
+  --pop-yellow: #facc15; /* Pop face: a blocked program, the current search match, the one primary button. */
+  --pop-cyan: #22d3ee; /* Pop face: the working hammer. */
+  --pop-ink: #0c0a09; /* Text on a pop fill: 12.9:1 on yellow, 10.9:1 on cyan, 7.5:1 on pink. */
+  --selection-bg: #1e40af; /* Selected cells in the terminal. Selected text is drawn in fg: 8.0:1 (dark), 12.3:1 (light). */
+  --search-match: #713f12; /* Every search match in the terminal, with fg text: 7.9:1 (dark), 15.0:1 (light). */
+  --search-current: var(--pop-yellow); /* The match search is on, with pop-ink text and an fg outline. */
+  --cursor: var(--fg); /* The terminal cursor block, bar or underline. */
+  --cursor-text: var(--term-bg); /* The character under a block cursor. */
+  --status-working: var(--pop-cyan); /* Program Status working: the fill of the hammer icon, inside a pop-ink outline; the word Working is in its tooltip. */
+  --status-blocked: var(--pop-yellow); /* Program Status blocked: the fill of the BlockedIcon speech bubble, with a pop-ink outline and dots. */
+  --status-done: var(--success); /* Program Status done: a bare check mark, no text, "Done" in its tooltip, until the pane is focused. */
+  --status-error: var(--danger); /* Program Status error: the fill of the Memphis × icon, with a pop-ink outline. */
+  --ansi-0: #57534e; /* ANSI 0 (black) as text on term-bg. Dark: 2.3:1, kept low on purpose because programs use black as a background; never rely on it for text. */
+  --ansi-1: #f87171; /* ANSI 1 (red) as text on term-bg. At least 4.5:1 in both themes. */
+  --ansi-2: #4ade80; /* ANSI 2 (green) as text on term-bg. At least 4.5:1 in both themes. */
+  --ansi-3: #facc15; /* ANSI 3 (yellow) as text on term-bg. At least 4.5:1 in both themes. */
+  --ansi-4: #60a5fa; /* ANSI 4 (blue) as text on term-bg. At least 4.5:1 in both themes. */
+  --ansi-5: #f472b6; /* ANSI 5 (magenta) as text on term-bg. At least 4.5:1 in both themes. */
+  --ansi-6: #22d3ee; /* ANSI 6 (cyan) as text on term-bg. At least 4.5:1 in both themes. */
+  --ansi-7: #d6d3d1; /* ANSI 7 (white) as text on term-bg. Light: 2.4:1, kept low on purpose because programs use white as a background; never rely on it for text. */
+  --ansi-8: #8f8781; /* ANSI 8 (bright-black) as text on term-bg. At least 4.5:1 in both themes. */
+  --ansi-9: #fca5a5; /* ANSI 9 (bright-red) as text on term-bg. At least 4.5:1 in both themes. */
+  --ansi-10: #86efac; /* ANSI 10 (bright-green) as text on term-bg. At least 4.5:1 in both themes. */
+  --ansi-11: #fde047; /* ANSI 11 (bright-yellow) as text on term-bg. At least 4.5:1 in both themes. */
+  --ansi-12: #93c5fd; /* ANSI 12 (bright-blue) as text on term-bg. At least 4.5:1 in both themes. */
+  --ansi-13: #f9a8d4; /* ANSI 13 (bright-magenta) as text on term-bg. At least 4.5:1 in both themes. */
+  --ansi-14: #67e8f9; /* ANSI 14 (bright-cyan) as text on term-bg. At least 4.5:1 in both themes. */
+  --ansi-15: #fafaf9; /* ANSI 15 (bright-white) as text on term-bg. Light: mapped dark (9.8:1) so bright-white text stays readable. */
+  --pop-shadow-sm: 3px 3px 0 #f472b6; /* Under the primary button (yellow's shadow is pink, kept from Supp's button). */
+  --pop-shadow-lg: 4px 4px 0 #22d3ee; /* Under a pane or tab while it is dragged to a new place. */
+  --panel-shadow: 4px 4px 0 #57534e; /* Hard offset under floating layers, the palette, informational notices and the notification tray. Dark uses stone, not white ink, so floating panes don't glare over terminal text. */
+  --accent-shadow: 4px 4px 0 #60a5fa; /* Hard accent offset under surfaces that ask for input or a choice: prompts, context menus and the rail's tab selector. */
+}
+[data-theme="light"] {
+  --window-ground: rgba(239, 237, 235, 0.9);
+  --chrome: #efedeb;
+  --bg: #fafaf9;
+  --term-bg: #fafaf9;
+  --raised: #ffffff;
+  --fg: #1c1917;
+  --muted: #6f6862;
+  --chrome-muted: #57534e;
+  --line: #d6d3d1;
+  --accent: #2563eb;
+  --focus-ring: var(--accent);
+  --danger: #dc2626;
+  --success: #15803d;
+  --selection-bg: #bfdbfe;
+  --search-match: #fef08a;
+  --search-current: var(--pop-yellow);
+  --cursor: var(--fg);
+  --cursor-text: var(--term-bg);
+  --status-working: var(--pop-cyan);
+  --status-blocked: var(--pop-yellow);
+  --status-done: var(--success);
+  --status-error: var(--danger);
+  --ansi-0: #1c1917;
+  --ansi-1: #c81e1e;
+  --ansi-2: #15803d;
+  --ansi-3: #a16207;
+  --ansi-4: #2563eb;
+  --ansi-5: #be185d;
+  --ansi-6: #0e7490;
+  --ansi-7: #a8a29e;
+  --ansi-8: #6f6862;
+  --ansi-9: #991b1b;
+  --ansi-10: #166534;
+  --ansi-11: #92400e;
+  --ansi-12: #1d4ed8;
+  --ansi-13: #9d174d;
+  --ansi-14: #155e75;
+  --ansi-15: #44403c;
+  --panel-shadow: 4px 4px 0 #1c1917;
+  --accent-shadow: 4px 4px 0 #2563eb;
+}
+:root {
+  --space-1: 4px; /* Inside chips and badges; between a glyph and its label. */
+  --space-2: 8px; /* The pane gap and window padding; between tabs and controls. */
+  --space-3: 12px; /* Pane header and tab side padding. */
+  --space-4: 16px; /* Palette and prompt padding. */
+  --space-6: 24px; /* Between groups in a prompt or dialog. */
+  --space-8: 32px; /* Empty-state padding. */
+  --radius-pop: 4px; /* Every control: tabs, buttons, badges, kbd chips, inputs. */
+  --radius-pane: 8px; /* Panes, floating layers, the palette and prompts: the boxes that hold content. The pane inset keeps glyphs clear of the corner. */
+  --titlebar-height: 44px; /* The integrated title bar: host, tabs, palette button, window controls. */
+  --tab-height: 32px; /* Tabs and window controls inside the title bar. */
+  --pane-header-height: 32px; /* A pane's header row. */
+  --pane-gap: 8px; /* The gap between panes and around the pane area; it is also the resize hit area. */
+  --pane-inset: 8px; /* Padding between a pane's border and its terminal grid. */
+  --palette-width: 560px; /* The command palette and prompts. */
+  --notice-width: 360px; /* Fixed width of a floating Notice. Long text truncates to one line until the notice is expanded. */
+  --tab-max-width: 240px; /* A tab's widest; longer titles end in an ellipsis. */
+  --opacity-hidden: 0.6; /* A minimized floating layer's tab entry and stale records. */
+  --opacity-disabled: 0.3; /* Disabled buttons and actions that do not apply. */
+  --font-sans: "Noto Sans", system-ui, sans-serif;
+  --font-mono: Hack, "Noto Sans Mono", monospace;
+  --text-heading: 700 18px/24px var(--font-sans); /* Prompt and dialog titles, empty states. */
+  --text-pane-title: 600 13px/16px var(--font-sans); /* Pane header titles and the active tab. */
+  --text-body: 400 13px/18px var(--font-sans); /* Inactive tabs, palette rows, notices, menus. 13px is Plasma's 10pt default at 96 dpi. */
+  --text-small: 400 11px/14px var(--font-sans); /* The host's second line, palette categories, status words, owner notes. */
+  --text-pop-label: 800 13px/16px var(--font-sans); /* Labels on a pop fill: the primary button. */
+  --text-terminal: 400 13.33px/16px var(--font-mono); /* The terminal grid: Plasma's fixed-width default, Hack 10pt. Cell height is rounded to whole device pixels. */
+  --text-kbd: 400 11px/14px var(--font-mono); /* Key chips in the palette and hints. */
+}
+.heading {
+  font-family: var(--font-sans);
+  font-size: 18px;
+  line-height: 24px;
+  font-weight: 700;
+  letter-spacing: 0;
+}
+.pane-title {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 16px;
+  font-weight: 600;
+  letter-spacing: 0;
+}
+.body {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.small {
+  font-family: var(--font-sans);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.pop-label {
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 16px;
+  font-weight: 800;
+  letter-spacing: 0;
+}
+.terminal {
+  font-family: var(--font-mono);
+  font-size: 13.33px;
+  line-height: 16px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+.kbd {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 14px;
+  font-weight: 400;
+  letter-spacing: 0;
+}
+@font-face {
+  font-family: "Noto Sans";
+  src: url("fonts/noto-sans-latin-400-normal.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Noto Sans";
+  src: url("fonts/noto-sans-latin-600-normal.woff2") format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Noto Sans";
+  src: url("fonts/noto-sans-latin-700-normal.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Noto Sans";
+  src: url("fonts/noto-sans-latin-800-normal.woff2") format("woff2");
+  font-weight: 800;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Hack";
+  src: url("fonts/hack-regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Hack";
+  src: url("fonts/hack-bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}

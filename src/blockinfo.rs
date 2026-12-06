@@ -148,8 +148,14 @@ impl BlockInfo {
     /// out for the root.
     pub fn apply_status_change(&mut self, payload: Option<&Value>) {
         let Some(payload) = payload else { return };
-        let Ok(change) = serde_json::from_value::<StatusChange>(payload.clone()) else {
-            return;
+        let change = match serde_json::from_value::<StatusChange>(payload.clone()) {
+            Ok(change) => change,
+            Err(error) => {
+                // A status that can't be read must not look like a program
+                // with no status.
+                eprintln!("chicxulub: unreadable program status {payload}: {error}");
+                return;
+            }
         };
         let mut record = change.record;
         record.id = change.id;
@@ -161,6 +167,20 @@ impl BlockInfo {
         // The server sorts by id with each parent before its children, which
         // a plain sort reproduces: "build" sorts before "build/test".
         self.status.sort_by(|a, b| a.id.cmp(&b.id));
+    }
+
+    /// Applies the `program_status` reply, which carries every record.
+    pub fn set_statuses(&mut self, reply: &Value) {
+        let Some(records) = reply.get("records").and_then(Value::as_array) else {
+            eprintln!("chicxulub: program_status reply has no records array: {reply}");
+            return;
+        };
+        for record in records {
+            // The reply's records carry their own id and leave it out for the
+            // root, which is the shape the event wraps.
+            let id = record.get("id").and_then(Value::as_str).unwrap_or_default();
+            self.apply_status_change(Some(&serde_json::json!({ "id": id, "record": record })));
+        }
     }
 
     /// Applies a `program_status_removed` event.
@@ -752,5 +772,20 @@ mod tests {
         info.set_process(None);
         info.set_foreground(Some(&json!({"foreground": "not a process"})));
         assert_eq!(info, BlockInfo::default());
+    }
+
+    #[test]
+    fn the_real_program_status_reply_lands_in_block_info() {
+        let reply: Value = serde_json::from_str(
+            r#"{"records":[{"state":"working","app":"cargo","effective_app":"cargo","msg":"Building chicxulub","updated_at":"2026-12-06T14:18:12.604672986-08:00","owner":{"pid":638291,"name":"bash"}}]}"#,
+        )
+        .unwrap();
+        let mut info = BlockInfo::default();
+        info.set_statuses(&reply);
+        assert_eq!(info.status.len(), 1);
+        let record = info.headline().expect("a headline record");
+        assert_eq!(record.state, State::Working);
+        assert_eq!(record.app, "cargo");
+        assert_eq!(record.msg, "Building chicxulub");
     }
 }

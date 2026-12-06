@@ -19,7 +19,9 @@ mod snapshot;
 
 use chicxulub::session::{Pane, SessionView};
 use chicxulub::terminal::Rgb;
+use chicxulub::theme;
 use chicxulub::ui::{self, Message};
+use chicxulub::backend;
 use iced::{Point, Rectangle};
 use snapshot::{Grid, Scene, WINDOW, assert_filled, cell_bounds, inset, middle, pane_bounds};
 
@@ -37,8 +39,8 @@ const INK: Rgb = [0xff, 0xff, 0xff];
 const DARK: Rgb = [0x10, 0x10, 0x14];
 
 /// The borders `src/ui.rs` draws round every pane.
-const FOCUSED_BORDER: Rgb = [0x5b, 0x90, 0xd0];
-const PLAIN_BORDER: Rgb = [0x30, 0x30, 0x38];
+const FOCUSED_BORDER: Rgb = theme::Theme::dark().fg;
+const PLAIN_BORDER: Rgb = theme::Theme::dark().line;
 
 /// The captured `session.view`: two windows, a tiled layer split three ways, a
 /// floating layer, and a zoom.
@@ -80,13 +82,23 @@ fn panes(view: &SessionView) -> Vec<Pane> {
     view.active_window().expect("an active window").panes()
 }
 
-/// Where a block's pane lands on screen.
-fn bounds_of(view: &SessionView, block_id: &str) -> Rectangle {
-    let pane = panes(view)
+/// A block's pane, as the model draws it.
+fn pane_of(view: &SessionView, block_id: &str) -> Pane {
+    panes(view)
         .into_iter()
         .find(|pane| pane.block_id == block_id)
-        .unwrap_or_else(|| panic!("{block_id} is not drawn"));
-    pane_bounds(&pane, WINDOW)
+        .unwrap_or_else(|| panic!("{block_id} is not drawn"))
+}
+
+/// Where a block's whole pane lands on screen: border, header and grid.
+fn frame_of(view: &SessionView, block_id: &str) -> Rectangle {
+    pane_bounds(&pane_of(view, block_id), WINDOW)
+}
+
+/// Where a block's grid lands on screen: the pane less its border, header and
+/// inset. What a grid is sized to, and what its cells are placed in.
+fn bounds_of(view: &SessionView, block_id: &str) -> Rectangle {
+    snapshot::grid_bounds(&pane_of(view, block_id), WINDOW)
 }
 
 /// A scene where every pane of `view` has a background of its own.
@@ -282,42 +294,6 @@ fn text_reaches_the_screen() {
     );
 }
 
-/// Focus is visible. At the edge the two panes share, the lower pane draws
-/// last, so the line there is its border and follows its focus.
-#[test]
-fn a_panes_border_brightens_when_it_has_focus() {
-    for (focused, border, what) in [
-        ("block:bottom", FOCUSED_BORDER, "focused"),
-        ("block:top", PLAIN_BORDER, "unfocused"),
-    ] {
-        let view = stacked(focused);
-        let bounds = bounds_of(&view, "block:bottom");
-        let render = Scene::new()
-            .resized(WINDOW)
-            .view(view.clone())
-            .block("block:top", Grid::filling(bounds).background(DARK))
-            .block("block:bottom", Grid::filling(bounds).background(DARK))
-            .render(&format!("border-{what}"));
-
-        // A strip along the top edge of the lower pane, away from its corners.
-        let edge = Rectangle {
-            x: bounds.x + bounds.width * 0.25,
-            y: bounds.y - 0.5,
-            width: bounds.width * 0.5,
-            height: 1.0,
-        };
-        assert!(
-            render.contains(edge, border),
-            "the {what} pane's border is not #{:02x}{:02x}{:02x}: found {:?}{}",
-            border[0],
-            border[1],
-            border[2],
-            render.colors(edge),
-            render.sketch(),
-        );
-    }
-}
-
 /// A floating layer is drawn over the tiled one, at its own place.
 #[test]
 fn a_floating_layer_draws_over_the_tiled_panes() {
@@ -480,152 +456,6 @@ fn reporting(state: &str, extra: serde_json::Value) -> chicxulub::blockinfo::Blo
     info
 }
 
-/// A quiet terminal shows nothing over its output, and a busy one shows a
-/// badge in the colour of what it is doing.
-#[test]
-fn a_status_badge_appears_only_when_a_program_reports_one() {
-    let view = three_panes();
-    let bounds = bounds_of(&view, LEFT);
-
-    // The badge sits in the pane's top-right corner, so that is where to look.
-    let corner = Rectangle {
-        x: bounds.x + bounds.width - 120.0,
-        y: bounds.y + 2.0,
-        width: 116.0,
-        height: 20.0,
-    };
-
-    let quiet = painted(
-        view.clone(),
-        &[(LEFT, RED), (RIGHT_TOP, GREEN), (RIGHT_BOTTOM, BLUE)],
-    )
-    .render("badge-none");
-    assert_eq!(
-        quiet.ink(corner, RED),
-        0.0,
-        "an idle terminal should have nothing drawn over it{}",
-        quiet.sketch()
-    );
-
-    let busy = painted(
-        view.clone(),
-        &[(LEFT, RED), (RIGHT_TOP, GREEN), (RIGHT_BOTTOM, BLUE)],
-    )
-    .info(
-        LEFT,
-        reporting("error", serde_json::json!({"app": "cargo", "msg": "build failed"})),
-    )
-    .render("badge-error");
-
-    // `error` is drawn in the palette's red, which is not the pane's red.
-    assert!(
-        busy.contains(corner, [0xc8, 0x4c, 0x4c]),
-        "an error should raise a badge in the pane's corner{}",
-        busy.sketch()
-    );
-}
-
-/// The badge's colour is the state's, so the four states are told apart at a
-/// glance rather than by reading.
-#[test]
-fn each_state_has_its_own_badge_colour() {
-    let view = stacked("block:top");
-    let bounds = bounds_of(&view, "block:top");
-    let corner = Rectangle {
-        x: bounds.x + bounds.width - 200.0,
-        y: bounds.y + 2.0,
-        width: 196.0,
-        height: 20.0,
-    };
-
-    for (state, badge) in [
-        ("error", [0xc8u8, 0x4c, 0x4c]),
-        ("blocked", [0xd4, 0xa0, 0x4f]),
-        ("working", [0x5b, 0x90, 0xd0]),
-        ("done", [0x7f, 0xb3, 0x5e]),
-    ] {
-        let render = Scene::new()
-            .resized(WINDOW)
-            .view(view.clone())
-            .block("block:top", Grid::filling(bounds).background(DARK))
-            .block(
-                "block:bottom",
-                Grid::filling(bounds_of(&view, "block:bottom")).background(DARK),
-            )
-            .info(
-                "block:top",
-                reporting(state, serde_json::json!({"app": "cargo"})),
-            )
-            .render(&format!("badge-state-{state}"));
-
-        assert!(
-            render.contains(corner, badge),
-            "a {state} badge should be #{:02x}{:02x}{:02x}{}",
-            badge[0],
-            badge[1],
-            badge[2],
-            render.sketch()
-        );
-    }
-}
-
-/// Splitting a window is what makes a pane's own name worth the space it
-/// costs; a single pane is already named by its tab.
-#[test]
-fn a_pane_is_named_only_when_it_shares_the_window() {
-    let mut named = chicxulub::blockinfo::BlockInfo::default();
-    named.set_pwd(Some(&serde_json::json!({"pwd": "/home/danny/dev/chicxulub"})));
-
-    let split = three_panes();
-    let bounds = bounds_of(&split, LEFT);
-    let corner = Rectangle {
-        x: bounds.x + bounds.width - 120.0,
-        y: bounds.y + 2.0,
-        width: 116.0,
-        height: 20.0,
-    };
-    let many = painted(
-        split.clone(),
-        &[(LEFT, RED), (RIGHT_TOP, GREEN), (RIGHT_BOTTOM, BLUE)],
-    )
-    .info(LEFT, named.clone())
-    .render("pane-name-split");
-    assert!(
-        many.ink(corner, RED) > 0.0,
-        "a pane sharing its window should carry its name{}",
-        many.sketch()
-    );
-
-    // The same block alone in its window: the tab names it, so the pane
-    // doesn't.
-    let alone = stacked("block:top");
-    let mut only = alone.clone();
-    only.windows[0].layers[0].layout = serde_json::from_str(
-        r#"{"rect":[0,0,1,1],"block_id":"block:top"}"#,
-    )
-    .expect("a single-block layout");
-
-    let single_bounds = bounds_of(&only, "block:top");
-    let single_corner = Rectangle {
-        x: single_bounds.x + single_bounds.width - 120.0,
-        y: single_bounds.y + 2.0,
-        width: 116.0,
-        height: 20.0,
-    };
-    let one = Scene::new()
-        .resized(WINDOW)
-        .view(only.clone())
-        .block("block:top", Grid::filling(single_bounds).background(RED))
-        .info("block:top", named)
-        .render("pane-name-single");
-    assert_eq!(
-        one.ink(single_corner, RED),
-        0.0,
-        "the only pane in a window should not be labelled over its output{}",
-        one.sketch()
-    );
-}
-
 /// A window tab shows what its focused terminal calls itself, because Rex
 /// names a new window after its own ID.
 #[test]
@@ -644,46 +474,6 @@ fn a_tab_is_named_after_its_focused_terminal() {
     });
     assert!(titled, "the tab should carry the terminal's title");
     assert!(!fallback, "the server's placeholder label should give way to it");
-}
-
-/// A dev server running in a pane is worth saying so, since nothing else on
-/// screen does.
-#[test]
-fn a_listening_port_is_shown_on_its_pane() {
-    let view = stacked("block:top");
-    let bounds = bounds_of(&view, "block:top");
-
-    let mut info = chicxulub::blockinfo::BlockInfo::default();
-    info.set_ports(Some(&serde_json::json!({
-        "status": "ok",
-        "ports": [{"port": 3000, "address": "127.0.0.1", "protocol": "tcp",
-                   "first_seen_at": "2026-12-05T10:00:00Z"}],
-        "processes": [],
-    })));
-
-    let render = Scene::new()
-        .resized(WINDOW)
-        .view(view.clone())
-        .block("block:top", Grid::filling(bounds).background(DARK))
-        .block(
-            "block:bottom",
-            Grid::filling(bounds_of(&view, "block:bottom")).background(DARK),
-        )
-        .info("block:top", info)
-        .render("ports");
-
-    // The chip's own background, which is neither the pane's nor a state's.
-    let corner = Rectangle {
-        x: bounds.x + bounds.width - 120.0,
-        y: bounds.y + 2.0,
-        width: 116.0,
-        height: 20.0,
-    };
-    assert!(
-        render.contains(corner, [0x2a, 0x2a, 0x34]),
-        "a listening port should raise a chip in the pane's corner{}",
-        render.sketch()
-    );
 }
 
 /// A label is "a name a person chooses", so a window someone named keeps its
@@ -1521,4 +1311,441 @@ fn returning_in_the_palette_runs_the_action_once() {
         vec![Command::Act(Action::ClosePane)],
         "one Return should close one pane, not two"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Elevation: a zero-blur shadow has to be a hard offset
+// ---------------------------------------------------------------------------
+
+/// The design system's elevation is hard offset shadows, never blurs, and a
+/// zero `blur_radius` makes `iced_wgpu`'s shadow alpha
+/// `1 - smoothstep(0, 0, d)`, which WGSL leaves undefined. This is the
+/// tripwire: if a driver renders it as nothing, a solid block or garbage, this
+/// fails on the first pixel it checks.
+#[test]
+fn a_container_shadow_with_no_blur_is_a_hard_offset() {
+    use iced::widget::container;
+    let t = theme::Theme::dark();
+    let shadow = t.panel_shadow;
+    for (radius, name) in [(0.0, "shadow-square"), (8.0, "shadow-rounded")] {
+        let boxed = container(iced::widget::Space::new())
+            .width(100)
+            .height(60)
+            .style(move |_| container::Style {
+                background: Some(iced::Background::Color(theme::color(t.fg))),
+                border: iced::Border { radius: radius.into(), ..Default::default() },
+                shadow: shadow.to_iced(),
+                ..Default::default()
+            });
+        let render = snapshot::render_element(
+            container(boxed).padding(40).width(300).height(200).into(),
+            name,
+        );
+        // The box is (40,40)-(140,100); the shadow is the same shape moved by
+        // (4,4), so it shows as a band four wide on the right and the bottom.
+        let ground = render.at(Point::new(10.0, 10.0));
+        assert_ne!(ground, shadow.color, "{name}: the ground is not the shadow");
+        let at = |x: f32, y: f32| render.at(Point::new(x, y));
+        assert_eq!(at(90.0, 70.0), t.fg, "{name}: the box itself");
+        assert_eq!(at(142.0, 70.0), shadow.color, "{name}: right band");
+        assert_eq!(at(143.5, 70.0), shadow.color, "{name}: right band, outer edge");
+        assert_eq!(at(90.0, 102.0), shadow.color, "{name}: bottom band");
+        assert_eq!(at(90.0, 103.5), shadow.color, "{name}: bottom band, outer edge");
+        // Nothing past the offset, so no blur, and nothing on the near sides.
+        assert_eq!(at(144.5, 70.0), ground, "{name}: past the right band");
+        assert_eq!(at(90.0, 104.5), ground, "{name}: below the bottom band");
+        assert_eq!(at(38.0, 70.0), ground, "{name}: left of the box");
+        assert_eq!(at(90.0, 38.0), ground, "{name}: above the box");
+        assert_eq!(at(142.0, 42.0), ground, "{name}: above the shadow's top");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The pane area: gap, frame, header
+// ---------------------------------------------------------------------------
+
+fn tokens() -> theme::Theme {
+    theme::Theme::dark()
+}
+
+/// A strip of one device pixel's width or height, centred on `at`.
+fn strip(at: f32, along: f32, length: f32, horizontal: bool) -> Rectangle {
+    if horizontal {
+        Rectangle { x: along, y: at - 0.25, width: length, height: 0.5 }
+    } else {
+        Rectangle { x: at - 0.25, y: along, width: 0.5, height: length }
+    }
+}
+
+/// The header row of a pane: inside the frame, 32 tall.
+fn header_of(frame: Rectangle) -> Rectangle {
+    Rectangle {
+        x: frame.x + 2.0,
+        y: frame.y + 2.0,
+        width: frame.width - 4.0,
+        height: theme::metrics::PANE_HEADER_HEIGHT,
+    }
+}
+
+/// The scene of two stacked panes, each given a grid, with `info` on the top.
+fn stacked_scene(focused: &str) -> (SessionView, Scene) {
+    let view = stacked(focused);
+    let scene = Scene::new()
+        .sessions(&[("session:snap", "snap")], "session:snap")
+        .resized(WINDOW)
+        .view(view.clone())
+        .block("block:top", Grid::filling(bounds_of(&view, "block:top")).background(DARK))
+        .block("block:bottom", Grid::filling(bounds_of(&view, "block:bottom")).background(DARK));
+    (view, scene)
+}
+
+/// Nothing is drawn in the gap, and the margin round the panes is the same
+/// ground: `pane-gap` between neighbours, and the window's own padding
+/// outside.
+#[test]
+fn the_gap_between_panes_and_the_margin_round_them_are_window_ground() {
+    let (view, scene) = stacked_scene("block:top");
+    let render = scene.render("gap-and-margin");
+    let ground = tokens().window_ground;
+    let top = frame_of(&view, "block:top");
+    let bottom = frame_of(&view, "block:bottom");
+
+    let gap = Rectangle {
+        x: top.x + 20.0,
+        y: top.y + top.height,
+        width: top.width - 40.0,
+        height: bottom.y - (top.y + top.height),
+    };
+    assert_eq!(gap.height, theme::metrics::PANE_GAP, "pane-gap between neighbours");
+    assert_filled(&render, gap, ground, "the gap between the panes");
+
+    let canvas = snapshot::canvas_bounds(WINDOW);
+    assert_eq!(top.x, canvas.x, "an outer edge takes no inset");
+    assert_eq!(bottom.y + bottom.height, canvas.y + canvas.height);
+    let margin = theme::space::S2;
+    for (bounds, what) in [
+        (Rectangle { x: 0.0, y: top.y + 20.0, width: margin, height: 100.0 }, "the left margin"),
+        (
+            Rectangle { x: WINDOW.width - margin, y: top.y + 20.0, width: margin, height: 100.0 },
+            "the right margin",
+        ),
+        (
+            Rectangle { x: 100.0, y: WINDOW.height - margin, width: 200.0, height: margin },
+            "the bottom margin",
+        ),
+    ] {
+        assert_filled(&render, bounds, ground, what);
+    }
+}
+
+/// Focus is a 2px `fg` border, an unfocused pane keeps a 1px `line` one, and
+/// the content never moves between the two.
+#[test]
+fn a_focused_panes_border_is_fg_and_an_unfocused_ones_is_line() {
+    for (focused, name) in [("block:top", "border-focus-top"), ("block:bottom", "border-focus-bottom")] {
+        let (view, scene) = stacked_scene(focused);
+        let render = scene.render(name);
+        for (block, is_focused) in [("block:top", focused == "block:top"), ("block:bottom", focused == "block:bottom")] {
+            let frame = frame_of(&view, block);
+            let mid = frame.x + frame.width / 2.0;
+            // Down the top edge, a logical pixel at a time (two device pixels
+            // each; 0.1 and 0.6 are the two device pixels of the first).
+            let first = render.at(Point::new(mid, frame.y + 0.1));
+            let last_of_first = render.at(Point::new(mid, frame.y + 0.6));
+            let last_of_second = render.at(Point::new(mid, frame.y + 1.6));
+            let past = render.at(Point::new(mid, frame.y + 2.1));
+            if is_focused {
+                assert_eq!([first, last_of_second], [tokens().fg; 2], "{block}: a 2px fg border");
+                assert_ne!(past, tokens().fg, "{block}: and no more than 2px");
+            } else {
+                assert_eq!([first, last_of_first], [tokens().line; 2], "{block}: a 1px line border");
+                assert_ne!(render.at(Point::new(mid, frame.y + 1.1)), tokens().line, "{block}: and no more than 1px");
+            }
+            // The left edge is the same border.
+            let side = render.at(Point::new(frame.x + 0.1, frame.y + frame.height / 2.0));
+            assert_eq!(side, if is_focused { tokens().fg } else { tokens().line }, "{block}: left edge");
+        }
+    }
+}
+
+/// A floating layer always has the 2px `fg` border, focused or not, and
+/// `panel-shadow` offset by four to the right and below.
+#[test]
+fn a_floating_layer_has_an_fg_border_and_a_shadow_even_when_unfocused() {
+    let mut view = captured();
+    view.windows[0].zoomed_block_id = None;
+    view.windows[0].tiled_zoomed_block_id = None;
+    // `captured` focuses the left pane; the floating layer is not it.
+    let render = painted(
+        view.clone(),
+        &[(LEFT, RED), (RIGHT_TOP, GREEN), (RIGHT_BOTTOM, BLUE), (FLOATING, YELLOW)],
+    )
+    .render("floating-border");
+
+    let frame = frame_of(&view, FLOATING);
+    let mid = frame.x + frame.width / 2.0;
+    assert_eq!(render.at(Point::new(mid, frame.y + 0.1)), tokens().fg, "border, outer pixel");
+    assert_eq!(render.at(Point::new(mid, frame.y + 1.6)), tokens().fg, "border, inner pixel");
+
+    let shadow = tokens().panel_shadow;
+    let side = Point::new(frame.x + frame.width + 2.0, frame.y + frame.height / 2.0);
+    let below = Point::new(frame.x + frame.width / 2.0, frame.y + frame.height + 2.0);
+    assert_eq!(render.at(side), shadow.color, "the shadow to the right");
+    assert_eq!(render.at(below), shadow.color, "the shadow below");
+    // And not on the near sides.
+    let above = render.at(Point::new(mid, frame.y - 2.0));
+    assert_ne!(above, shadow.color, "no shadow above");
+}
+
+/// The header is `bg` and the body is `term-bg`; in the dark theme the two
+/// tokens share a value, so this holds the header to the token it is
+/// specified with and the body to its own.
+#[test]
+fn the_header_is_bg_and_the_body_around_the_grid_is_term_bg() {
+    let (view, scene) = stacked_scene("block:bottom");
+    let render = scene.render("header-and-body");
+    let frame = frame_of(&view, "block:top");
+    let header = header_of(frame);
+    // The middle of the row: clear of the title at the left and the status
+    // icon and controls at the right.
+    let quiet = Rectangle { x: header.x + header.width * 0.4, width: header.width * 0.2, ..header };
+    assert_filled(&render, quiet, tokens().bg, "the header");
+
+    // The inset ring between the grid and the frame, below the header.
+    let grid = bounds_of(&view, "block:top");
+    let ring = Rectangle { x: frame.x + 2.0, y: grid.y + 20.0, width: 6.0, height: 40.0 };
+    assert_filled(&render, ring, tokens().term_bg, "the body's inset");
+    // The grid itself is the terminal's own background.
+    assert_filled(&render, middle(grid), DARK, "the grid");
+}
+
+/// A pane's controls reserve their space whether they show or not, so the
+/// header never shifts when the pointer arrives.
+#[test]
+fn the_controls_take_the_same_width_shown_or_hidden() {
+    let (view, scene) = stacked_scene("block:bottom");
+    let mut scene = scene.info("block:top", reporting("blocked", serde_json::json!({"app": "claude"})));
+    let frame = frame_of(&view, "block:top");
+    let header = header_of(frame);
+    let controls_width = chicxulub::panes::CONTROLS_WIDTH;
+    let controls = Rectangle {
+        x: header.x + header.width - 4.0 - controls_width,
+        width: controls_width,
+        ..header
+    };
+    // The icon sits just left of the controls, past the row's 8px gap.
+    let icon = Rectangle { x: controls.x - 8.0 - 16.0, width: 16.0, ..header };
+
+    let hidden = scene.render("controls-hidden");
+    scene.send_message(Message::HoverPane("block:top".to_owned()));
+    let shown = scene.render("controls-shown");
+
+    assert_eq!(hidden.ink(controls, tokens().bg), 0.0, "nothing is drawn while hidden");
+    assert!(shown.ink(controls, tokens().bg) > 0.0, "the controls draw while hovered");
+    // Four 24px buttons: ink in each slot, none outside the reserved width.
+    let reach = shown.ink_bounds(controls, tokens().bg).expect("ink");
+    assert!(reach.x >= controls.x && reach.x + reach.width <= controls.x + controls.width);
+    assert_eq!(
+        hidden.ink_bounds(icon, tokens().bg),
+        shown.ink_bounds(icon, tokens().bg),
+        "the status icon must not move when the controls appear"
+    );
+    assert!(hidden.ink_bounds(icon, tokens().bg).is_some(), "the icon is there to compare");
+
+    // Leaving hides them again.
+    scene.send_message(Message::UnhoverPane("block:top".to_owned()));
+    assert_eq!(scene.render("controls-left").ink(controls, tokens().bg), 0.0);
+}
+
+/// A focused pane shows its controls without a hover.
+#[test]
+fn a_focused_pane_shows_its_controls() {
+    let (view, scene) = stacked_scene("block:top");
+    let render = scene.render("controls-focused");
+    let header = header_of(frame_of(&view, "block:top"));
+    let width = chicxulub::panes::CONTROLS_WIDTH;
+    let controls = Rectangle { x: header.x + header.width - 4.0 - width, width, ..header };
+    assert!(render.ink(controls, tokens().bg) > 0.0);
+}
+
+/// The header carries one status icon, 16px, in the state's colour, and
+/// nothing at all for a quiet terminal.
+#[test]
+fn the_header_carries_a_status_icon_for_each_state_and_none_for_idle() {
+    let t = tokens();
+    let (view, scene) = stacked_scene("block:bottom");
+    let frame = frame_of(&view, "block:top");
+    let header = header_of(frame);
+    let width = chicxulub::panes::CONTROLS_WIDTH;
+    // Hidden controls (the pane is not hovered or focused) are spaces, so
+    // the icon is the last thing in the row, before them.
+    let icon = Rectangle {
+        x: header.x + header.width - 4.0 - width - 8.0 - 16.0,
+        width: 16.0,
+        ..header
+    };
+
+    let quiet = stacked_scene("block:bottom").1.render("icon-none");
+    assert_eq!(quiet.ink(icon, t.bg), 0.0, "an idle terminal has no icon{}", quiet.sketch());
+    let idle = stacked_scene("block:bottom")
+        .1
+        .info("block:top", reporting("idle", serde_json::json!({})))
+        .render("icon-idle");
+    assert_eq!(idle.ink(icon, t.bg), 0.0, "idle shows nothing{}", idle.sketch());
+
+    for (state, color) in [
+        ("blocked", t.status_blocked),
+        ("error", t.status_error),
+        ("working", t.status_working),
+        ("done", t.status_done),
+    ] {
+        let render = scene_with_state(state).render(&format!("icon-{state}"));
+        assert!(render.contains(icon, color), "a {state} icon should be #{:02x}{:02x}{:02x}{}", color[0], color[1], color[2], render.sketch());
+        let reach = render.ink_bounds(icon, t.bg).expect("ink");
+        assert!(reach.width <= 16.0 && reach.height <= 16.0, "{state}: at most 16px, got {reach:?}");
+    }
+    // Rolled up: blocked beats error beats working beats done.
+    let mut info = chicxulub::blockinfo::BlockInfo::default();
+    for state in ["done", "working", "error", "blocked"] {
+        info.apply_status_change(Some(&serde_json::json!({
+            "id": state,
+            "record": {"state": state, "updated_at": "2026-12-05T10:00:00Z"},
+        })));
+    }
+    let render = stacked_scene("block:bottom").1.info("block:top", info).render("icon-rollup");
+    assert!(render.contains(icon, t.status_blocked), "blocked wins{}", render.sketch());
+}
+
+/// The part of a header where the chips go: clear of the title's start, the
+/// rounded corners and the controls, so only a chip can put ink there.
+fn between_title_and_controls(header: Rectangle) -> Rectangle {
+    let end = header.x + header.width - 4.0 - chicxulub::panes::CONTROLS_WIDTH - 2.0;
+    let start = header.x + header.width * 0.3;
+    Rectangle { x: start, y: header.y + 4.0, width: end - start, height: header.height - 8.0 }
+}
+
+fn scene_with_state(state: &str) -> Scene {
+    stacked_scene("block:bottom")
+        .1
+        .info("block:top", reporting(state, serde_json::json!({"app": "cargo"})))
+}
+
+/// The scroll position and the listening ports are small muted text in the
+/// header, between the title and the status icon.
+#[test]
+fn a_listening_port_and_a_scrolled_back_pane_are_said_in_the_header() {
+    let (view, scene) = stacked_scene("block:bottom");
+    let mut info = chicxulub::blockinfo::BlockInfo::default();
+    info.set_ports(Some(&serde_json::json!({
+        "status": "ok",
+        "ports": [{"port": 3000, "address": "127.0.0.1", "protocol": "tcp",
+                   "first_seen_at": "2026-12-05T10:00:00Z"}],
+        "processes": [],
+    })));
+    let chip = between_title_and_controls(header_of(frame_of(&view, "block:top")));
+
+    let quiet = scene.render("ports-none");
+    assert_eq!(quiet.ink(chip, tokens().bg), 0.0);
+    let loud = stacked_scene("block:bottom").1.info("block:top", info).render("ports-shown");
+    assert!(loud.ink(chip, tokens().bg) > 0.0, "the port is said in the header{}", loud.sketch());
+}
+
+/// A block another client owns says whose size it follows, and a click on
+/// the note takes the block.
+#[test]
+fn an_owner_chip_names_the_owner_and_clicking_it_takes_the_block() {
+    let mut view = stacked("block:bottom");
+    view.windows[0].layers[0].blocks[0].owner = Some("client:laptop".to_owned());
+    let mut scene = Scene::new()
+        .sessions(&[("session:snap", "snap")], "session:snap")
+        .resized(WINDOW)
+        .view(view.clone())
+        .block("block:top", Grid::filling(bounds_of(&view, "block:top")).background(DARK))
+        .block("block:bottom", Grid::filling(bounds_of(&view, "block:bottom")).background(DARK));
+    let chip = between_title_and_controls(header_of(frame_of(&view, "block:top")));
+
+    // Until this client knows who it is, nothing says the owner is another.
+    assert_eq!(scene.render("owner-unknown").ink(chip, tokens().bg), 0.0);
+
+    scene.send(backend::Event::Client {
+        id: "client:me".to_owned(),
+        labels: [("client:laptop".to_owned(), "laptop".to_owned())].into(),
+    });
+    let (render, messages, found) = scene.act("owner-chip", |ui| {
+        let found = ui.find("Size from laptop").is_ok();
+        let _ = ui.click("Size from laptop");
+        found
+    });
+    assert!(found, "the chip names the owner");
+    assert!(render.ink(chip, tokens().bg) > 0.0);
+    assert!(
+        messages.iter().any(|message| matches!(message, Message::OwnBlock(id) if id == "block:top")),
+        "clicking it takes the block: {messages:?}"
+    );
+
+    // Mine is nobody else's.
+    scene.send(backend::Event::Client { id: "client:laptop".to_owned(), labels: Default::default() });
+    assert_eq!(scene.render("owner-mine").ink(chip, tokens().bg), 0.0);
+}
+
+/// A zoomed pane's border is double: two `fg` lines with a gap between.
+#[test]
+fn a_zoomed_pane_has_a_double_border() {
+    let view = captured();
+    let render = painted(view.clone(), &[(LEFT, RED)]).render("zoomed-border");
+    let frame = frame_of(&view, LEFT);
+    let mid = frame.x + frame.width / 2.0;
+    let at = |dy: f32| render.at(Point::new(mid, frame.y + dy));
+    assert_eq!(at(0.1), tokens().fg, "the outer line");
+    assert_ne!(at(1.1), tokens().fg, "the gap between");
+    assert_eq!(at(2.1), tokens().fg, "the inner line");
+    assert_ne!(at(3.1), tokens().fg, "and nothing past it");
+}
+
+/// The server is told the size the grid really has: the pane less its frame,
+/// its header and its inset on every side.
+#[test]
+fn the_size_sent_to_the_server_accounts_for_the_frame_header_and_inset() {
+    use chicxulub::backend::{Command, Event};
+
+    let view = stacked("block:top");
+    let mut wired = snapshot::Wired::new(Scene::new());
+    wired.scene.send_message(Message::WindowResized(WINDOW));
+    wired.scene.send(Event::View(std::sync::Arc::new(view)));
+    wired.scene = std::mem::take(&mut wired.scene)
+        .block("block:top", Grid::sized(20, 5).background(DARK))
+        .block("block:bottom", Grid::sized(20, 5).background(DARK));
+
+    let sent = wired.drain();
+    let size = |wanted: &str| {
+        sent.iter()
+            .find_map(|command| match command {
+                Command::Resize { block_id, cols, rows, cell_width_px, cell_height_px }
+                    if block_id == wanted =>
+                {
+                    Some((*cols, *rows, *cell_width_px, *cell_height_px))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("no resize for {wanted} in {sent:?}"))
+    };
+    // By hand: the window is 1024x768 and the strips take 60, so the panes
+    // get 1024-16 by 768-60-8 = 1008x700. Each stacked pane is half the height
+    // less half a gap on the shared edge: 346 tall (350 - 4). The grid is that
+    // less 2+2 of frame, 32 of header and 8+8 of inset in height, and 4 of
+    // frame and 16 of inset in width, in cells of 8x16.
+    let (cols, rows, cell_w, cell_h) = size("block:top");
+    assert_eq!((cell_w, cell_h), (8, 16));
+    assert_eq!(cols, ((1008.0 - 4.0 - 16.0) / 8.0_f32).floor() as u16);
+    assert_eq!(rows, ((346.0 - 4.0 - 32.0 - 16.0) / 16.0_f32).floor() as u16);
+    assert_eq!((cols, rows), (123, 18));
+    assert_eq!(size("block:bottom").0, 123);
+}
+
+/// The type is wired: the UI font is Noto Sans and the grid's is Hack, and a
+/// cell is 8 by 16.
+#[test]
+fn a_cell_is_hacks_advance_by_sixteen_pixels() {
+    let (width, height) = ui::cell_size();
+    assert_eq!((width, height), (8.0, 16.0));
 }

@@ -1,0 +1,59 @@
+<!-- @dsCard height=288 -->
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Rex Terminal</title>
+<style>
+  html, body { margin:0; padding:0; height:100%; }
+  body { background:var(--chrome); color:var(--fg); font-family:var(--font-sans); overflow:hidden; }
+  .cover { position:relative; height:288px; overflow:hidden; }
+  .art { position:absolute; top:0; left:480px; width:480px; height:288px; overflow:hidden; }
+  .art svg { display:block; width:480px; height:288px; }
+  .ink { fill:var(--fg); }
+  .yellow { fill:var(--pop-yellow); }
+  .cyan { fill:var(--pop-cyan); }
+  .pink { fill:var(--pop-pink); }
+  .stone { fill:var(--muted); }
+  .cut { fill:var(--chrome); }
+  .pane { rx:var(--radius-pane); }
+  .line { rx:var(--radius-pop); }
+  .words { position:absolute; left:var(--space-6); bottom:var(--space-6); max-width:440px; }
+  .name { margin:0; font-size:88px; line-height:.95; font-weight:800; letter-spacing:-.02em; color:var(--fg); }
+  .tag { margin:var(--space-2) 0 0 4px; font-size:14px; line-height:20px; color:var(--muted); }
+</style>
+</head>
+<body>
+<div class="cover">
+<div class="art" aria-hidden="true">
+<svg viewBox="0 0 480 288" width="480" height="288">
+<!--
+  blocks      fg 208×184 bled off the top (the ink, largest) · pop-yellow 240×96 bled off the top and right · pop-cyan 120×80 · pop-pink 112×80 · muted 336×80 — about 45% of 960×288
+  arrangement a multiplexer window: tiles cut by a split tree, space-2 (8px, pane-gap) gutters, the ground showing through every gap
+  pattern     lines of terminal output: radius-pop-cornered bars space-2 tall at a 16px (terminal line-height) pitch, cut from the ink tile in the ground colour, ending in a yellow block cursor; chosen because the panes and their text are the product
+  scales      sides in space-2 multiples; gutters pane-gap; corners radius-pane on tiles, radius-pop on bars; the yellow tile's cyan offset is pop-shadow-lg's 4px, following the pop rotation
+-->
+<rect class="ink pane" x="16" y="-8" width="208" height="184" rx="8"/>
+<rect class="cyan pane" x="236" y="-4" width="244" height="96" rx="8"/>
+<rect class="yellow pane" x="232" y="-8" width="248" height="96" rx="8"/>
+<rect class="cyan pane" x="232" y="96" width="120" height="80" rx="8"/>
+<rect class="pink pane" x="360" y="96" width="120" height="80" rx="8"/>
+<rect class="stone pane" x="16" y="184" width="336" height="80" rx="8"/>
+<rect class="ink pane" x="360" y="184" width="120" height="80" rx="8"/>
+<rect class="cut line" x="32" y="24" width="96" height="8" rx="4"/>
+<rect class="cut line" x="32" y="40" width="152" height="8" rx="4"/>
+<rect class="cut line" x="48" y="56" width="120" height="8" rx="4"/>
+<rect class="cut line" x="48" y="72" width="80" height="8" rx="4"/>
+<rect class="cut line" x="32" y="88" width="136" height="8" rx="4"/>
+<rect class="cut line" x="32" y="120" width="64" height="8" rx="4"/>
+<rect class="cut line" x="32" y="136" width="24" height="8" rx="4"/>
+<rect class="yellow" x="64" y="132" width="8" height="16"/>
+</svg>
+</div>
+<div class="words">
+<h1 class="name">Rex<br>Terminal</h1>
+<p class="tag">Quiet panes, loud moments. A Linux client for Rex.</p>
+</div>
+</div>
+</body>
+</html>

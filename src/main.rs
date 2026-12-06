@@ -47,7 +47,15 @@ enum Command {
         dump: usize,
     },
     /// Show a terminal in a window.
-    Run,
+    Run {
+        /// Write a PNG of the window to this path, then exit with status 0.
+        #[arg(long, value_name = "PATH")]
+        screenshot: Option<std::path::PathBuf>,
+        /// Milliseconds to wait after start before the screenshot, so the
+        /// attach, first view and first output land.
+        #[arg(long, value_name = "MS", default_value = "2500")]
+        screenshot_after: u64,
+    },
     /// Fetch the server's own API reference, with its real limits and its full
     /// method and event reference.
     Spec {
@@ -71,15 +79,19 @@ fn main() -> Result<()> {
     }
     let endpoint = launch.endpoint;
 
-    if let Command::Run = cli.command {
-        return chicxulub::ui::run(endpoint).map_err(Into::into);
+    if let Command::Run { screenshot, screenshot_after } = cli.command {
+        let capture = screenshot.map(|path| chicxulub::capture::Capture {
+            path,
+            after: std::time::Duration::from_millis(screenshot_after),
+        });
+        return chicxulub::ui::run_with(endpoint, capture).map_err(Into::into);
     }
 
     let runtime = tokio::runtime::Runtime::new()?;
     runtime.block_on(async move {
         let transport = UnixTransport::new(&endpoint)?;
         match cli.command {
-            Command::Run => unreachable!("handled above"),
+            Command::Run { .. } => unreachable!("handled above"),
             Command::Spec { path } => {
                 let body = http::get(&transport, &path).await?;
                 print!("{}", String::from_utf8_lossy(&body));

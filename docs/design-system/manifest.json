@@ -1,0 +1,124 @@
+{
+  "manifestVersion": 3,
+  "name": "Rex Terminal",
+  "namespace": "RexTerminal",
+  "files": [
+    "components/BlockedIcon/README.md",
+    "components/Button/README.md",
+    "components/CommandPalette/README.md",
+    "components/ContextMenu/README.md",
+    "components/FloatingLayer/README.md",
+    "components/Kbd/README.md",
+    "components/Notice/README.md",
+    "components/NotificationTray/README.md",
+    "components/Pane/README.md",
+    "components/Prompt/README.md",
+    "components/SplitLayout/README.md",
+    "components/StatusBadge/README.md",
+    "components/Terminal/README.md",
+    "components/TitleBar/README.md",
+    "components/VerticalTabs/README.md",
+    "components/Window/README.md",
+    "components/WorkingIcon/README.md",
+    "components/bundle.css",
+    "fonts/hack-bold.woff2",
+    "fonts/hack-regular.woff2",
+    "fonts/noto-sans-latin-400-normal.woff2",
+    "fonts/noto-sans-latin-600-normal.woff2",
+    "fonts/noto-sans-latin-700-normal.woff2",
+    "fonts/noto-sans-latin-800-normal.woff2",
+    "licenses/Hack-LICENSE.txt",
+    "licenses/NotoSans-OFL.txt",
+    "tokens.css"
+  ],
+  "libraries": [],
+  "components": [
+    {
+      "name": "BlockedIcon",
+      "group": "Status",
+      "summary": "A program is blocked waiting on you: a yellow speech block with three dots and no text, tilted 10° the way Memphis tilts its shapes."
+    },
+    {
+      "name": "Button",
+      "group": "Actions",
+      "summary": "Primary: pop-yellow fill, pop-ink 800 label, 2px fg outline and pop-shadow-sm, which presses in."
+    },
+    {
+      "name": "CommandPalette",
+      "group": "Dialogs",
+      "summary": "Every action the client can run, searched by title and keywords."
+    },
+    {
+      "name": "ContextMenu",
+      "group": "Dialogs",
+      "summary": "The right-click menu."
+    },
+    {
+      "name": "FloatingLayer",
+      "group": "Panes",
+      "summary": "A floating layer from session.view, drawn over the tiled layout at its bounds."
+    },
+    {
+      "name": "Kbd",
+      "group": "Actions",
+      "summary": "A key or chord, in kbd mono on raised with a 2px bottom edge."
+    },
+    {
+      "name": "Notice",
+      "group": "Status",
+      "summary": "A raised box floating in the bottom-right corner of the window, set off by a hard Memphis drop shadow rather than a heavy border, for something about the conne…"
+    },
+    {
+      "name": "NotificationTray",
+      "group": "Status",
+      "summary": "The bell in the title bar and the list behind it: every Notice that is still relevant, so one cleared from the corner can be found again."
+    },
+    {
+      "name": "Pane",
+      "group": "Panes",
+      "summary": "One terminal block: a header row and the terminal grid."
+    },
+    {
+      "name": "Prompt",
+      "group": "Dialogs",
+      "summary": "A question a Lua action asked with rex.ui, arriving as client_prompt_requested, drawn in the command palette's shape rather than as a dialog with buttons."
+    },
+    {
+      "name": "SplitLayout",
+      "group": "Panes",
+      "summary": "The panes of one window, placed from the layout tree's rect fractions with pane-gap between them."
+    },
+    {
+      "name": "StatusBadge",
+      "group": "Status",
+      "summary": "One Program Status record (OSC 7501), read with com.superlogical.terminal.program_status."
+    },
+    {
+      "name": "Terminal",
+      "group": "Terminal",
+      "summary": "How the grid looks: the 16 ANSI colours, selection, search matches, hyperlinks and the cursor."
+    },
+    {
+      "name": "TitleBar",
+      "group": "Chrome",
+      "summary": "The window's top row: session and host on the left, empty draggable space, then the notification bell, the palette button and the window controls on the right."
+    },
+    {
+      "name": "VerticalTabs",
+      "group": "Chrome",
+      "summary": "The sessions as a sidebar on the left, in two states of one control: expanded (a tree) and collapsed (a rail)."
+    },
+    {
+      "name": "Window",
+      "group": "Chrome",
+      "summary": "The whole client window: title bar, panes from the active window's layout, a focused pane, and a done check.",
+      "page": true
+    },
+    {
+      "name": "WorkingIcon",
+      "group": "Status",
+      "summary": "A program is working: a cyan hammer on the diagonal, with no text."
+    }
+  ],
+  "assetGroups": []
+}

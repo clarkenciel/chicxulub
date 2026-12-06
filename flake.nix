@@ -25,7 +25,7 @@
           packages = (with pkgs; [
             cargo rustc rust-analyzer clippy rustfmt
             # Pinned fonts, so iced_test snapshots render the same everywhere.
-            dejavu_fonts
+            dejavu_fonts noto-fonts hack-font
           ]) ++ [ rexPkg ];
 
           buildInputs = with pkgs; [
@@ -43,7 +43,7 @@
 
           # Keep snapshot rendering deterministic.
           FONTCONFIG_FILE = pkgs.makeFontsConf {
-            fontDirectories = [ pkgs.dejavu_fonts ];
+            fontDirectories = [ pkgs.dejavu_fonts pkgs.noto-fonts pkgs.hack-font ];
           };
         };
       });
@@ -119,7 +119,7 @@
           # byte-exact baseline is not portable — which is why the suite
           # asserts on regions and colours rather than on whole images.
           FONTCONFIG_FILE = pkgs.makeFontsConf {
-            fontDirectories = [ pkgs.dejavu_fonts ];
+            fontDirectories = [ pkgs.dejavu_fonts pkgs.noto-fonts pkgs.hack-font ];
           };
         });
       } // pkgs.lib.optionalAttrs (system == "x86_64-linux") {

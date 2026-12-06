@@ -5,7 +5,7 @@ use crate::blockinfo::{BlockInfo, State};
 use crate::actions::{Action, Scroll};
 use crate::keymap::{self, Dispatch, Dispatcher, KeyAction, Pressed};
 use crate::palette::{self, Run};
-use crate::panes::{Panes, color, state_color};
+use crate::panes::{self, Panes, color, state_color};
 use crate::prompt::{Answer, Kind, Prompt};
 use crate::proto::DeltaMode;
 use crate::session::{SessionSummary, SessionView};
@@ -21,12 +21,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-const FONT_SIZE: f32 = 14.0;
-/// A monospace cell is about this much of the font size. Each glyph is drawn at
-/// its own cell origin, so the grid stays aligned even if a font's advance
-/// differs a little from this.
-const CELL_WIDTH_RATIO: f32 = 0.6;
-const CELL_HEIGHT_RATIO: f32 = 1.3;
 /// Height of the tab strip, which the panes sit below.
 pub const TAB_BAR_HEIGHT: f32 = 32.0;
 /// Height of the session strip above the window tabs.
@@ -46,7 +40,29 @@ const PALETTE_LIST: &str = "palette-list";
 const PALETTE_HEIGHT: f32 = 420.0;
 
 pub fn run(endpoint: String) -> iced::Result {
-    iced::application(move || App::new(endpoint.clone()), App::update, App::view)
+    run_with(endpoint, None)
+}
+
+/// [`run`], optionally screenshotting the window and exiting; see
+/// [`crate::capture`].
+pub fn run_with(endpoint: String, capture: Option<crate::capture::Capture>) -> iced::Result {
+    // The window's scale factor decides how a cell rounds to device pixels,
+    // and iced only hands it over as a task, so ask as the app starts.
+    iced::application(
+        move || {
+            let scale = iced::window::latest()
+                .and_then(iced::window::scale_factor)
+                .map(Message::Rescaled);
+            let scale = match &capture {
+                Some(capture) => Task::batch([scale, capture.clone().task()]),
+                None => scale,
+            };
+            (App::new(endpoint.clone()), scale)
+        },
+        App::update,
+        App::view,
+    )
+        .default_font(crate::theme::FONT_SANS)
         .subscription(App::subscription)
         .title(App::title)
         .theme(|_: &App| iced::Theme::Dark)
@@ -101,6 +117,13 @@ pub struct App {
     canvas: Size,
     /// The last size reported per block, so we don't repeat ourselves.
     reported: HashMap<String, (u16, u16)>,
+    /// The pane the pointer is over, which is the one whose controls show.
+    hover: Option<String>,
+    /// This client's own ID, and what every client calls itself.
+    client_id: Option<String>,
+    client_labels: HashMap<String, String>,
+    /// The window's scale factor. 1.0 until iced says otherwise.
+    scale: f32,
 }
 
 /// Everything that can happen to the UI. Public for the same reason as
@@ -121,6 +144,20 @@ pub enum Message {
         modifiers: Modifiers,
     },
     WindowResized(Size),
+    /// The window's scale factor, which cells round to device pixels by.
+    Rescaled(f32),
+    /// The pointer entered a pane.
+    HoverPane(String),
+    /// The pointer left a pane. A separate message from entering, because
+    /// moving from one pane to the next reports the entry before the exit
+    /// when the new one is drawn first, and an exit that cleared whatever was
+    /// hovered would then undo the entry.
+    UnhoverPane(String),
+    /// One of a pane's own controls: an action on that pane, whether or not
+    /// it has focus.
+    PaneAction { block_id: String, action: Action },
+    /// Take the block's size from this client (`session.own_block`, `take`).
+    OwnBlock(String),
     /// The wheel turned over a pane: local scrollback, or the program's own
     /// scrolling while it holds the alternate screen.
     Wheel {
@@ -218,6 +255,10 @@ impl App {
             panel: None,
             canvas: Size::new(0.0, 0.0),
             reported: HashMap::new(),
+            hover: None,
+            client_id: None,
+            client_labels: HashMap::new(),
+            scale: 1.0,
         }
     }
 
@@ -256,6 +297,10 @@ impl App {
         match message {
             Message::Backend(backend::Event::Ready { commands }) => {
                 self.commands = Some(commands);
+            }
+            Message::Backend(backend::Event::Client { id, labels }) => {
+                self.client_id = Some(id);
+                self.client_labels = labels;
             }
             Message::Backend(backend::Event::Sessions { sessions, current }) => {
                 self.sessions = sessions;
@@ -382,6 +427,26 @@ impl App {
                 );
                 self.push_sizes();
             }
+            Message::Rescaled(scale) => {
+                if scale.is_finite() && scale > 0.0 && scale != self.scale {
+                    self.scale = scale;
+                    // Cells changed size, so every pane holds a new count.
+                    self.reported.clear();
+                    self.push_sizes();
+                }
+            }
+            Message::HoverPane(block_id) => self.hover = Some(block_id),
+            Message::UnhoverPane(block_id) => {
+                if self.hover.as_deref() == Some(block_id.as_str()) {
+                    self.hover = None;
+                }
+            }
+            Message::PaneAction { block_id, action } => {
+                // Scrolling and the panels are the UI's own and never name a
+                // pane, so only what the server does is sent on to one.
+                self.send(Command::ActOn { block_id, action });
+            }
+            Message::OwnBlock(block_id) => self.send(Command::Own(block_id)),
             Message::Wheel { block_id, delta } => self.wheel(&block_id, delta),
             Message::FocusBlock(block_id) => self.send(Command::FocusBlock(block_id)),
             Message::FocusWindow(window_id) => self.send(Command::FocusWindow(window_id)),
@@ -750,7 +815,7 @@ impl App {
 
     /// Moves a block's view of its scrollback.
     fn scroll(&mut self, block_id: &str, scroll: Scroll) {
-        let (_, cell_h) = cell_size();
+        let (_, cell_h) = self.cell();
         let rows = self
             .blocks
             .get(block_id)
@@ -840,8 +905,31 @@ impl App {
             blocks: &self.blocks,
             info: &self.info,
             scroll: &self.scroll,
+            hover: self.hover.as_deref(),
+            client: self.client_id.as_deref(),
+            labels: &self.client_labels,
             status: &self.status,
+            scale: self.scale,
+            cell: self.cell(),
         };
+        // The panes sit on the window ground, set back by the window's own
+        // padding: that, and the gap between panes, is all the ground that
+        // shows. (`chrome`, the opaque stand-in, because this window is not
+        // translucent.)
+        let ground = crate::theme::Theme::dark().chrome_color();
+        let panes = iced::widget::container(panes.view())
+            .padding(iced::Padding {
+                top: 0.0,
+                right: crate::theme::space::S2,
+                bottom: crate::theme::space::S2,
+                left: crate::theme::space::S2,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(move |_| iced::widget::container::Style {
+                background: Some(iced::Background::Color(ground)),
+                ..Default::default()
+            });
 
         // A way into the settings without knowing the key for it, which is
         // the one thing the settings panel is there to tell you.
@@ -1265,6 +1353,9 @@ impl App {
                 modifiers,
                 ..
             }) => Some(Message::KeyReleased { physical: physical_key, key, modifiers }),
+            iced::Event::Window(iced::window::Event::Rescaled(scale)) => {
+                Some(Message::Rescaled(scale))
+            }
             iced::Event::Window(iced::window::Event::Resized(size)) => {
                 Some(Message::WindowResized(size))
             }
@@ -1299,7 +1390,7 @@ impl App {
             return;
         }
         let rows = block.screen.rows.max(1);
-        self.scroll_by(block_id, scroll_pixels(delta, rows));
+        self.scroll_by(block_id, scroll_pixels(delta, rows, self.cell().1));
     }
 
     /// Moves a block's view `up_px` pixels back through its scrollback.
@@ -1309,7 +1400,7 @@ impl App {
     /// grid's own offset is the truth: output arriving while the view is
     /// scrolled back moves it to keep the same rows on screen.
     fn scroll_by(&mut self, block_id: &str, up_px: f32) {
-        let (_, cell_h) = cell_size();
+        let (_, cell_h) = self.cell();
         let fraction = self.scroll.get(block_id).copied().unwrap_or(0.0);
 
         let Some(block) = self.blocks.get_mut(block_id) else { return };
@@ -1355,6 +1446,18 @@ impl App {
             .as_deref()
     }
 
+    /// One cell, at this window's scale.
+    fn cell(&self) -> (f32, f32) {
+        crate::grid::cell_size_at(self.scale)
+    }
+
+    /// The area the panes are laid out in: the canvas less the window's own
+    /// padding.
+    fn pane_area(&self) -> Size {
+        let pad = crate::theme::space::S2;
+        Size::new((self.canvas.width - 2.0 * pad).max(0.0), (self.canvas.height - pad).max(0.0))
+    }
+
     /// Tells the server how big each visible pane is, as the blocks' owner.
     fn push_sizes(&mut self) {
         let Some(view) = self.view.clone() else { return };
@@ -1362,7 +1465,8 @@ impl App {
         if self.canvas.width <= 0.0 || self.canvas.height <= 0.0 {
             return;
         }
-        let (cell_w, cell_h) = cell_size();
+        let (cell_w, cell_h) = self.cell();
+        let area = self.pane_area();
 
         for pane in window.panes() {
             // A pane whose grid isn't held is one the backend has stopped showing:
@@ -1372,7 +1476,10 @@ impl App {
             if !self.blocks.contains_key(&pane.block_id) {
                 continue;
             }
-            let (_, _, width, height) = pane.rect.scale(self.canvas.width, self.canvas.height);
+            // What the grid gets is the pane less its frame, header and inset,
+            // and a program told anything bigger draws past its own edge.
+            let rect = panes::pane_rect(pane.rect, area, self.scale);
+            let Size { width, height } = panes::grid_area(rect, pane.zoomed);
             if width < cell_w || height < cell_h {
                 continue;
             }
@@ -1463,8 +1570,7 @@ const ROWS_PER_NOTCH: f32 = 3.0;
 /// How far back through the scrollback one wheel event reaches, in pixels.
 /// Positive goes back in history, which is the direction iced reports as
 /// positive too.
-fn scroll_pixels(delta: ScrollDelta, rows: usize) -> f32 {
-    let (_, cell_h) = cell_size();
+fn scroll_pixels(delta: ScrollDelta, rows: usize, cell_h: f32) -> f32 {
     match delta {
         ScrollDelta::Lines { y, .. } => y * ROWS_PER_NOTCH * cell_h,
         ScrollDelta::Pixels { y, .. } => {
@@ -1488,10 +1594,7 @@ fn wheel_event(delta: ScrollDelta) -> (f32, f32, DeltaMode) {
 /// One cell in pixels. Public because a snapshot test has to know where a
 /// cell lands before it can probe the pixels there.
 pub fn cell_size() -> (f32, f32) {
-    (
-        (FONT_SIZE * CELL_WIDTH_RATIO).round().max(1.0),
-        (FONT_SIZE * CELL_HEIGHT_RATIO).round().max(1.0),
-    )
+    crate::grid::cell_size_at(1.0)
 }
 
 fn blank_screen() -> Screen {

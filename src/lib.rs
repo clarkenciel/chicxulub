@@ -3,18 +3,22 @@
 
 pub mod backend;
 pub mod blockinfo;
+pub mod capture;
 pub mod control;
 pub mod data;
 pub mod http;
+pub mod icons;
 pub mod keymap;
 pub mod launch;
 pub mod actions;
 pub mod palette;
+pub mod grid;
 pub mod panes;
 pub mod prompt;
 pub mod proto;
 pub mod session;
 pub mod stream;
 pub mod terminal;
+pub mod theme;
 pub mod transport;
 pub mod ui;

@@ -64,6 +64,13 @@ pub enum Command {
     Resync(String),
     /// One of this client's own actions, bound to a key.
     Act(Action),
+    /// One of this client's own actions, applied to this block instead of the
+    /// focused one: what a pane's own controls ask for, which is not always
+    /// the pane that has focus.
+    ActOn { block_id: String, action: Action },
+    /// Take a block's size and colours from this client, as a pane's "Size
+    /// from …" note asks for. `session.own_block` with `mode: "take"`.
+    Own(String),
     /// An action of the server's — one from the configuration file, or a
     /// block's — bound to a key.
     ///
@@ -101,6 +108,9 @@ impl Origin {
 pub enum Event {
     /// The first event: how to reach the backend.
     Ready { commands: mpsc::UnboundedSender<Command> },
+    /// Who this client is, and what every client calls itself, so a pane can
+    /// tell its owner is someone else and say who. Sent at every attach.
+    Client { id: String, labels: HashMap<String, String> },
     /// The session's structure, whenever it changes.
     View(Arc<SessionView>),
     /// Every session on the server, and which one is being shown.
@@ -274,6 +284,7 @@ async fn serve(
     // Each welcome mints a new token and retires the old one, so the one to
     // keep is always the newest.
     *token = connection.welcome().client.reconnect_token.clone();
+    let client_id = connection.welcome().client.id.clone();
     let (control, mut events) = connection.spawn();
 
     let bootstrap = control
@@ -313,6 +324,7 @@ async fn serve(
     // new `instance_id`, and its configuration file may have changed while we
     // were away.
     state.send_keymap(output).await;
+    state.send_clients(client_id, output).await;
     let _ = output.send(Event::Status(Status::Online)).await;
 
     loop {
@@ -730,14 +742,9 @@ impl Backend {
         if let Ok(reply) = self.block_call("pwd", block_id).await {
             info.set_pwd(Some(&reply));
         }
-        if let Ok(reply) = self.block_call("program_status", block_id).await {
-            for record in reply.get("records").and_then(Value::as_array).into_iter().flatten()
-            {
-                // The reply's records carry their own id and leave it out for
-                // the root, which is the shape the event wraps.
-                let id = record.get("id").and_then(Value::as_str).unwrap_or_default();
-                info.apply_status_change(Some(&json!({ "id": id, "record": record })));
-            }
+        match self.block_call("program_status", block_id).await {
+            Ok(reply) => info.set_statuses(&reply),
+            Err(error) => eprintln!("chicxulub: reading program status of {block_id}: {error:#}"),
         }
         if let Ok(reply) = self.block_call("ports", block_id).await {
             info.set_ports(Some(&reply));
@@ -856,10 +863,23 @@ impl Backend {
     /// client's own view of a block's scrollback and never leave it, so the UI
     /// handles those itself.
     async fn act(&mut self, action: Action, output: &mut Output) -> Result<()> {
+        self.act_on(action, None, output).await
+    }
+
+    /// [`Self::act`], on `target` rather than the focused block when one is
+    /// given.
+    async fn act_on(
+        &mut self,
+        action: Action,
+        target: Option<String>,
+        output: &mut Output,
+    ) -> Result<()> {
         let session_id = self.session_id.clone();
         let window = self.view.active_window();
         let window_id = window.map(|window| window.window_id.clone());
-        let focused = window.and_then(|window| window.focused_block_id.clone());
+        let focused = target
+            .clone()
+            .or_else(|| window.and_then(|window| window.focused_block_id.clone()));
 
         match action {
             Action::Split(direction) => {
@@ -918,7 +938,10 @@ impl Backend {
 
             Action::ZoomPane => self
                 .control
-                .call("session.zoom_block", json!({ "session_id": session_id }))
+                .call(
+                    "session.zoom_block",
+                    json!({ "session_id": session_id, "block_id": target }),
+                )
                 .await
                 .map(|_| ()),
 
@@ -1080,6 +1103,38 @@ impl Backend {
         // A cell is about twice as tall as it is wide, so a square pane has
         // roughly twice as many columns as rows.
         cols > rows * 2
+    }
+
+    /// Tells the UI who this client is and what the others are called, so a
+    /// pane owned by another client can say whose size it follows. Best
+    /// effort: without the labels a pane says "another client".
+    async fn send_clients(&self, id: String, output: &mut Output) {
+        let mut labels = HashMap::new();
+        if let Ok(reply) = self.control.call("client.list", json!({})).await
+            && let Some(clients) = reply.payload.get("clients").and_then(Value::as_array)
+        {
+            for client in clients {
+                let Some(client_id) = client.get("client_id").and_then(Value::as_str) else {
+                    continue;
+                };
+                let info = client.get("info");
+                let name = info
+                    .and_then(|info| info.get("label"))
+                    .and_then(Value::as_str)
+                    .filter(|label| !label.is_empty())
+                    .or_else(|| info.and_then(|info| info.get("name")).and_then(Value::as_str))
+                    .or_else(|| {
+                        client
+                            .get("principal")
+                            .and_then(|principal| principal.get("display"))
+                            .and_then(Value::as_str)
+                    });
+                if let Some(name) = name {
+                    labels.insert(client_id.to_owned(), name.to_owned());
+                }
+            }
+        }
+        let _ = output.send(Event::Client { id, labels }).await;
     }
 
     /// Reads what each key does and tells the UI.
@@ -1476,6 +1531,21 @@ impl Backend {
             }
 
             Command::Act(action) => self.act(action, output).await,
+            Command::Own(block_id) => self
+                .control
+                .call(
+                    "session.own_block",
+                    json!({
+                        "session_id": self.session_id,
+                        "block_ids": [block_id],
+                        "mode": "take",
+                    }),
+                )
+                .await
+                .map(|_| ()),
+            Command::ActOn { block_id, action } => {
+                self.act_on(action, Some(block_id), output).await
+            }
 
             // The strip follows `session_label_changed`, so nothing is
             // refreshed here.

@@ -23,7 +23,9 @@
 
 use chicxulub::backend::{self, Shared};
 use chicxulub::blockinfo::BlockInfo;
+use chicxulub::panes;
 use chicxulub::session::{Pane, SessionSummary, SessionView};
+use chicxulub::theme;
 use chicxulub::terminal::{Palette, Rgb, Terminal};
 use chicxulub::ui::{self, App, Message};
 use iced::{Point, Rectangle, Size, Theme};
@@ -157,6 +159,14 @@ impl Scene {
     }
 }
 
+/// Draws one element on its own, at the standard window size, and reads the
+/// pixels back. For a widget that is tested apart from the app around it.
+pub fn render_element(element: iced::Element<'_, Message>, name: &str) -> Render {
+    let mut ui = Simulator::with_size(iced::Settings::default(), WINDOW, element);
+    let snapshot = ui.snapshot(&Theme::Dark).expect("drawing the element");
+    Render::capture(&snapshot, name)
+}
+
 impl Default for Scene {
     fn default() -> Self {
         Self::new()
@@ -219,34 +229,49 @@ impl Grid {
 // Where things land on screen
 // ---------------------------------------------------------------------------
 
-/// The pane area: everything below the session strip and the window tabs.
+/// The pane area: below the session strip and the window tabs, and set back
+/// from the window by its own padding (none above, a gap on the other sides).
 pub fn canvas_bounds(window: Size) -> Rectangle {
+    let pad = theme::space::S2;
     Rectangle {
-        x: 0.0,
+        x: pad,
         y: ui::PANES_TOP,
-        width: window.width,
-        height: (window.height - ui::PANES_TOP).max(0.0),
+        width: (window.width - 2.0 * pad).max(0.0),
+        height: (window.height - ui::PANES_TOP - pad).max(0.0),
     }
 }
 
 /// Where a pane is drawn, in the window's own coordinates.
 pub fn pane_bounds(pane: &Pane, window: Size) -> Rectangle {
     let canvas = canvas_bounds(window);
-    let (x, y, width, height) = pane.rect.scale(canvas.width, canvas.height);
-    Rectangle {
-        x: canvas.x + x,
-        y: canvas.y + y,
-        width,
-        height,
-    }
+    let at = panes::pane_rect(pane.rect, canvas.size(), 1.0);
+    Rectangle { x: canvas.x + at.x, y: canvas.y + at.y, ..at }
+}
+
+/// What lies between a pane's edge and its grid: the frame, the header and
+/// the inset.
+pub fn grid_offset(pane: &Pane) -> (f32, f32) {
+    let frame = if pane.zoomed { 3.0 } else { 2.0 };
+    (
+        frame + theme::metrics::PANE_INSET,
+        frame + theme::metrics::PANE_HEADER_HEIGHT + theme::metrics::PANE_INSET,
+    )
+}
+
+/// Where a pane's grid is drawn.
+pub fn grid_bounds(pane: &Pane, window: Size) -> Rectangle {
+    let outer = pane_bounds(pane, window);
+    let (dx, dy) = grid_offset(pane);
+    let size = panes::grid_area(outer, pane.zoomed);
+    Rectangle { x: outer.x + dx, y: outer.y + dy, width: size.width, height: size.height }
 }
 
 /// Where one cell of a pane's grid is drawn.
-pub fn cell_bounds(pane: Rectangle, col: usize, row: usize) -> Rectangle {
+pub fn cell_bounds(grid: Rectangle, col: usize, row: usize) -> Rectangle {
     let (cell_w, cell_h) = ui::cell_size();
     Rectangle {
-        x: pane.x + col as f32 * cell_w,
-        y: pane.y + row as f32 * cell_h,
+        x: grid.x + col as f32 * cell_w,
+        y: grid.y + row as f32 * cell_h,
         width: cell_w,
         height: cell_h,
     }
@@ -736,4 +761,32 @@ impl Wired {
     pub fn render(&self, name: &str) -> Render {
         self.scene.render(name)
     }
+}
+
+// ---------------------------------------------------------------------------
+// One widget on a flat ground
+// ---------------------------------------------------------------------------
+
+/// Draws one widget alone, top-left of a window filled with `ground`, padded
+/// by `pad` — so the widget's own box is `(pad, pad, w, h)`.
+#[allow(dead_code)]
+pub fn render_widget(
+    name: &str,
+    ground: Rgb,
+    pad: f32,
+    widget: iced::Element<'_, ()>,
+) -> Render {
+    let ground = iced::Color::from_rgb8(ground[0], ground[1], ground[2]);
+    let view: iced::Element<'_, ()> = iced::widget::container(widget)
+        .padding(pad)
+        .width(iced::Length::Fill)
+        .height(iced::Length::Fill)
+        .style(move |_| iced::widget::container::Style {
+            background: Some(iced::Background::Color(ground)),
+            ..Default::default()
+        })
+        .into();
+    let mut ui = Simulator::with_size(iced::Settings::default(), WINDOW, view);
+    let snapshot = ui.snapshot(&Theme::Dark).expect("drawing the widget");
+    Render::capture(&snapshot, name)
 }

@@ -114,25 +114,20 @@ pub struct Palette {
 
 impl Default for Palette {
     fn default() -> Self {
+        let theme = crate::theme::Theme::dark();
         Self {
-            foreground: [0xd8, 0xd8, 0xd8],
-            background: [0x14, 0x14, 0x18],
-            cursor: [0xd8, 0xd8, 0xd8],
-            ansi: xterm_256(),
+            foreground: theme.fg,
+            background: theme.term_bg,
+            cursor: theme.cursor,
+            ansi: xterm_256(&theme),
         }
     }
 }
 
-/// The usual xterm palette: 16 ANSI colours, a 6×6×6 cube, then 24 greys.
-fn xterm_256() -> [Rgb; 256] {
+/// The 16 ANSI colours from the theme, then the usual xterm 6×6×6 cube and 24 greys.
+fn xterm_256(theme: &crate::theme::Theme) -> [Rgb; 256] {
     let mut palette = [[0u8; 3]; 256];
-    const BASE: [Rgb; 16] = [
-        [0x14, 0x14, 0x18], [0xc8, 0x4c, 0x4c], [0x7f, 0xb3, 0x5e], [0xd4, 0xa0, 0x4f],
-        [0x5b, 0x90, 0xd0], [0xa8, 0x72, 0xc8], [0x5c, 0xb0, 0xb0], [0xd8, 0xd8, 0xd8],
-        [0x5a, 0x5a, 0x62], [0xe3, 0x6b, 0x6b], [0x9a, 0xd4, 0x7b], [0xf0, 0xc0, 0x6b],
-        [0x7a, 0xb0, 0xe8], [0xc4, 0x92, 0xe8], [0x7c, 0xd0, 0xd0], [0xff, 0xff, 0xff],
-    ];
-    palette[..16].copy_from_slice(&BASE);
+    palette[..16].copy_from_slice(&theme.ansi);
 
     const STEPS: [u8; 6] = [0, 95, 135, 175, 215, 255];
     for index in 0..216 {
@@ -527,5 +522,18 @@ mod tests {
         let mut terminal = Terminal::new(10, 1);
         terminal.feed(b"\x1b[48;2;10;20;30mx");
         assert_eq!(terminal.screen().cell(0, 0).unwrap().bg, [10, 20, 30]);
+    }
+
+    #[test]
+    fn program_status_and_resume_oscs_are_consumed_not_printed() {
+        // Both terminators, and both Rex OSCs, between visible text.
+        let mut terminal = Terminal::new(20, 2);
+        terminal.feed(b"ab\x1b]7501;state=working:app=cargo:msg=QnVpbGRpbmc=\x1b\\cd");
+        terminal.feed(b"\x1b]7501;state=done:app=cargo\x07ef");
+        terminal.feed(b"\x1b]7577;anything=here\x1b\\gh");
+        let screen = terminal.screen();
+        assert_eq!(screen.row_text(0).trim_end(), "abcdefgh");
+        assert_eq!(screen.row_text(1).trim_end(), "");
+        assert_eq!(screen.cursor, Some((8, 0)));
     }
 }
