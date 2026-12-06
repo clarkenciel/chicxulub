@@ -19,6 +19,39 @@ repeat them.
 
 ---
 
+## 2026-12-05 — The renderer can now be read back, and it catches what it was built for
+
+**What we found.** `iced_test`'s `Simulator` will build the real widget tree without a window and
+hand back a drawn frame, which closes the gap the last three entries kept running into: every grid
+held the right cells while the screen showed nothing. Two things about it are worth knowing. It
+takes its renderer from `ICED_TEST_BACKEND`, and with nothing set it uses **wgpu** — the same
+renderer the app uses, which matters because both clip bugs were wgpu's behaviour and a tiny-skia
+suite would have been blind to them. And the only way it gives up its pixels is by writing a PNG,
+named after the renderer that drew it, so the harness writes one and reads it back.
+
+**Why it matters.** The useful assertion turned out not to be a golden image. A committed PNG only
+holds if the renderer, the scale and the font all match, and the font does not: `makeFontsConf`
+also includes `/etc/fonts/conf.d` and `~/.nix-profile/share/fonts`, so inside the devShell
+`monospace` still resolves to whatever the host has (Hack, here) rather than to the DejaVu the
+flake names. A region's colour survives all of that.
+
+**What changed.** `tests/common/snapshot.rs` builds an `App`, feeds it the same `backend::Event`s
+the backend sends, draws it at a fixed 1024×768, and exposes the frame as colours: `dominant` over
+a rectangle, `ink` against a background, `contains`, and a `sketch` that prints a coarse picture of
+the frame in a failure message. `tests/snapshots.rs` asserts on pane rectangles, the cursor's cell,
+a cell's background colour, glyphs reaching the screen, the focus border, draw order for floating
+layers and zoom, and that a click lands on the pane under it. `App` and `Message` are public for
+this, with their fields still private; the suite is behind the `snapshots` feature so `checks.unit`
+needs no renderer.
+
+**It was checked against the bugs it exists for.** Putting `with_clip` back — in both the form that
+clipped without translating and the form that translated and dropped every mesh — fails 7 of the 11
+tests. Both were green across the whole model-level suite when they shipped.
+
+**Also.** Every run leaves its frames in `target/snapshots/`, so there is always something to open
+and look at. `CHICXULUB_SNAPSHOTS=compare` turns on byte-exact baselines in `tests/snapshots/` and
+`=update` rewrites them; they are off by default and nothing is committed, because of the font.
+
 ## 2026-12-05 — A session outlives its last window, and bootstrap will hand you that one
 
 **What we found.** Starting against a server that already had sessions sometimes opened to an

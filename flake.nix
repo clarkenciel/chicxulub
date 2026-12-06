@@ -100,11 +100,24 @@
           doCheck = true;
         });
 
-        # The headless iced_test snapshot suite, with fonts pinned by the flake.
-        snapshots = self.packages.${system}.default.overrideAttrs (old: {
+        # The headless iced_test snapshot suite: it draws the real widget tree
+        # and asserts on the pixels. tiny-skia rather than wgpu, because the
+        # build sandbox has no GPU and a software renderer draws the same
+        # frame on every machine.
+        snapshots = self.packages.${system}.default.overrideAttrs (_: {
           pname = "chicxulub-snapshots";
           doCheck = true;
-          checkPhase = "cargo test --features snapshots -- --include-ignored snapshot";
+          checkPhase = ''
+            runHook preCheck
+            cargo test --features snapshots --test snapshots
+            runHook postCheck
+          '';
+          ICED_TEST_BACKEND = "tiny-skia";
+          # Only the fonts this file names are on the sandbox's font path, so
+          # `monospace` resolves to the same face in every run. Outside the
+          # sandbox this conf also picks up the host's font directories, so a
+          # byte-exact baseline is not portable — which is why the suite
+          # asserts on regions and colours rather than on whole images.
           FONTCONFIG_FILE = pkgs.makeFontsConf {
             fontDirectories = [ pkgs.dejavu_fonts ];
           };

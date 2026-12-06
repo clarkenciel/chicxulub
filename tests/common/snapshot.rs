@@ -1,0 +1,605 @@
+//! The headless snapshot layer: render the real UI without a window, then look
+//! at the pixels.
+//!
+//! Every bug the renderer has had so far was invisible to the model-level
+//! tests — each grid held exactly the right cells while the screen showed
+//! nothing — so this layer builds the real [`App`], feeds it the real
+//! [`backend::Event`]s, draws `App::view` through `iced_test`'s `Simulator`,
+//! and hands back the pixels to assert on.
+//!
+//! Assertions are deliberately **structural** rather than golden-image: a
+//! region's colour, a cursor's rectangle, a border's brightness. Those survive
+//! a different font or a different renderer, which a committed PNG does not.
+//! The PNG is written out all the same, so there is always something to look
+//! at, and `CHICXULUB_SNAPSHOTS=compare` turns byte-exact baselines on for a
+//! machine that wants them. None are committed: the first run writes them.
+//!
+//! ```sh
+//! cargo test --features snapshots --test snapshots
+//! ICED_TEST_BACKEND=tiny-skia cargo test --features snapshots --test snapshots
+//! ```
+
+#![allow(dead_code)]
+
+use chicxulub::backend::{self, Shared};
+use chicxulub::session::{Pane, SessionSummary, SessionView};
+use chicxulub::terminal::{Palette, Rgb, Terminal};
+use chicxulub::ui::{self, App, Message};
+use iced::{Point, Rectangle, Size, Theme};
+use iced_test::Simulator;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// The window every snapshot is rendered at. Fixed, so a pane's rectangle and
+/// a cell's rectangle are the same in every test.
+pub const WINDOW: Size = Size {
+    width: 1024.0,
+    height: 768.0,
+};
+
+/// How far a channel may differ and still count as the same colour. The
+/// renderers round differently, and a glyph's edge is antialiased.
+pub const TOLERANCE: u8 = 3;
+
+/// The scale factor `iced_test` snapshots at. Not configurable there, so the
+/// logical-to-physical conversion is hard-coded to match.
+const SCALE: f32 = 2.0;
+
+// ---------------------------------------------------------------------------
+// Building a UI to draw
+// ---------------------------------------------------------------------------
+
+/// An [`App`] put into a known state through the same events the backend
+/// sends, so what gets drawn is what the real client would draw.
+pub struct Scene {
+    app: App,
+}
+
+impl Scene {
+    pub fn new() -> Self {
+        // No backend ever connects, so nothing listens for the commands the UI
+        // sends; the endpoint is only ever handed to the subscription.
+        Self {
+            app: App::new("unix:///nonexistent/snapshot.sock".to_owned()),
+        }
+    }
+
+    /// The session strip's contents.
+    pub fn sessions(mut self, sessions: &[(&str, &str)], current: &str) -> Self {
+        let sessions = sessions
+            .iter()
+            .map(|(session_id, label)| SessionSummary {
+                session_id: (*session_id).to_owned(),
+                label: (*label).to_owned(),
+            })
+            .collect();
+        self.send(backend::Event::Sessions {
+            sessions,
+            current: current.to_owned(),
+        });
+        self
+    }
+
+    /// The session's structure: windows, layers, splits and blocks.
+    pub fn view(mut self, view: SessionView) -> Self {
+        self.send(backend::Event::View(Arc::new(view)));
+        self
+    }
+
+    /// Gives a block a grid of its own.
+    ///
+    /// `palette` decides the pane's own background, which is the cheapest thing
+    /// to recognise in a render: `draw_screen` fills the whole pane with it, so
+    /// giving each pane a different one shows at a glance whether each drew in
+    /// its own rectangle.
+    pub fn block(mut self, block_id: &str, grid: Grid) -> Self {
+        let mut terminal = Terminal::new(grid.cols, grid.rows);
+        terminal.set_palette(grid.palette);
+        for bytes in &grid.feed {
+            terminal.feed(bytes);
+        }
+        self.send(backend::Event::Block {
+            block_id: block_id.to_owned(),
+            shared: Arc::new(Shared::new(terminal)),
+        });
+        self
+    }
+
+    /// The window size the UI thinks it has. Only the sizes it reports to the
+    /// server depend on this; the drawing follows the simulator's own layout.
+    pub fn resized(mut self, size: Size) -> Self {
+        self.send_message(Message::WindowResized(size));
+        self
+    }
+
+    pub fn send(&mut self, event: backend::Event) {
+        self.send_message(Message::Backend(event));
+    }
+
+    pub fn send_message(&mut self, message: Message) {
+        let _ = self.app.update(message);
+    }
+
+    pub fn app(&self) -> &App {
+        &self.app
+    }
+
+    /// Draws the UI and reads the pixels back.
+    pub fn render(&self, name: &str) -> Render {
+        self.act(name, |_| {}).0
+    }
+
+    /// Lets `act` interact with the UI, then draws it. Returns the pixels and
+    /// every message the interaction produced.
+    pub fn act<T>(
+        &self,
+        name: &str,
+        act: impl FnOnce(&mut Simulator<'_, Message>) -> T,
+    ) -> (Render, Vec<Message>, T) {
+        let mut ui = Simulator::with_size(iced::Settings::default(), WINDOW, self.app.view());
+        let value = act(&mut ui);
+
+        let snapshot = ui.snapshot(&Theme::Dark).expect("drawing the UI");
+        let render = Render::capture(&snapshot, name);
+
+        (render, ui.into_messages().collect(), value)
+    }
+}
+
+impl Default for Scene {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// One block's grid, before it is handed to the UI.
+pub struct Grid {
+    pub cols: usize,
+    pub rows: usize,
+    pub palette: Palette,
+    pub feed: Vec<Vec<u8>>,
+}
+
+impl Grid {
+    /// A grid that fills `bounds`, at the renderer's own cell size.
+    pub fn filling(bounds: Rectangle) -> Self {
+        let (cell_w, cell_h) = ui::cell_size();
+        Self {
+            cols: (bounds.width / cell_w).floor().max(1.0) as usize,
+            rows: (bounds.height / cell_h).floor().max(1.0) as usize,
+            palette: Palette::default(),
+            feed: Vec::new(),
+        }
+    }
+
+    pub fn sized(cols: usize, rows: usize) -> Self {
+        Self {
+            cols,
+            rows,
+            palette: Palette::default(),
+            feed: Vec::new(),
+        }
+    }
+
+    /// The colours this block draws with. Its `background` fills the pane.
+    pub fn background(mut self, rgb: Rgb) -> Self {
+        self.palette.background = rgb;
+        self
+    }
+
+    pub fn foreground(mut self, rgb: Rgb) -> Self {
+        self.palette.foreground = rgb;
+        self
+    }
+
+    pub fn palette(mut self, palette: Palette) -> Self {
+        self.palette = palette;
+        self
+    }
+
+    /// VT bytes to apply, as the stream task would.
+    pub fn feed(mut self, bytes: impl Into<Vec<u8>>) -> Self {
+        self.feed.push(bytes.into());
+        self
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Where things land on screen
+// ---------------------------------------------------------------------------
+
+/// The pane area: everything below the session strip and the window tabs.
+pub fn canvas_bounds(window: Size) -> Rectangle {
+    Rectangle {
+        x: 0.0,
+        y: ui::PANES_TOP,
+        width: window.width,
+        height: (window.height - ui::PANES_TOP).max(0.0),
+    }
+}
+
+/// Where a pane is drawn, in the window's own coordinates.
+pub fn pane_bounds(pane: &Pane, window: Size) -> Rectangle {
+    let canvas = canvas_bounds(window);
+    let (x, y, width, height) = pane.rect.scale(canvas.width, canvas.height);
+    Rectangle {
+        x: canvas.x + x,
+        y: canvas.y + y,
+        width,
+        height,
+    }
+}
+
+/// Where one cell of a pane's grid is drawn.
+pub fn cell_bounds(pane: Rectangle, col: usize, row: usize) -> Rectangle {
+    let (cell_w, cell_h) = ui::cell_size();
+    Rectangle {
+        x: pane.x + col as f32 * cell_w,
+        y: pane.y + row as f32 * cell_h,
+        width: cell_w,
+        height: cell_h,
+    }
+}
+
+/// The middle half of a rectangle: clear of the pane's border and of the
+/// cursor in its top-left cell, so it holds nothing but the background.
+pub fn middle(bounds: Rectangle) -> Rectangle {
+    Rectangle {
+        x: bounds.x + bounds.width * 0.25,
+        y: bounds.y + bounds.height * 0.25,
+        width: bounds.width * 0.5,
+        height: bounds.height * 0.5,
+    }
+}
+
+/// A rectangle shrunk on every side, to keep a probe off a border or a
+/// neighbour's antialiased edge.
+pub fn inset(bounds: Rectangle, by: f32) -> Rectangle {
+    Rectangle {
+        x: bounds.x + by,
+        y: bounds.y + by,
+        width: (bounds.width - 2.0 * by).max(1.0),
+        height: (bounds.height - 2.0 * by).max(1.0),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The pixels
+// ---------------------------------------------------------------------------
+
+/// A drawn frame, and the PNG it was written to.
+pub struct Render {
+    /// The PNG on disk. Open it to see what the renderer actually drew.
+    pub path: PathBuf,
+    /// Which renderer drew it: `wgpu` or `tiny-skia`.
+    pub renderer: String,
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+}
+
+impl Render {
+    /// Writes the frame out and reads it back.
+    ///
+    /// `iced_test` only ever gives out its pixels by writing a PNG, and names
+    /// the file after the renderer, so the file is written to a directory of
+    /// its own and then found there.
+    fn capture(snapshot: &iced_test::simulator::Snapshot, name: &str) -> Self {
+        let dir = output_dir();
+        std::fs::create_dir_all(&dir).expect("making the snapshot directory");
+
+        // Clear any earlier run's copy, so `matches_image` writes this one.
+        for existing in existing(&dir, name) {
+            std::fs::remove_file(existing).expect("clearing the last render");
+        }
+        let written = snapshot
+            .matches_image(dir.join(name))
+            .expect("writing the render");
+        assert!(written, "a render with nothing to compare against");
+
+        let path = existing(&dir, name)
+            .pop()
+            .unwrap_or_else(|| panic!("no PNG written for {name} in {}", dir.display()));
+        let renderer = path
+            .file_stem()
+            .and_then(|stem| stem.to_str())
+            .and_then(|stem| stem.strip_prefix(&format!("{name}-")))
+            .unwrap_or("unknown")
+            .to_owned();
+
+        let (width, height, rgba) = read_png(&path);
+        let render = Self {
+            path,
+            renderer,
+            width,
+            height,
+            rgba,
+        };
+
+        render.compare_with_baseline(snapshot, name);
+        render
+    }
+
+    /// With `CHICXULUB_SNAPSHOTS=compare`, also hold the frame against the
+    /// committed baseline; with `update`, rewrite it.
+    ///
+    /// Off by default: a baseline is only stable for one renderer with one
+    /// font, and the glyphs here still come from whatever fontconfig picks.
+    fn compare_with_baseline(&self, snapshot: &iced_test::simulator::Snapshot, name: &str) {
+        let mode = std::env::var("CHICXULUB_SNAPSHOTS").unwrap_or_default();
+        if mode != "compare" && mode != "update" {
+            return;
+        }
+        let dir = baseline_dir();
+        std::fs::create_dir_all(&dir).expect("making the baseline directory");
+        if mode == "update" {
+            for existing in existing(&dir, name) {
+                std::fs::remove_file(existing).expect("clearing a baseline");
+            }
+        }
+        let matched = snapshot
+            .matches_image(dir.join(name))
+            .expect("reading the baseline");
+        assert!(
+            matched,
+            "{name} does not match its baseline in {}\n\
+             this render is at {}\n{}",
+            dir.display(),
+            self.path.display(),
+            self.sketch(),
+        );
+    }
+
+    /// The colour at a point, in the window's own coordinates.
+    pub fn at(&self, point: Point) -> Rgb {
+        let x = ((point.x * SCALE).round() as u32).min(self.width.saturating_sub(1));
+        let y = ((point.y * SCALE).round() as u32).min(self.height.saturating_sub(1));
+        let index = ((y * self.width + x) * 4) as usize;
+        [
+            self.rgba[index],
+            self.rgba[index + 1],
+            self.rgba[index + 2],
+        ]
+    }
+
+    /// Every colour in a region, with how many pixels carry it, commonest
+    /// first.
+    pub fn colors(&self, bounds: Rectangle) -> Vec<(Rgb, usize)> {
+        let mut counts: Vec<(Rgb, usize)> = Vec::new();
+        for (_, _, rgb) in self.pixels(bounds) {
+            match counts.iter_mut().find(|(seen, _)| near(*seen, rgb, TOLERANCE)) {
+                Some((_, count)) => *count += 1,
+                None => counts.push((rgb, 1)),
+            }
+        }
+        counts.sort_by_key(|(_, count)| std::cmp::Reverse(*count));
+        counts
+    }
+
+    /// The commonest colour in a region, and the share of the region it covers.
+    pub fn dominant(&self, bounds: Rectangle) -> (Rgb, f32) {
+        let colors = self.colors(bounds);
+        let total: usize = colors.iter().map(|(_, count)| count).sum();
+        colors
+            .first()
+            .map(|(rgb, count)| (*rgb, *count as f32 / total.max(1) as f32))
+            .unwrap_or(([0, 0, 0], 0.0))
+    }
+
+    /// The single colour a region is filled with, if it has only one.
+    pub fn uniform(&self, bounds: Rectangle) -> Option<Rgb> {
+        match self.colors(bounds).as_slice() {
+            [(rgb, _)] => Some(*rgb),
+            _ => None,
+        }
+    }
+
+    /// Whether any pixel in a region is this colour.
+    pub fn contains(&self, bounds: Rectangle, rgb: Rgb) -> bool {
+        self.pixels(bounds)
+            .any(|(_, _, found)| near(found, rgb, TOLERANCE))
+    }
+
+    /// How much of a region is *not* one colour. The simplest way to ask
+    /// whether anything was drawn there at all.
+    pub fn ink(&self, bounds: Rectangle, background: Rgb) -> f32 {
+        let mut total = 0usize;
+        let mut ink = 0usize;
+        for (_, _, rgb) in self.pixels(bounds) {
+            total += 1;
+            if !near(rgb, background, TOLERANCE) {
+                ink += 1;
+            }
+        }
+        ink as f32 / total.max(1) as f32
+    }
+
+    /// The smallest window-coordinate rectangle holding every pixel in
+    /// `bounds` that is not `background`.
+    pub fn ink_bounds(&self, bounds: Rectangle, background: Rgb) -> Option<Rectangle> {
+        let (mut x0, mut y0, mut x1, mut y1) = (u32::MAX, u32::MAX, 0u32, 0u32);
+        for (x, y, rgb) in self.pixels(bounds) {
+            if near(rgb, background, TOLERANCE) {
+                continue;
+            }
+            x0 = x0.min(x);
+            y0 = y0.min(y);
+            x1 = x1.max(x);
+            y1 = y1.max(y);
+        }
+        if x0 == u32::MAX {
+            return None;
+        }
+        Some(Rectangle {
+            x: x0 as f32 / SCALE,
+            y: y0 as f32 / SCALE,
+            width: (x1 + 1 - x0) as f32 / SCALE,
+            height: (y1 + 1 - y0) as f32 / SCALE,
+        })
+    }
+
+    /// Physical pixels inside a window-coordinate rectangle.
+    fn pixels(&self, bounds: Rectangle) -> impl Iterator<Item = (u32, u32, Rgb)> + '_ {
+        let x0 = (bounds.x * SCALE).round().max(0.0) as u32;
+        let y0 = (bounds.y * SCALE).round().max(0.0) as u32;
+        let x1 = ((bounds.x + bounds.width) * SCALE).round().max(0.0) as u32;
+        let y1 = ((bounds.y + bounds.height) * SCALE).round().max(0.0) as u32;
+        let (width, height) = (self.width, self.height);
+
+        (y0..y1.min(height)).flat_map(move |y| {
+            (x0..x1.min(width)).map(move |x| {
+                let index = ((y * width + x) * 4) as usize;
+                (x, y, [
+                    self.rgba[index],
+                    self.rgba[index + 1],
+                    self.rgba[index + 2],
+                ])
+            })
+        })
+    }
+
+    /// A coarse picture of the frame, for a failure message: one character per
+    /// sampled cell, with a legend of the colours they stand for.
+    pub fn sketch(&self) -> String {
+        const COLS: u32 = 72;
+        const ROWS: u32 = 28;
+        const CHARS: &[u8] = b"#*+=o%&$ABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+        let mut samples = Vec::new();
+        let mut legend: Vec<(Rgb, usize)> = Vec::new();
+        for row in 0..ROWS {
+            for col in 0..COLS {
+                let x = (col * 2 + 1) * self.width / (COLS * 2);
+                let y = (row * 2 + 1) * self.height / (ROWS * 2);
+                let index = ((y * self.width + x) * 4) as usize;
+                let rgb = [
+                    self.rgba[index],
+                    self.rgba[index + 1],
+                    self.rgba[index + 2],
+                ];
+                let slot = match legend.iter().position(|(seen, _)| near(*seen, rgb, 8)) {
+                    Some(slot) => slot,
+                    None => {
+                        legend.push((rgb, 0));
+                        legend.len() - 1
+                    }
+                };
+                legend[slot].1 += 1;
+                samples.push(slot);
+            }
+        }
+
+        // The commonest colour becomes '.', so the background reads as empty.
+        let mut order: Vec<usize> = (0..legend.len()).collect();
+        order.sort_by_key(|slot| std::cmp::Reverse(legend[*slot].1));
+        let mut glyph = vec![b'?'; legend.len()];
+        for (rank, slot) in order.iter().enumerate() {
+            glyph[*slot] = if rank == 0 {
+                b'.'
+            } else {
+                CHARS[(rank - 1).min(CHARS.len() - 1)]
+            };
+        }
+
+        let mut out = format!(
+            "\n{} {}x{} ({})\n",
+            self.path.display(),
+            self.width,
+            self.height,
+            self.renderer
+        );
+        for row in 0..ROWS as usize {
+            let line: String = samples[row * COLS as usize..(row + 1) * COLS as usize]
+                .iter()
+                .map(|slot| glyph[*slot] as char)
+                .collect();
+            out.push_str(&line);
+            out.push('\n');
+        }
+        for slot in order {
+            let (rgb, count) = legend[slot];
+            out.push_str(&format!(
+                "  {} #{:02x}{:02x}{:02x} ({count})\n",
+                glyph[slot] as char, rgb[0], rgb[1], rgb[2]
+            ));
+        }
+        out
+    }
+}
+
+/// Whether two colours are the same within `tolerance` on every channel.
+pub fn near(a: Rgb, b: Rgb, tolerance: u8) -> bool {
+    (0..3).all(|channel| a[channel].abs_diff(b[channel]) <= tolerance)
+}
+
+/// Asserts a region is one colour, showing the frame if it is not.
+#[track_caller]
+pub fn assert_filled(render: &Render, bounds: Rectangle, rgb: Rgb, what: &str) {
+    let (found, share) = render.dominant(bounds);
+    assert!(
+        near(found, rgb, TOLERANCE) && share > 0.99,
+        "{what}: expected #{:02x}{:02x}{:02x} over {bounds:?}, \
+         found #{:02x}{:02x}{:02x} on {:.0}% of it{}",
+        rgb[0],
+        rgb[1],
+        rgb[2],
+        found[0],
+        found[1],
+        found[2],
+        share * 100.0,
+        render.sketch(),
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Files
+// ---------------------------------------------------------------------------
+
+/// Where every render is written. Under `target`, so it is never committed and
+/// always the newest run.
+fn output_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join("snapshots")
+}
+
+/// Where the opt-in baselines live.
+fn baseline_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("snapshots")
+}
+
+/// The PNGs in `dir` that `iced_test` would have written for `name`, whatever
+/// renderer it named them after.
+fn existing(dir: &Path, name: &str) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension().is_some_and(|extension| extension == "png")
+                && path
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| stem.starts_with(&format!("{name}-")))
+        })
+        .collect()
+}
+
+fn read_png(path: &Path) -> (u32, u32, Vec<u8>) {
+    let file = std::fs::File::open(path).expect("opening the render");
+    let decoder = png::Decoder::new(std::io::BufReader::new(file));
+    let mut reader = decoder.read_info().expect("reading the render's header");
+    let mut bytes = vec![0; reader.output_buffer_size().expect("a render that fits")];
+    let info = reader.next_frame(&mut bytes).expect("reading the render");
+    assert_eq!(
+        info.color_type,
+        png::ColorType::Rgba,
+        "iced_test writes RGBA"
+    );
+    bytes.truncate(info.buffer_size());
+    (info.width, info.height, bytes)
+}

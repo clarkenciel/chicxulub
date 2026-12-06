@@ -66,7 +66,9 @@ pub struct Shared {
 }
 
 impl Shared {
-    fn new(terminal: Terminal) -> Self {
+    /// Public so a test can hand the UI a grid it filled itself, with no
+    /// server and no stream task behind it.
+    pub fn new(terminal: Terminal) -> Self {
         Self { terminal: Mutex::new(terminal), dirty: AtomicBool::new(false) }
     }
 

@@ -23,9 +23,11 @@ const FONT_SIZE: f32 = 14.0;
 const CELL_WIDTH_RATIO: f32 = 0.6;
 const CELL_HEIGHT_RATIO: f32 = 1.3;
 /// Height of the tab strip, which the panes sit below.
-const TAB_BAR_HEIGHT: f32 = 32.0;
+pub const TAB_BAR_HEIGHT: f32 = 32.0;
 /// Height of the session strip above the window tabs.
-const SESSION_BAR_HEIGHT: f32 = 28.0;
+pub const SESSION_BAR_HEIGHT: f32 = 28.0;
+/// The top of the pane area, below both strips.
+pub const PANES_TOP: f32 = SESSION_BAR_HEIGHT + TAB_BAR_HEIGHT;
 
 pub fn run(endpoint: String) -> iced::Result {
     iced::application(move || App::new(endpoint.clone()), App::update, App::view)
@@ -42,7 +44,13 @@ struct BlockView {
     screen: Screen,
 }
 
-struct App {
+/// The whole UI.
+///
+/// Public, with its fields kept private, so the headless snapshot suite can
+/// drive the real widget tree rather than a copy of it: it builds an `App`,
+/// feeds it [`backend::Event`]s, and renders [`App::view`] through
+/// `iced_test`. Nothing but `run` and the tests constructs one.
+pub struct App {
     endpoint: String,
     commands: Option<mpsc::UnboundedSender<Command>>,
     view: Option<Arc<SessionView>>,
@@ -56,8 +64,10 @@ struct App {
     reported: HashMap<String, (u16, u16)>,
 }
 
+/// Everything that can happen to the UI. Public for the same reason as
+/// [`App`]: a test sends these to put the UI in the state it wants drawn.
 #[derive(Debug, Clone)]
-enum Message {
+pub enum Message {
     Backend(backend::Event),
     KeyPressed {
         physical: Physical,
@@ -79,7 +89,7 @@ enum Message {
 }
 
 impl App {
-    fn new(endpoint: String) -> Self {
+    pub fn new(endpoint: String) -> Self {
         Self {
             endpoint,
             commands: None,
@@ -93,14 +103,14 @@ impl App {
         }
     }
 
-    fn title(&self) -> String {
+    pub fn title(&self) -> String {
         match self.view.as_deref() {
             Some(view) if !view.label.is_empty() => format!("{} — chicxulub", view.label),
             _ => "chicxulub".to_owned(),
         }
     }
 
-    fn update(&mut self, message: Message) -> Task<Message> {
+    pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Backend(backend::Event::Ready { commands }) => {
                 self.commands = Some(commands);
@@ -180,7 +190,7 @@ impl App {
         Task::none()
     }
 
-    fn view(&self) -> Element<'_, Message> {
+    pub fn view(&self) -> Element<'_, Message> {
         let tabs: Element<_> = match self.view.as_deref() {
             Some(view) if !view.windows.is_empty() => {
                 let mut strip = row![].spacing(4).padding(4);
@@ -237,7 +247,7 @@ impl App {
         .into()
     }
 
-    fn subscription(&self) -> Subscription<Message> {
+    pub fn subscription(&self) -> Subscription<Message> {
         let backend =
             Subscription::run_with(self.endpoint.clone(), backend_stream).map(Message::Backend);
 
@@ -311,7 +321,9 @@ impl App {
     }
 }
 
-fn cell_size() -> (f32, f32) {
+/// One cell in pixels. Public because a snapshot test has to know where a
+/// cell lands before it can probe the pixels there.
+pub fn cell_size() -> (f32, f32) {
     (
         (FONT_SIZE * CELL_WIDTH_RATIO).round().max(1.0),
         (FONT_SIZE * CELL_HEIGHT_RATIO).round().max(1.0),

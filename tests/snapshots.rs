@@ -1,0 +1,466 @@
+//! What the renderer actually draws.
+//!
+//! Every one of these would have failed on a bug that the model-level tests
+//! passed through: a pane drawn at the canvas origin instead of its own, a
+//! cursor and cell backgrounds swallowed by a clip region. They assert on
+//! pixels, so the only way to pass is to put colour on the screen.
+//!
+//! ```sh
+//! cargo test --features snapshots --test snapshots
+//! ```
+//!
+//! Each test leaves a PNG in `target/snapshots/`; open one to see the frame it
+//! checked. See [`common/snapshot.rs`] for the harness.
+
+#![cfg(feature = "snapshots")]
+
+#[path = "common/snapshot.rs"]
+mod snapshot;
+
+use chicxulub::session::{Pane, SessionView};
+use chicxulub::terminal::Rgb;
+use chicxulub::ui::{self, Message};
+use iced::{Point, Rectangle};
+use snapshot::{Grid, Scene, WINDOW, assert_filled, cell_bounds, inset, middle, pane_bounds};
+
+/// The blocks of the captured three-way split, left to right.
+const LEFT: &str = "block:01a24884-9214-7ca5-8204-4b46c19b9ef7";
+const RIGHT_TOP: &str = "block:01a24884-924c-708c-9df6-abb117147514";
+const RIGHT_BOTTOM: &str = "block:01a24884-927f-7e63-a3b2-d2a0421fa189";
+const FLOATING: &str = "block:01a24884-f9a8-7434-8b6f-5a248433406b";
+
+const RED: Rgb = [0xff, 0x00, 0x00];
+const GREEN: Rgb = [0x00, 0xc0, 0x00];
+const BLUE: Rgb = [0x00, 0x00, 0xff];
+const YELLOW: Rgb = [0xf0, 0xd0, 0x20];
+const INK: Rgb = [0xff, 0xff, 0xff];
+const DARK: Rgb = [0x10, 0x10, 0x14];
+
+/// The borders `src/ui.rs` draws round every pane.
+const FOCUSED_BORDER: Rgb = [0x5b, 0x90, 0xd0];
+const PLAIN_BORDER: Rgb = [0x30, 0x30, 0x38];
+
+/// The captured `session.view`: two windows, a tiled layer split three ways, a
+/// floating layer, and a zoom.
+fn captured() -> SessionView {
+    serde_json::from_str(include_str!("fixtures/view.json")).expect("the captured session.view")
+}
+
+/// The same view with the zoom cleared and the floating layer dropped, so all
+/// three tiled panes are drawn side by side.
+fn three_panes() -> SessionView {
+    let mut view = captured();
+    let window = &mut view.windows[0];
+    window.zoomed_block_id = None;
+    window.tiled_zoomed_block_id = None;
+    window.layers.truncate(1);
+    view
+}
+
+/// A window split top and bottom, with `focused` holding focus.
+fn stacked(focused: &str) -> SessionView {
+    serde_json::from_str(&format!(
+        r#"{{"revision":1,"session_id":"session:snap","label":"snap",
+             "active_window_id":"window:w",
+             "windows":[{{"window_id":"window:w","label":"one",
+               "focused_block_id":"{focused}",
+               "layers":[{{"layer_id":"layer:l","kind":"tiled","bounds":[0,0,1,1],
+                 "layout":{{"rect":[0,0,1,1],"split":{{"split_id":"split:s",
+                   "direction":"vertical","ratio":0.5,
+                   "before":{{"rect":[0,0,1,0.5],"block_id":"block:top"}},
+                   "after":{{"rect":[0,0.5,1,0.5],"block_id":"block:bottom"}}}}}},
+                 "blocks":[
+                   {{"block_id":"block:top","creator_name":"com.superlogical.terminal"}},
+                   {{"block_id":"block:bottom","creator_name":"com.superlogical.terminal"}}]}}]}}]}}"#
+    ))
+    .expect("a stacked view")
+}
+
+fn panes(view: &SessionView) -> Vec<Pane> {
+    view.active_window().expect("an active window").panes()
+}
+
+/// Where a block's pane lands on screen.
+fn bounds_of(view: &SessionView, block_id: &str) -> Rectangle {
+    let pane = panes(view)
+        .into_iter()
+        .find(|pane| pane.block_id == block_id)
+        .unwrap_or_else(|| panic!("{block_id} is not drawn"));
+    pane_bounds(&pane, WINDOW)
+}
+
+/// A scene where every pane of `view` has a background of its own.
+fn painted(view: SessionView, colors: &[(&str, Rgb)]) -> Scene {
+    let mut scene = Scene::new()
+        .sessions(&[("session:snap", "snap")], "session:snap")
+        .resized(WINDOW)
+        .view(view.clone());
+    for (block_id, background) in colors {
+        let bounds = bounds_of(&view, block_id);
+        scene = scene.block(block_id, Grid::filling(bounds).background(*background));
+    }
+    scene
+}
+
+// ---------------------------------------------------------------------------
+
+/// The one that two separate `with_clip` bugs would have failed: once because
+/// every pane drew at the canvas origin, and once because the clip swallowed
+/// every mesh inside it. Both left the grids perfectly correct.
+#[test]
+fn every_pane_draws_in_its_own_rectangle() {
+    let view = three_panes();
+    let scene = painted(
+        view.clone(),
+        &[(LEFT, RED), (RIGHT_TOP, GREEN), (RIGHT_BOTTOM, BLUE)],
+    );
+    let render = scene.render("three-panes");
+
+    for (block_id, background, what) in [
+        (LEFT, RED, "the left pane"),
+        (RIGHT_TOP, GREEN, "the top-right pane"),
+        (RIGHT_BOTTOM, BLUE, "the bottom-right pane"),
+    ] {
+        assert_filled(
+            &render,
+            middle(bounds_of(&view, block_id)),
+            background,
+            what,
+        );
+    }
+}
+
+/// A pane's own background covers its whole rectangle, right out to the border.
+#[test]
+fn a_panes_background_reaches_its_edges() {
+    let view = three_panes();
+    let render = painted(
+        view.clone(),
+        &[(LEFT, RED), (RIGHT_TOP, GREEN), (RIGHT_BOTTOM, BLUE)],
+    )
+    .render("pane-edges");
+
+    let bounds = bounds_of(&view, RIGHT_BOTTOM);
+    // Two pixels inside the border on every side.
+    assert_filled(
+        &render,
+        inset(bounds, 2.0),
+        BLUE,
+        "the bottom-right pane's full rectangle",
+    );
+}
+
+/// The cursor is a rectangle, and rectangles are exactly what the clip bug
+/// dropped. Nothing else is drawn, so the top-left cell is the cursor or
+/// nothing at all.
+#[test]
+fn the_cursor_is_drawn_in_the_top_left_cell() {
+    let view = stacked("block:top");
+    let bounds = bounds_of(&view, "block:top");
+    let scene = Scene::new()
+        .resized(WINDOW)
+        .view(view.clone())
+        .block(
+            "block:top",
+            Grid::filling(bounds).background(DARK).foreground(INK),
+        )
+        .block(
+            "block:bottom",
+            Grid::filling(bounds_of(&view, "block:bottom")).background(DARK),
+        );
+    let render = scene.render("cursor");
+
+    assert_filled(
+        &render,
+        inset(cell_bounds(bounds, 0, 0), 1.5),
+        INK,
+        "the cursor's cell",
+    );
+    assert_filled(
+        &render,
+        inset(cell_bounds(bounds, 2, 0), 1.5),
+        DARK,
+        "a cell the cursor is not in",
+    );
+}
+
+/// A cell's own background, which is what an editor's selection is made of.
+#[test]
+fn a_cells_background_colour_is_drawn() {
+    let view = stacked("block:top");
+    let bounds = bounds_of(&view, "block:top");
+    let render = Scene::new()
+        .resized(WINDOW)
+        .view(view.clone())
+        .block(
+            "block:top",
+            Grid::filling(bounds)
+                .background(DARK)
+                .foreground(INK)
+                // Two blank rows, then four cells of magenta, then a reset.
+                .feed(b"\r\n\r\n\x1b[48;2;200;0;200m    \x1b[0m".to_vec()),
+        )
+        .block(
+            "block:bottom",
+            Grid::filling(bounds_of(&view, "block:bottom")).background(DARK),
+        )
+        .render("cell-background");
+
+    for col in 0..4 {
+        assert_filled(
+            &render,
+            inset(cell_bounds(bounds, col, 2), 1.5),
+            [200, 0, 200],
+            &format!("the coloured cell at column {col}"),
+        );
+    }
+    assert_filled(
+        &render,
+        inset(cell_bounds(bounds, 6, 2), 1.5),
+        DARK,
+        "the cell past the colour",
+    );
+}
+
+/// Glyphs reach the screen. A missing monospace font shows up here as a blank
+/// row rather than as a silently empty terminal.
+#[test]
+fn text_reaches_the_screen() {
+    let view = stacked("block:top");
+    let bounds = bounds_of(&view, "block:top");
+    let render = Scene::new()
+        .resized(WINDOW)
+        .view(view.clone())
+        .block(
+            "block:top",
+            Grid::filling(bounds)
+                .background(DARK)
+                .foreground(INK)
+                .feed(b"HELLO".to_vec()),
+        )
+        .block(
+            "block:bottom",
+            Grid::filling(bounds_of(&view, "block:bottom")).background(DARK),
+        )
+        .render("text");
+
+    let (cell_w, cell_h) = ui::cell_size();
+    let written = Rectangle {
+        x: bounds.x,
+        y: bounds.y,
+        width: cell_w * 5.0,
+        height: cell_h,
+    };
+    let ink = render.ink(written, DARK);
+    assert!(
+        ink > 0.05,
+        "no glyphs were drawn for \"HELLO\": {:.1}% of the row is not background{}",
+        ink * 100.0,
+        render.sketch()
+    );
+    assert!(
+        render.contains(written, INK),
+        "the glyphs are not the foreground colour{}",
+        render.sketch()
+    );
+
+    // The row below was never written to. A glyph's antialiased bottom edge
+    // does reach into it, so what matters is that there is far less there
+    // than on the row that was written.
+    let empty = Rectangle {
+        y: bounds.y + cell_h,
+        ..written
+    };
+    let spill = render.ink(empty, DARK);
+    assert!(
+        spill < ink / 4.0,
+        "the text landed on the wrong row: {:.1}% ink on the written row, \
+         {:.1}% on the one below{}",
+        ink * 100.0,
+        spill * 100.0,
+        render.sketch()
+    );
+}
+
+/// Focus is visible. At the edge the two panes share, the lower pane draws
+/// last, so the line there is its border and follows its focus.
+#[test]
+fn a_panes_border_brightens_when_it_has_focus() {
+    for (focused, border, what) in [
+        ("block:bottom", FOCUSED_BORDER, "focused"),
+        ("block:top", PLAIN_BORDER, "unfocused"),
+    ] {
+        let view = stacked(focused);
+        let bounds = bounds_of(&view, "block:bottom");
+        let render = Scene::new()
+            .resized(WINDOW)
+            .view(view.clone())
+            .block("block:top", Grid::filling(bounds).background(DARK))
+            .block("block:bottom", Grid::filling(bounds).background(DARK))
+            .render(&format!("border-{what}"));
+
+        // A strip along the top edge of the lower pane, away from its corners.
+        let edge = Rectangle {
+            x: bounds.x + bounds.width * 0.25,
+            y: bounds.y - 0.5,
+            width: bounds.width * 0.5,
+            height: 1.0,
+        };
+        assert!(
+            render.contains(edge, border),
+            "the {what} pane's border is not #{:02x}{:02x}{:02x}: found {:?}{}",
+            border[0],
+            border[1],
+            border[2],
+            render.colors(edge),
+            render.sketch(),
+        );
+    }
+}
+
+/// A floating layer is drawn over the tiled one, at its own place.
+#[test]
+fn a_floating_layer_draws_over_the_tiled_panes() {
+    let mut view = captured();
+    view.windows[0].zoomed_block_id = None;
+    view.windows[0].tiled_zoomed_block_id = None;
+
+    let render = painted(
+        view.clone(),
+        &[
+            (LEFT, RED),
+            (RIGHT_TOP, GREEN),
+            (RIGHT_BOTTOM, BLUE),
+            (FLOATING, YELLOW),
+        ],
+    )
+    .render("floating");
+
+    let floating = bounds_of(&view, FLOATING);
+    assert_filled(&render, middle(floating), YELLOW, "the floating pane");
+
+    // The tiled pane it sits on is still itself everywhere else. The floating
+    // layer covers the window from 0.2 to 0.7 across and 0.2 to 0.6 down, so
+    // the bottom-left corner of the left pane is clear of it.
+    let left = bounds_of(&view, LEFT);
+    let corner = Rectangle {
+        x: left.x + 8.0,
+        y: left.y + left.height * 0.8,
+        width: left.width * 0.1,
+        height: left.height * 0.1,
+    };
+    assert_filled(&render, corner, RED, "the tiled pane beside the floating one");
+}
+
+/// A zoomed block fills the window, hiding the panes it was split with.
+#[test]
+fn a_zoomed_block_fills_the_window() {
+    // The captured view zooms the left block in the tiled layer.
+    let view = captured();
+    let zoomed = view.windows[0]
+        .tiled_zoomed_block_id
+        .clone()
+        .expect("a tiled zoom");
+    assert_eq!(zoomed, LEFT);
+
+    let render = painted(view.clone(), &[(LEFT, RED), (FLOATING, YELLOW)]).render("zoom");
+
+    // Without the zoom this corner belongs to the bottom-right pane.
+    let canvas = snapshot::canvas_bounds(WINDOW);
+    let corner = Rectangle {
+        x: canvas.x + canvas.width * 0.8,
+        y: canvas.y + canvas.height * 0.8,
+        width: canvas.width * 0.1,
+        height: canvas.height * 0.1,
+    };
+    assert_filled(&render, corner, RED, "the zoomed block");
+}
+
+/// Clicking a pane asks the server to focus it. The canvas has no widget per
+/// pane, so this is the only test that the click arithmetic matches the
+/// drawing.
+#[test]
+fn clicking_a_pane_focuses_it() {
+    let view = three_panes();
+    let scene = painted(
+        view.clone(),
+        &[(LEFT, RED), (RIGHT_TOP, GREEN), (RIGHT_BOTTOM, BLUE)],
+    );
+
+    let target = bounds_of(&view, RIGHT_BOTTOM);
+    let (render, messages, ()) = scene.act("click", |ui| {
+        ui.point_at(Point::new(
+            target.x + target.width / 2.0,
+            target.y + target.height / 2.0,
+        ));
+        let _ = ui.simulate(iced_test::simulator::click());
+    });
+
+    let focused: Vec<String> = messages
+        .iter()
+        .filter_map(|message| match message {
+            Message::FocusBlock(block_id) => Some(block_id.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        focused,
+        vec![RIGHT_BOTTOM.to_owned()],
+        "clicking the bottom-right pane should focus it{}",
+        render.sketch()
+    );
+}
+
+/// Before anything is connected the UI says so, in the tab strip and on the
+/// canvas. An empty window used to be indistinguishable from a broken client.
+#[test]
+fn the_status_is_shown_while_nothing_is_attached() {
+    let scene = Scene::new().resized(WINDOW);
+    let (render, _, found) = scene.act("status", |ui| ui.find("connecting…").is_ok());
+    assert!(found, "the tab strip should carry the status");
+
+    // And the canvas draws it too, at its top-left corner.
+    let canvas = snapshot::canvas_bounds(WINDOW);
+    let corner = Rectangle {
+        x: canvas.x,
+        y: canvas.y,
+        width: 200.0,
+        height: 30.0,
+    };
+    let background = chicxulub::terminal::Palette::default().background;
+    assert!(
+        render.ink(corner, background) > 0.0,
+        "the canvas should show the status too{}",
+        render.sketch()
+    );
+}
+
+/// A client that shows one of several sessions has to name the one it picked,
+/// even when that session has no windows at all.
+#[test]
+fn the_session_strip_names_every_session() {
+    let mut view = captured();
+    view.windows.clear();
+    view.active_window_id = None;
+
+    let scene = Scene::new()
+        .sessions(
+            &[
+                ("session:01a24884-9214-7963-aaaa-000000000001", "work"),
+                ("session:01a24884-9214-7963-aaaa-000000000002", ""),
+            ],
+            "session:01a24884-9214-7963-aaaa-000000000001",
+        )
+        .resized(WINDOW)
+        .view(view);
+
+    let (_, _, (labelled, bare)) = scene.act("sessions", |ui| {
+        (
+            ui.find("work").is_ok(),
+            // A session without a label shows a short form of its ID.
+            ui.find("session 01a24884").is_ok(),
+        )
+    });
+    assert!(labelled, "the labelled session should be named");
+    assert!(bare, "an unlabelled session should still be named");
+}
