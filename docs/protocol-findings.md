@@ -188,6 +188,13 @@ Every field is optional: `block.event` with an empty `payload` succeeds, and the
 fields it doesn't know. So validation catches a bad *value* but never a missing or misspelled field
 — a typo in `delta_y` is silently a no-op, which is worth a client-side check.
 
+**Confirmed on a real program.** The client writes these payloads as Rust types
+(`proto::ClientBlockEvent`), so each field name exists once and the compiler checks it, and
+`tests/input.rs` drives a `wheel` at a program that turned on SGR mouse reporting and finds
+`ESC [ < 64 ; 1 ; 1 M` on its screen. `delta_y` negative is a wheel turn *up*, as the table says.
+Worth knowing for that test: `com.superlogical.terminal.modes` reports each mode as `set`, not
+`enabled`, and the reply also carries `screen`, which is `alternate` or `primary`.
+
 ## Open question 4 — the full event list
 
 **Settled.** 30 events, all described in the reference's Event Reference.
@@ -267,33 +274,72 @@ one.
 
 1. **The terminal core needs a pre-parser in front of rio-vt.** It splits the stream into the
    leading Ghostty snapshot, the Rex APC messages, and the VT bytes rio-vt should see. Implemented
-   in `src/stream.rs`. Plan: discard the snapshot, seed the grid from
-   `com.superlogical.terminal.format` with `format: "vt"` and the `extra_*` flags, then apply VT
-   bytes from the boundary on. This promotes the design doc's fallback ("if the stream does not
-   start with the current screen, seed from `format`") to the primary path, and makes the resync
-   action and the first attach the same code.
+   in `src/stream.rs`. The snapshot is discarded and the grid seeded from
+   `com.superlogical.terminal.format` with `format: "vt"` and the `extra_*` flags instead. This
+   promotes the design doc's fallback ("if the stream does not start with the current screen, seed
+   from `format`") to the primary path, and makes the resync action and the first attach the same
+   code. It also leaves a seam — two reads of one terminal, with output flowing between them —
+   which is why the stream is opened *before* the screen is read; see the learnings log.
 2. **`resize` and `theme` arrive on the stream, not only as methods.** The client learns a block's
    authoritative size and colours from the APC messages, which is how it follows a block it does not
    own. Don't wait for a `theme`: it is absent when every colour is built in.
 3. **Reconnect is cheaper than the doc assumed.** A dropped data connection resumes byte-exactly
    with a RESUME, needing no new ticket and no control connection, so a stream survives a control
    reconnect independently. The doc's "automatic resync after a stream reconnect" is only needed
-   after a *refused* resume.
+   after a *refused* resume. Both paths are in `src/backend.rs`; `tests/reconnect.rs` takes the
+   server away under a running client and checks it comes back.
 4. **Ordered methods are a server-side list.** The doc has the control task serialise input through
    one queue; the server already runs a named set of methods one at a time in arrival order and
    everything else concurrently. `block.event` and `client.key` are in that set, and `block.method`
    is not — matching the doc's note that a block method needing to follow earlier keys should go
    through `client.action`.
 
+## Key spellings, for `client.keymap`
+
+Not documented beyond examples, and recovered by probing a live server: a key the server can read
+comes back **normalised**, and one it can't is kept **exactly as written**, so spelling candidates
+in capitals and looking at what changed recovers the grammar.
+
+A binding's key is zero or more modifiers and then one key, joined with `+`:
+
+| Part | What the server reads | Canonical form |
+| --- | --- | --- |
+| Modifiers | `ctrl` (`control`), `alt` (`opt`, `option`), `shift`, `cmd` (`command`, `super`, `meta`, `win`) | `ctrl+alt+shift+cmd`, in that order |
+| A character | Any single character, including punctuation: `d`, `1`, `,`, `[`, `=`, `+` | itself, lower-cased; `plus` → `+`, `bracketleft` → `[` |
+| A named key | `esc`(`ape`), `enter`, `tab`, `space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup` (`page_up`), `pagedown`, `up`, `down`, `left`, `right`, `f1`–`f25` | the short form: `esc`, `pageup` |
+| A physical key | `[KeyD]`, `[Digit1]`, `[ArrowUp]` — the W3C `KeyboardEvent.code` in brackets | unchanged |
+
+**Not readable:** `capslock`, `pause`, `menu`, `printscreen`, every numpad name (`numpad_0`, `kp0`),
+the media and browser keys, and word forms such as `minus`, `semicolon`, `return`, `del`, `pgup`.
+Name those as physical keys — `[CapsLock]`, `[Numpad0]` — or not at all.
+
+Bindings match the **unshifted** key, so plus on a US layout is `ctrl+shift+=`, never `ctrl++`.
+`A` normalises to `a`, which is a *different* binding from `shift+a`. A sequence is one element per
+key: `ctrl+b>c` in the configuration file comes back as `["ctrl+b", "c"]`.
+
+A key bound to a Lua function has no name, and comes back as a binding for `client.key.forward`:
+the way to perform it is to send the key to `client.key`, with the earlier keys of a sequence in
+`prefix`.
+
+## Prompts, confirmed end to end
+
+A `rex.ui.input` or `rex.ui.pick` in a configuration file action reaches a client of kind `app` as
+`client_prompt_requested`, with `event_scope: "session"` — it is addressed to the client, not
+scoped to a session. `client.reply` with `{"text": …}`, `{"ids": […]}` or `{"cancelled": true}`
+ends it, and the action carries on with the answer. A kind the client doesn't know should be
+refused at once with `error.code: "not_supported"`, so the action hears why instead of waiting out
+its timeout. Covered by `tests/keymap.rs`.
+
 ## Still to verify
 
-- [ ] Whether the server honours `XDG_CONFIG_HOME` for `init.lua`, so tests can load their own key
-      bindings and resume rules. (The spike's isolated server sets it, but nothing has loaded a
-      config through it yet.)
+- [x] ~~Whether the server honours `XDG_CONFIG_HOME` for `init.lua`~~ — **it does**. The server
+      reports the path it used in `client.keymap`'s `config.path`, and an `init.lua` written there
+      before `server start` is loaded; `server.config_reload` picks up a later one.
 - [ ] How the server compares peer credentials, which decides the container tier's UID mapping.
       `server.status` reports `admission: peer_credentials` and `you: uid 1000 over unix`.
-- [ ] The Ghostty snapshot's internal framing, if the client ever needs to read it rather than
-      discard it.
+- [ ] The Ghostty snapshot's internal framing. It is what would close the seam between the screen
+      read from `format` and the stream's own first bytes; see the learnings log for why that seam
+      cannot be closed without it.
 
 ## The Rex integration table checks out
 

@@ -266,3 +266,122 @@ fn ctrl_keys_arrive_as_control_bytes() {
         }
     });
 }
+
+/// The wheel over a program that asked for mouse reporting.
+///
+/// Scrollback is the client's own business, but a program holding the
+/// alternate screen has none to show, so the wheel goes to it instead — as a
+/// `wheel` block event, which the server turns into whatever the program
+/// asked for. `block.event` ignores a field it doesn't know, so a payload
+/// written by hand fails silently; this is what says the one we send is read.
+#[test]
+#[ignore = "needs a rex binary; run with --ignored"]
+fn the_wheel_reaches_a_program_that_asked_for_the_mouse() {
+    let Some(server) = TestServer::start() else {
+        panic!("no rex binary: set $REX_BIN or put rex on PATH");
+    };
+
+    // `cat -v` shows what arrives as printable text. The program turns on the
+    // alternate screen, SGR mouse reporting, and wheel events, the way an
+    // editor or a pager would.
+    let created = server.rex(&[
+        "new",
+        "wheel",
+        "--json",
+        "--",
+        "sh",
+        "-c",
+        "printf '\\033[?1049h\\033[?1000h\\033[?1006h'; exec cat -v",
+    ]);
+    let created: Value = serde_json::from_str(&created).expect("parsing session.create");
+    let block_id = created["initial_windows"][0]["block_ids"][0]
+        .as_str()
+        .expect("the new block")
+        .to_owned();
+
+    let runtime = tokio::runtime::Runtime::new().expect("a tokio runtime");
+    runtime.block_on(async {
+        let transport = UnixTransport::new(&server.endpoint).expect("the endpoint");
+        let connection = ControlConnection::open(
+            &transport,
+            ClientInfo::app("chicxulub-wheel", env!("CARGO_PKG_VERSION")),
+            None,
+        )
+        .await
+        .expect("control connection");
+        let (control, _events) = connection.spawn();
+
+        let bootstrap = control
+            .call("session.bootstrap", json!({ "event_scope": "session" }))
+            .await
+            .expect("session.bootstrap")
+            .payload;
+        let session_id = bootstrap["selected_session"]["session"]["session_id"]
+            .as_str()
+            .expect("the selected session")
+            .to_owned();
+
+        // Wait for the program to turn mouse reporting on, or the wheel has
+        // nowhere to go.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let modes = control
+                .call_block(
+                    "com.superlogical.terminal.modes",
+                    &session_id,
+                    &block_id,
+                    json!({}),
+                )
+                .await
+                .expect("terminal.modes")
+                .payload;
+            let on = modes["modes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|mode| mode["number"] == json!(1000) && mode["set"] == json!(true));
+            if on {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the program never turned mouse reporting on: {modes}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        // One notch back, in lines, exactly as the UI sends it.
+        let wheel = chicxulub::proto::ClientBlockEvent::Wheel(chicxulub::proto::Wheel {
+            delta_x: 0.0,
+            delta_y: -1.0,
+            delta_mode: chicxulub::proto::DeltaMode::Line,
+        });
+        control
+            .call(
+                "block.event",
+                json!({
+                    "session_id": session_id,
+                    "block_id": block_id,
+                    "event": wheel,
+                }),
+            )
+            .await
+            .expect("block.event wheel");
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = screen_text(&control, &session_id, &block_id).await;
+            // SGR mouse: ESC [ < 64 ; col ; row M for a wheel turn up. `cat
+            // -v` prints the escape as `^[`.
+            if text.contains("^[[<64;") {
+                println!("the wheel arrived as an SGR mouse report: {}", text.trim());
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the wheel never reached the program:\n{text}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    });
+}

@@ -19,6 +19,111 @@ repeat them.
 
 ---
 
+## 2026-12-06 — `Frame::with_clip` clips nothing, and only a widget can
+
+**What we found.** Smooth scrolling moves a grid by a fraction of a row, which cuts the row above
+the view and the row at the bottom against the pane's edges, so something has to clip. Two earlier
+entries worked out that `Frame::with_clip` sets a clip region without translating into it, and then
+that meshes drawn inside one never reach the screen. The whole truth is worse: **`with_clip` cannot
+clip at all** in iced 0.14. In `iced_tiny_skia` the paste that ends it copies the drafted frame's
+primitives and text into the parent and **throws its clip bounds away**; in `iced_wgpu` the clip
+survives only as a property of the *meshes*, in untranslated coordinates, and the text carries none.
+Measured, not inferred: a lead row drawn at `y = -5` inside a clip at the pane's own rectangle
+landed five pixels above the pane, in the pane above it.
+
+What does clip is the renderer's own `with_layer`, which is how a `scrollable` keeps its content
+inside itself — and it clips text as well as meshes, because the layer's bounds apply to everything
+drawn in it. A `Canvas` never calls it: its `draw` only translates.
+
+**Why it matters.** It is the difference between smooth scrolling being possible and not. Without a
+clip the only options are to overdraw into the neighbouring pane or to drop the cut rows' glyphs,
+and both are visible every time you touch the wheel.
+
+**What changed.** The pane area is a `Widget` of its own now (`src/panes.rs`), not a `Canvas`: its
+`draw` wraps each pane in `with_layer` and draws the grid into a `Frame` of that pane's size. That
+is what the design doc asked for all along ("a custom iced widget … draws the visible rows"), and it
+makes the clip real. `tests/snapshots.rs` has the test that would have caught every version of this:
+a pane scrolled by two and a half rows, and the band just above it asserted to be the colour of the
+pane above, undisturbed.
+
+**Also: a layer's quads are painted before its geometry.** The pane borders were `fill_quad`s drawn
+after the content and vanished anyway, because a renderer paints a layer's quads first and the
+pane's own background then covered them. They are four rectangles in the frame now, drawn last.
+
+## 2026-12-06 — Seeding from `format` leaves a seam, and the order decides which way it fails
+
+**What we found.** A test that printed one line and then slept attached to a permanently blank
+screen, about half the time. The cause is the gap between the two reads a client has to make: a
+`rex.data.terminal.v1` stream opens with a snapshot in Ghostty's format, which rio-vt cannot read,
+so the screen comes from `com.superlogical.terminal.format` instead — and those are two separate
+reads of the same terminal with output flowing between them.
+
+Reading the screen *first* and then opening the stream loses everything printed in between: it is in
+the snapshot that gets discarded and nowhere else, and the screen stays wrong until something
+redraws it. That is what the blank screen was.
+
+Opening the stream first doesn't settle it either. The server answers the call and forwards the
+terminal's output independently, so output in that window may be in the screen already, or not, or
+both. There is no order that is exactly right without parsing Ghostty's snapshot.
+
+**Why it matters.** It is silent, it is a race, and when it bites the screen is wrong for as long as
+the program stays quiet — which for a program that prints once and waits is forever.
+
+**What changed.** `attach_stream` in `src/backend.rs` opens the stream first and reads the screen
+after, keeping whatever the stream sends meanwhile and applying it **on top of** the screen: a line
+printed twice is a better failure than a line that never appears at all. What the stream says about
+the terminal rather than its output — a `resize`, a `theme` — is kept and applied too, since the
+screen's escape sequences don't carry it. Same code on first attach and on a stream that had to
+start over.
+
+## 2026-12-06 — The keymap's spellings are the server's, and a probe is how you learn them
+
+**What we found.** `client.keymap` returns bindings "in their standard spelling", and nothing
+documents what that spelling is beyond a handful of examples. Sending a layer of candidate keys and
+reading back what came out recovers the whole grammar, because **a key the server can read comes
+back normalised and one it can't is kept exactly as written**. So spelling every candidate in
+capitals and looking at what changed is the whole experiment.
+
+The result: modifiers are `ctrl`, `alt`, `shift`, `cmd`, in that order, and `cmd` is what the Super
+key is called whatever the platform calls it (`super`, `win`, `meta`, `command` are all accepted and
+all come back as `cmd`). The key itself is a single character, one of a short list of names — `esc`,
+`enter`, `tab`, `space`, `backspace`, `delete`, `insert`, `home`, `end`, `pageup`, `pagedown`, `up`,
+`down`, `left`, `right`, `f1`–`f25` — or a physical key as `[KeyD]`, the W3C code in brackets.
+`escape` and `page_up` are accepted and normalise to `esc` and `pageup`. `capslock`, `numpad_0`,
+`pause` and the media keys are **not** readable at all, so a binding for one has to name it as
+`[CapsLock]`. Bindings match the *unshifted* key, so plus is `ctrl+shift+=`, not `ctrl++`.
+
+**Why it matters.** A client that parses these wrong doesn't fail loudly: the binding just never
+fires, and the key goes to the terminal as if nothing were bound. And the client has to write them
+as well as read them, because its own defaults go to the server as a layer.
+
+**What changed.** `src/keymap.rs` parses only the canonical forms and treats everything else as
+unreadable, which means it matches nothing and the key reaches the program — the safe way to be
+wrong. The default layer in `src/actions.rs` is written in those forms, and `tests/keymap.rs` holds
+the resolved keymap from a live server against this client's own matcher, so a spelling that stops
+round-tripping fails a test rather than a keystroke.
+
+**Also, two things settled.** The server **does** honour `XDG_CONFIG_HOME` for `init.lua` — one of
+the open questions in [protocol-findings.md](./protocol-findings.md) — so a test can load its own
+actions and bindings. And a key bound to a Lua *function* really does come back as a binding for
+`client.key.forward`, exactly as documented, which is the one action name a client must understand
+but not perform.
+
+## 2026-12-06 — A terminal's modes report `set`, not `enabled`
+
+**What we found.** `com.superlogical.terminal.modes` lists each mode as
+`{name, number, set, default?, ansi?}`. A test that waited for `"enabled": true` waited forever
+while the mode had been on the whole time.
+
+**Why it matters.** Only that the field name is worth writing down; it is the kind of thing that
+costs a confused ten minutes. The same reply also carries `screen`, which is `alternate` or
+`primary` — a second way to ask what the alternate-screen flag in our own grid already says.
+
+**What changed.** Nothing in the client. `tests/input.rs` now drives a wheel event at a program that
+asked for SGR mouse reporting and finds `ESC [ < 64 ; 1 ; 1 M` on its screen, which is the
+end-to-end proof that the `wheel` payload's field names are right — the findings doc warned that a
+misspelled field there is a silent no-op.
+
 ## 2026-12-05 — `title` and `pwd` are what a program said, not what is true
 
 **What we found.** Every tab opened as "Window bbe473c4". The client was right and the design doc's
