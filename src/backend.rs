@@ -120,18 +120,17 @@ async fn serve(endpoint: String, output: &mut Output) -> Result<()> {
         .await?
         .payload;
 
-    let view: SessionView = serde_json::from_value(
-        bootstrap
-            .get("selected_session")
-            .and_then(|selected| selected.get("view"))
-            .cloned()
-            .ok_or_else(|| {
-                anyhow!(
-                    "the server has no session to show. Create one with `rex new`."
-                )
-            })?,
-    )
-    .context("reading the session's view")?;
+    let view = match bootstrap
+        .get("selected_session")
+        .and_then(|selected| selected.get("view"))
+    {
+        Some(view) if !view.is_null() => {
+            serde_json::from_value(view.clone()).context("reading the session's view")?
+        }
+        // A server with no sessions yet: make one, so the client opens to a
+        // terminal rather than to an error.
+        _ => create_session(&control).await?,
+    };
 
     let (command_tx, mut commands) = mpsc::unbounded_channel::<Command>();
     output
@@ -166,6 +165,44 @@ async fn serve(endpoint: String, output: &mut Output) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Creates a session holding one shell, and attaches to it.
+///
+/// `session.bootstrap` counts as `session.attach_all`, which isn't enough to
+/// open data connections, so the new session is attached properly.
+async fn create_session(control: &ControlClient) -> Result<SessionView> {
+    let created = control
+        .call(
+            "session.create",
+            json!({
+                "initial_windows": [{
+                    "layout": { "block": { "flavor": "com.superlogical.terminal.shell" } }
+                }]
+            }),
+        )
+        .await
+        .context("creating a session")?
+        .payload;
+
+    let session_id = created
+        .get("session_id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("session.create returned no session_id"))?;
+
+    let attached = control
+        .call("session.attach", json!({ "session_id": session_id }))
+        .await
+        .context("attaching to the new session")?
+        .payload;
+
+    serde_json::from_value(
+        attached
+            .get("view")
+            .cloned()
+            .ok_or_else(|| anyhow!("session.attach returned no view"))?,
+    )
+    .context("reading the new session's view")
 }
 
 /// The tickets `session.bootstrap` issued, by block.

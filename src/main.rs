@@ -1,13 +1,14 @@
 //! Milestone 1, the protocol spike: bootstrap a connection, list the server's
 //! sessions, open one terminal's data stream, and dump what comes out of it.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use chicxulub::control::ControlConnection;
 use chicxulub::data::DataConnection;
 use chicxulub::proto::{self, ClientInfo};
 use chicxulub::stream::{TerminalItem, TerminalStream};
 use chicxulub::transport::{Transport, UnixTransport};
 use chicxulub::http;
+use chicxulub::launch;
 use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -18,9 +19,14 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[command(name = "chicxulub", about = "A desktop Rex client, and its protocol spike")]
 struct Cli {
     /// The server to connect to, such as unix:///run/user/1000/rex/server.sock.
-    /// Defaults to $REX_SERVER.
+    /// Defaults to $REX_SERVER, or the local server.
     #[arg(short = 'S', long, global = true)]
     server: Option<String>,
+
+    /// Don't start a local server if none is running. Equivalent to
+    /// REX_AUTOSTART=0, which the rex CLI uses for the same thing.
+    #[arg(long, global = true)]
+    no_autostart: bool,
 
     #[command(subcommand)]
     command: Command,
@@ -57,15 +63,13 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    let endpoint = cli
-        .server
-        .or_else(|| std::env::var("REX_SERVER").ok())
-        .ok_or_else(|| {
-            anyhow!(
-                "no server given: pass -S unix:///path/to/rex.sock, or set $REX_SERVER.\n\
-                 `rex server status` prints the address on its `endpoint` line."
-            )
-        })?;
+    // Starting with nothing running at all should work: find the local server
+    // and start it if it isn't listening.
+    let launch = launch::ensure_server(cli.server, !cli.no_autostart)?;
+    if launch.started {
+        eprintln!("chicxulub: started a rex server at {}", launch.endpoint);
+    }
+    let endpoint = launch.endpoint;
 
     if let Command::Run = cli.command {
         return chicxulub::ui::run(endpoint).map_err(Into::into);

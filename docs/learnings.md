@@ -19,6 +19,25 @@ repeat them.
 
 ---
 
+## 2026-12-05 — Starting a server is a CLI call, not something to reimplement
+
+**What we found.** `rex server start` is idempotent, returns only once the server is accepting
+connections, and with `--json` prints the endpoint it is listening on. It also knows where a
+personal server's socket belongs, which depends on `REX_RUNTIME_DIR` and the account.
+
+**Why it matters.** A desktop client should open to a terminal rather than to an error, which means
+it has to cope with no server and no sessions. Working out the socket path ourselves would
+duplicate logic that changes with the server's own conventions, and racing to create the socket
+would be worse.
+
+**What changed.** `src/launch.rs` probes the socket first — a plain `UnixStream::connect`, cheaper
+than spawning anything — and only shells out to `rex server start --json` when nothing answers. It
+honours `REX_AUTOSTART=0` the way the rest of the ecosystem does, and refuses to autostart a
+non-local endpoint, since a Tailscale or SSH host is someone else's machine. The empty-server half
+is in the backend: when `session.bootstrap` returns no `selected_session`, it calls
+`session.create` with one shell and then `session.attach`, because bootstrap's `attach_all` is not
+enough to open a data connection.
+
 ## 2026-12-05 — iced's `with_clip` clips without translating
 
 **What we found.** Every pane but the top-left one drew blank. `Frame::with_clip(region, …)` sets
