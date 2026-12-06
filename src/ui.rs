@@ -2,12 +2,14 @@
 
 use crate::backend::{self, Command, Shared};
 use crate::blockinfo::{BlockInfo, State};
-use crate::keymap::{self, KeyAction};
+use crate::actions::{Action, Scroll};
+use crate::keymap::{self, Dispatch, Dispatcher, KeyAction, Pressed};
 use crate::panes::{Panes, color, state_color};
+use crate::prompt::{Answer, Kind, Prompt};
 use crate::proto::DeltaMode;
 use crate::session::{SessionSummary, SessionView};
 use crate::terminal::Screen;
-use iced::keyboard::key::Physical;
+use iced::keyboard::key::{Named, Physical};
 use iced::keyboard::{Key, Modifiers};
 use iced::mouse::ScrollDelta;
 use iced::widget::{button, column, row, scrollable, text};
@@ -29,6 +31,8 @@ pub const TAB_BAR_HEIGHT: f32 = 32.0;
 pub const SESSION_BAR_HEIGHT: f32 = 28.0;
 /// The top of the pane area, below both strips.
 pub const PANES_TOP: f32 = SESSION_BAR_HEIGHT + TAB_BAR_HEIGHT;
+/// The text field of an open prompt, so it can be given the keyboard.
+const PROMPT_FIELD: &str = "prompt";
 
 pub fn run(endpoint: String) -> iced::Result {
     iced::application(move || App::new(endpoint.clone()), App::update, App::view)
@@ -71,6 +75,14 @@ pub struct App {
     /// pixels, from 0 up to one cell. The whole-line part of the scroll lives
     /// in the block's own grid, which is what pins it as output arrives.
     scroll: HashMap<String, f32>,
+    /// What each key does, and the sequence being typed. The keymap is the
+    /// server's, built from this client's own actions and defaults, the
+    /// configuration file, and the person's own shortcuts.
+    keys: Dispatcher,
+    /// The question a Lua action asked this client to put, and the answer so
+    /// far. Only one at a time: the server asks another app when this one is
+    /// busy.
+    prompt: Option<Asking>,
     /// The area the panes are drawn in, in pixels.
     canvas: Size,
     /// The last size reported per block, so we don't repeat ourselves.
@@ -105,6 +117,22 @@ pub enum Message {
     FocusWindow(String),
     SelectSession(String),
     Pasted(Option<String>),
+    /// The text of the prompt being shown changed.
+    PromptTyped(String),
+    /// An item of a `pick` prompt was chosen, or un-chosen.
+    PromptPicked(String),
+    /// The prompt was answered, or closed without an answer.
+    PromptAnswered(Answer),
+}
+
+/// A question being put to the person, and the answer so far.
+#[derive(Debug, Clone)]
+struct Asking {
+    prompt: Arc<Prompt>,
+    /// What has been typed, which starts as the prompt's own `value`.
+    typed: String,
+    /// The items chosen so far, for a `pick`.
+    picked: Vec<String>,
 }
 
 impl App {
@@ -120,6 +148,8 @@ impl App {
             status: "connecting…".to_owned(),
             connected: false,
             scroll: HashMap::new(),
+            keys: Dispatcher::default(),
+            prompt: None,
             canvas: Size::new(0.0, 0.0),
             reported: HashMap::new(),
         }
@@ -223,27 +253,51 @@ impl App {
             }
 
             Message::KeyPressed { physical, key, modifiers, text, repeat } => {
-                // Ctrl+Shift+V pastes, and never reaches the program.
-                if modifiers.control()
-                    && modifiers.shift()
-                    && physical == Physical::Code(iced::keyboard::key::Code::KeyV)
-                {
-                    return iced::clipboard::read().map(Message::Pasted);
+                // A prompt takes the keyboard while it is open: the question
+                // is what the keys are for.
+                if self.prompt.is_some() {
+                    return self.prompt_key(&key);
                 }
-                // Typing belongs on the live screen: a key sent while
-                // scrolled back answers a prompt you cannot see.
-                if let Some(block_id) = self.focused_block().map(str::to_owned) {
-                    self.scroll_to_bottom(&block_id);
+
+                let pressed = Pressed::new(physical, &key, modifiers);
+                match self.keys.dispatch(&pressed) {
+                    // Nothing is bound: the key is the program's.
+                    Dispatch::Send { prefix } => {
+                        // Typing belongs on the live screen: a key sent while
+                        // scrolled back answers a prompt you cannot see.
+                        if let Some(block_id) = self.focused_block().map(str::to_owned) {
+                            self.scroll_to_bottom(&block_id);
+                        }
+                        let action =
+                            if repeat { KeyAction::Repeat } else { KeyAction::Press };
+                        let event = keymap::key_event(
+                            physical,
+                            &key,
+                            modifiers,
+                            text.as_deref(),
+                            action,
+                        );
+                        self.send(Command::Key { event, prefix });
+                    }
+                    Dispatch::Perform(action) => return self.act(action),
+                    Dispatch::Server { action, args } => {
+                        self.send(Command::ServerAction { action, args });
+                    }
+                    // The first keys of a sequence: nothing happens until it
+                    // finishes, and the keys never reach the program.
+                    Dispatch::Pending => {}
                 }
-                let action = if repeat { KeyAction::Repeat } else { KeyAction::Press };
-                let event =
-                    keymap::key_event(physical, &key, modifiers, text.as_deref(), action);
-                self.send(Command::Key(event));
             }
             Message::KeyReleased { physical, key, modifiers } => {
+                if self.prompt.is_some() {
+                    return Task::none();
+                }
+                // A release belongs to the program, whatever the press did:
+                // bindings run on the press, and a program that tracks keys
+                // needs the matching release.
                 let event =
                     keymap::key_event(physical, &key, modifiers, None, KeyAction::Release);
-                self.send(Command::Key(event));
+                self.send(Command::Key { event, prefix: Vec::new() });
             }
             Message::WindowResized(size) => {
                 self.canvas = Size::new(
@@ -262,8 +316,142 @@ impl App {
                 self.send(Command::Paste(text));
             }
             Message::Pasted(_) => {}
+
+            Message::Backend(backend::Event::Keymap(keymap)) => {
+                self.keys.set_keymap(keymap);
+            }
+            Message::Backend(backend::Event::Prompt(prompt)) => {
+                // The server asks another app when this one is already
+                // showing a question, so there should never be two; if there
+                // somehow are, the newest is the one still waiting.
+                let wants_text = prompt.kind == Kind::Input || prompt.allow_other;
+                self.prompt = Some(Asking {
+                    typed: prompt.value.clone(),
+                    picked: prompt
+                        .items
+                        .iter()
+                        .filter(|item| item.selected)
+                        .map(|item| item.id.clone())
+                        .collect(),
+                    prompt,
+                });
+                // A field nobody typed in is a question nobody can answer.
+                if wants_text {
+                    return iced::widget::operation::focus(PROMPT_FIELD);
+                }
+            }
+            Message::Backend(backend::Event::PromptEnded { call_id }) => {
+                // Someone else answered it, or it timed out. Close it without
+                // answering: a reply now would fail with `not_found`.
+                if self.prompt.as_ref().is_some_and(|open| open.prompt.call_id == call_id) {
+                    self.prompt = None;
+                }
+            }
+
+            Message::PromptTyped(text) => {
+                if let Some(open) = &mut self.prompt {
+                    open.typed = text;
+                }
+            }
+            Message::PromptPicked(id) => {
+                if let Some(open) = &mut self.prompt {
+                    if !open.prompt.multiple {
+                        // One choice ends the question.
+                        return self.answer(Answer::Ids(vec![id]));
+                    }
+                    match open.picked.iter().position(|held| *held == id) {
+                        Some(at) => {
+                            open.picked.remove(at);
+                        }
+                        None => open.picked.push(id),
+                    }
+                }
+            }
+            Message::PromptAnswered(answer) => return self.answer(answer),
         }
         Task::none()
+    }
+
+    /// Answers the open prompt and closes it.
+    fn answer(&mut self, answer: Answer) -> Task<Message> {
+        let Some(open) = self.prompt.take() else { return Task::none() };
+        self.send(Command::Reply {
+            call_id: open.prompt.call_id.clone(),
+            result: answer.result(),
+        });
+        Task::none()
+    }
+
+    /// The keys a prompt answers to itself. Everything else types into it.
+    fn prompt_key(&mut self, key: &Key) -> Task<Message> {
+        let Some(open) = &self.prompt else { return Task::none() };
+        match key {
+            Key::Named(Named::Escape) => self.answer(Answer::Cancelled),
+            Key::Named(Named::Enter) => {
+                let answer = match (open.prompt.kind, open.prompt.multiple) {
+                    (Kind::Pick, true) => Answer::Ids(open.picked.clone()),
+                    // A pick that takes typed text answers with it when
+                    // nothing is chosen; otherwise the first choice stands.
+                    (Kind::Pick, false) if open.prompt.allow_other => {
+                        Answer::Text(open.typed.clone())
+                    }
+                    (Kind::Pick, false) => match open.picked.first() {
+                        Some(id) => Answer::Ids(vec![id.clone()]),
+                        None => Answer::Cancelled,
+                    },
+                    _ => Answer::Text(open.typed.clone()),
+                };
+                self.answer(answer)
+            }
+            _ => Task::none(),
+        }
+    }
+
+    /// Performs one of this client's own actions.
+    ///
+    /// Scrolling and pasting stay here: a block's view of its scrollback is
+    /// this client's own and never reaches the server, and the clipboard is
+    /// something only the client can read. Everything else is a session
+    /// method, which the backend sends in order with the keys around it.
+    fn act(&mut self, action: Action) -> Task<Message> {
+        let Some(block_id) = self.focused_block().map(str::to_owned) else {
+            return Task::none();
+        };
+        match action {
+            Action::Paste => return iced::clipboard::read().map(Message::Pasted),
+            Action::Scroll(scroll) => self.scroll(&block_id, scroll),
+            // Not ours: the backend turns it into session methods.
+            other => self.send(Command::Act(other)),
+        }
+        Task::none()
+    }
+
+    /// Moves a block's view of its scrollback.
+    fn scroll(&mut self, block_id: &str, scroll: Scroll) {
+        let (_, cell_h) = cell_size();
+        let rows = self
+            .blocks
+            .get(block_id)
+            .map(|block| block.screen.rows.max(1))
+            .unwrap_or(1) as f32;
+
+        match scroll {
+            // Negative counts go back through the scrollback, which is the
+            // direction `scroll_by` calls positive.
+            Scroll::Lines(count) => self.scroll_by(block_id, -count * cell_h),
+            Scroll::Pages(count) => self.scroll_by(block_id, -count * rows * cell_h),
+            Scroll::Top => self.scroll_by(block_id, f32::MAX / 2.0),
+            Scroll::Bottom => self.scroll_to_bottom(block_id),
+            Scroll::Prompt { forward } => {
+                let Some(block) = self.blocks.get_mut(block_id) else { return };
+                let Ok(mut terminal) = block.shared.terminal.lock() else { return };
+                terminal.scroll_to_prompt(forward);
+                let screen = terminal.screen();
+                drop(terminal);
+                block.screen = screen;
+                self.scroll.remove(block_id);
+            }
+        }
     }
 
     pub fn view(&self) -> Element<'_, Message> {
@@ -327,12 +515,106 @@ impl App {
             status: &self.status,
         };
 
-        column![
+        let screen = column![
             iced::widget::container(sessions).height(Length::Fixed(SESSION_BAR_HEIGHT)),
             iced::widget::container(tabs).height(Length::Fixed(TAB_BAR_HEIGHT)),
             Element::from(panes)
-        ]
-        .into()
+        ];
+
+        // A question from a Lua action sits over the panes until it is
+        // answered: the keyboard is already its while it is open, so it had
+        // better be the thing on screen.
+        match self.prompt_view() {
+            Some(asking) => iced::widget::stack![screen, asking].into(),
+            None => screen.into(),
+        }
+    }
+
+    /// The question a Lua action asked, over the panes.
+    fn prompt_view(&self) -> Option<Element<'_, Message>> {
+        let open = self.prompt.as_ref()?;
+        let prompt = &open.prompt;
+
+        let mut card = column![].spacing(10).padding(16).max_width(520);
+        card = card.push(text(prompt.title.clone()).size(16));
+        if !prompt.action.is_empty() {
+            card = card.push(
+                text(prompt.action.clone())
+                    .size(11)
+                    .color(color(state_color(State::Idle))),
+            );
+        }
+
+        // A field for a prompt that takes text: an `input`, or a `pick` that
+        // accepts something not on its list.
+        if prompt.kind == Kind::Input || prompt.allow_other {
+            let mut field = iced::widget::text_input(&prompt.placeholder, &open.typed)
+                .on_input(Message::PromptTyped)
+                .on_submit(Message::PromptAnswered(Answer::Text(open.typed.clone())))
+                .padding(8);
+            // The field holds the keyboard, so it takes focus by itself.
+            field = field.id(PROMPT_FIELD);
+            card = card.push(field);
+        }
+
+        for item in &prompt.items {
+            let chosen = open.picked.contains(&item.id);
+            let mut row = row![].spacing(8).align_y(iced::Alignment::Center);
+            if prompt.multiple {
+                row = row.push(text(if chosen { "\u{2611}" } else { "\u{2610}" }).size(14));
+            }
+            let mut label = column![text(item.label().to_owned()).size(13)].spacing(2);
+            if !item.subtitle.is_empty() {
+                label = label.push(
+                    text(item.subtitle.clone())
+                        .size(11)
+                        .color(color(state_color(State::Idle))),
+                );
+            }
+            row = row.push(label);
+            if !item.detail.is_empty() {
+                row = row.push(iced::widget::Space::new().width(Length::Fill));
+                row = row.push(text(item.detail.clone()).size(11));
+            }
+            card = card.push(
+                button(row)
+                    .style(if chosen { button::primary } else { button::secondary })
+                    .width(Length::Fill)
+                    .on_press(Message::PromptPicked(item.id.clone())),
+            );
+        }
+
+        let answer = match (prompt.kind, prompt.multiple) {
+            (Kind::Pick, true) => Answer::Ids(open.picked.clone()),
+            (Kind::Pick, false) if prompt.allow_other => Answer::Text(open.typed.clone()),
+            (Kind::Pick, false) => match open.picked.first() {
+                Some(id) => Answer::Ids(vec![id.clone()]),
+                None => Answer::Cancelled,
+            },
+            _ => Answer::Text(open.typed.clone()),
+        };
+        card = card.push(
+            row![
+                button(text("Cancel").size(13))
+                    .style(button::secondary)
+                    .on_press(Message::PromptAnswered(Answer::Cancelled)),
+                button(text(prompt.confirm_label()).size(13))
+                    .style(button::primary)
+                    .on_press(Message::PromptAnswered(answer)),
+            ]
+            .spacing(8),
+        );
+
+        Some(
+            iced::widget::container(
+                iced::widget::container(card).style(iced::widget::container::rounded_box),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .align_x(iced::Alignment::Center)
+            .align_y(iced::Alignment::Center)
+            .into(),
+        )
     }
 
     /// A window tab: a dot for the loudest thing happening in it, then what

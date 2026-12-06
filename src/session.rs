@@ -36,7 +36,7 @@ impl Rect {
 ///
 /// `#[serde(default)]` covers a missing field but not an explicit `null`, and
 /// several of these fields are documented as either.
-fn null_as_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+pub(crate) fn null_as_empty<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: serde::Deserializer<'de>,
     T: Deserialize<'de>,

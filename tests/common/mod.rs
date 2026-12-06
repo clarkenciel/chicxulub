@@ -16,6 +16,19 @@ pub struct TestServer {
 impl TestServer {
     /// `None` when there is no `rex` binary to run.
     pub fn start() -> Option<Self> {
+        Self::start_with_config(None)
+    }
+
+    /// The same, with an `init.lua` for the server to load.
+    ///
+    /// The server reads it from `XDG_CONFIG_HOME`, which the harness points at
+    /// a temporary directory, so a test's own key bindings and actions never
+    /// touch a developer's.
+    pub fn with_config(lua: &str) -> Option<Self> {
+        Self::start_with_config(Some(lua))
+    }
+
+    fn start_with_config(lua: Option<&str>) -> Option<Self> {
         let rex = std::env::var_os("REX_BIN")
             .map(PathBuf::from)
             .or_else(|| which("rex"))?;
@@ -28,6 +41,12 @@ impl TestServer {
         let _ = std::fs::remove_dir_all(&dir);
         for part in ["run", "state", "config"] {
             std::fs::create_dir_all(dir.join(part)).expect("making the server's directories");
+        }
+
+        if let Some(lua) = lua {
+            let config = dir.join("config").join("rex");
+            std::fs::create_dir_all(&config).expect("the server's config directory");
+            std::fs::write(config.join("init.lua"), lua).expect("writing init.lua");
         }
 
         let socket = dir.join("rex.sock");

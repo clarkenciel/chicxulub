@@ -883,3 +883,163 @@ fn a_cut_row_stays_inside_its_pane() {
         render.sketch()
     );
 }
+
+// ---------------------------------------------------------------------------
+// Prompts from Lua actions
+// ---------------------------------------------------------------------------
+
+/// A question a Lua action asked is shown over the panes, and answering it
+/// closes it. It has the keyboard while it is open, so it had better be the
+/// thing on screen.
+#[test]
+fn a_prompt_is_shown_over_the_panes_and_answered() {
+    let view = three_panes();
+    let scene = painted(view, &[(LEFT, RED), (RIGHT_TOP, GREEN), (RIGHT_BOTTOM, BLUE)])
+        .prompt(snapshot::prompt_from(serde_json::json!({
+            "call_id": "1",
+            "action": "new_branch",
+            "prompt": {
+                "kind": "input",
+                "title": "New branch",
+                "placeholder": "feature/…",
+                "value": "feature/",
+                "confirm": "Create branch",
+            },
+            "timeout_ms": 300000,
+        })));
+
+    let (render, messages, found) = scene.act("prompt-input", |ui| {
+        (
+            ui.find("New branch").is_ok(),
+            ui.find("Create branch").is_ok(),
+            ui.find("new_branch").is_ok(),
+        )
+    });
+    let (title, confirm, action) = found;
+    assert!(title, "the question should be on screen");
+    assert!(confirm, "so should the control that answers it");
+    assert!(action, "and the action that asked, so it makes sense");
+    assert!(messages.is_empty(), "drawing it answers nothing");
+
+    // It covers the panes: the middle of the window is the card, not a
+    // terminal's background.
+    let middle_of_window = Rectangle {
+        x: WINDOW.width * 0.4,
+        y: WINDOW.height * 0.45,
+        width: WINDOW.width * 0.2,
+        height: WINDOW.height * 0.1,
+    };
+    for (background, what) in [(RED, "the left pane"), (GREEN, "a right pane")] {
+        assert!(
+            !render.contains(middle_of_window, background),
+            "{what} shows through the prompt{}",
+            render.sketch()
+        );
+    }
+}
+
+/// A `pick` prompt lists its items, and clicking one answers it.
+#[test]
+fn a_pick_prompt_lists_its_items_and_a_click_chooses_one() {
+    let view = three_panes();
+    let scene = painted(view, &[(LEFT, RED)]).prompt(snapshot::prompt_from(
+        serde_json::json!({
+            "call_id": "2",
+            "action": "open_project",
+            "prompt": {
+                "kind": "pick",
+                "title": "Open project",
+                "items": [
+                    {"id": "/src/rex", "title": "rex", "subtitle": "~/src/rex"},
+                    {"id": "/src/chicxulub", "title": "chicxulub"},
+                ],
+            },
+            "timeout_ms": 300000,
+        }),
+    ));
+
+    let (_, messages, _) = scene.act("prompt-pick", |ui| {
+        assert!(ui.find("Open project").is_ok(), "the question");
+        assert!(ui.find("~/src/rex").is_ok(), "an item's second line");
+        ui.click("chicxulub").expect("clicking the second item");
+    });
+
+    let answered = messages.iter().any(|message| {
+        matches!(message, Message::PromptPicked(id) if id == "/src/chicxulub")
+    });
+    assert!(answered, "clicking an item should choose it: {messages:?}");
+}
+
+/// A key the keymap binds to one of this client's actions never reaches the
+/// program, and asks the server for the action instead.
+#[test]
+fn a_bound_key_asks_for_its_action_instead_of_typing() {
+    use chicxulub::actions::{Action, Direction};
+    use chicxulub::backend::Command;
+    use iced::keyboard::Modifiers;
+    use iced::keyboard::key::Code;
+
+    let view = stacked("block:top");
+    let scene = Scene::new()
+        .resized(WINDOW)
+        .view(view.clone())
+        .block("block:top", Grid::sized(20, 5).background(DARK))
+        .block("block:bottom", Grid::sized(20, 5).background(DARK));
+    let mut wired = snapshot::Wired::new(scene);
+    wired.keymap(serde_json::json!([
+        {"keys": ["ctrl+shift+d"], "action": "pane.split.right"},
+        {"keys": ["ctrl+shift+r"], "action": "com.superlogical.terminal.reset"},
+    ]));
+
+    wired.press(Code::KeyD, "d", Modifiers::CTRL | Modifiers::SHIFT);
+    assert_eq!(
+        wired.drain(),
+        vec![Command::Act(Action::Split(Direction::Right))],
+        "a bound key should ask for its action, and type nothing"
+    );
+
+    // An action this client doesn't have goes back to the server by name.
+    wired.press(Code::KeyR, "r", Modifiers::CTRL | Modifiers::SHIFT);
+    assert_eq!(
+        wired.drain(),
+        vec![Command::ServerAction {
+            action: "com.superlogical.terminal.reset".to_owned(),
+            args: None,
+        }]
+    );
+
+    // And an unbound key is still the program's.
+    wired.press(Code::KeyA, "a", Modifiers::empty());
+    let sent = wired.drain();
+    assert!(
+        matches!(sent.as_slice(), [Command::Key { .. }]),
+        "an unbound key should go to the program: {sent:?}"
+    );
+}
+
+/// While a prompt is open the keyboard is its own: a key typed into the
+/// question must not also reach the terminal behind it.
+#[test]
+fn a_key_typed_into_a_prompt_does_not_reach_the_terminal() {
+    use iced::keyboard::Modifiers;
+    use iced::keyboard::key::Code;
+
+    let view = stacked("block:top");
+    let scene = Scene::new()
+        .resized(WINDOW)
+        .view(view)
+        .block("block:top", Grid::sized(20, 5).background(DARK))
+        .block("block:bottom", Grid::sized(20, 5).background(DARK))
+        .prompt(snapshot::prompt_from(serde_json::json!({
+            "call_id": "3",
+            "prompt": {"kind": "input", "title": "Your name"},
+            "timeout_ms": 1000,
+        })));
+    let mut wired = snapshot::Wired::new(scene);
+
+    wired.press(Code::KeyA, "a", Modifiers::empty());
+    assert!(
+        wired.drain().is_empty(),
+        "a key belongs to the question while it is open"
+    );
+}

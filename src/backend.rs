@@ -4,12 +4,14 @@
 //! The UI never talks to the server directly. It sends [`Command`]s and
 //! receives [`Event`]s, and reads each block's grid through its [`Shared`].
 
+use crate::actions::{self, Action, Direction};
 use crate::blockinfo::BlockInfo;
 use crate::control::{ControlClient, ControlConnection};
 use crate::data::{
     self, DataConnection, RejectReason, StreamEnd, StreamItem,
 };
-use crate::keymap::KeyEvent;
+use crate::keymap::{KeyEvent, Keymap};
+use crate::prompt::{self, Prompt};
 use crate::proto::{
     self, BlockEvent, ClientBlockEvent, ClientInfo, DeltaMode, EventMessage, Wheel,
 };
@@ -41,10 +43,13 @@ const RECONNECT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(5
 const RESUME_ATTEMPTS: u32 = 4;
 
 /// What the UI asks the server to do.
-#[derive(Debug, Clone)]
+///
+/// `PartialEq` so that a test can say which command a key press asked for.
+#[derive(Debug, Clone, PartialEq)]
 pub enum Command {
-    /// A key for the focused block.
-    Key(KeyEvent),
+    /// A key for the focused block, and the keys before it when it ends a
+    /// sequence.
+    Key { event: KeyEvent, prefix: Vec<String> },
     Paste(String),
     /// The wheel, for a program holding the alternate screen. Scrollback is
     /// the client's own business and never comes through here.
@@ -57,6 +62,18 @@ pub enum Command {
     SelectSession(String),
     /// Rebuild a block's grid from the server's own screen.
     Resync(String),
+    /// One of this client's own actions, bound to a key.
+    Act(Action),
+    /// An action of the server's — one from the configuration file, or a
+    /// block's — bound to a key.
+    ///
+    /// It goes through `client.action` rather than straight to the block
+    /// method it names, so that it keeps its place among the keys typed
+    /// around it: the server runs `client.key` and `client.action` one at a
+    /// time, in order, and `block.method` doesn't wait in that line.
+    ServerAction { action: String, args: Option<Value> },
+    /// Answer a prompt a Lua action asked this client to show.
+    Reply { call_id: String, result: Value },
 }
 
 /// What the backend tells the UI.
@@ -80,6 +97,14 @@ pub enum Event {
     /// Text a program copied with OSC 52. The server may be on another
     /// machine, so only the client can reach the user's clipboard.
     Clipboard(String),
+    /// What each key does, from `client.keymap`. Sent at every attach and
+    /// whenever the server's configuration file is read again.
+    Keymap(Arc<Keymap>),
+    /// A question a Lua action wants put to the person using this client.
+    Prompt(Arc<Prompt>),
+    /// A prompt that ended without this client's answer: another client
+    /// answered it, or it timed out. Close it, whatever the reason.
+    PromptEnded { call_id: String },
     /// What the connection to the server is doing.
     Status(Status),
     Failed(String),
@@ -258,11 +283,16 @@ async fn serve(
         // them saves a `data.connect` round trip each.
         tickets: bootstrap_tickets(&bootstrap),
         streams: HashMap::new(),
+        keymap_hash: String::new(),
         info: HashMap::new(),
     };
 
     state.apply_view(output).await?;
     state.send_sessions(output).await;
+    // Every reconnect reads the keymap again: a server that restarted has a
+    // new `instance_id`, and its configuration file may have changed while we
+    // were away.
+    state.send_keymap(output).await;
     let _ = output.send(Event::Status(Status::Online)).await;
 
     loop {
@@ -445,12 +475,61 @@ struct Backend {
     view: Arc<SessionView>,
     tickets: HashMap<String, String>,
     streams: HashMap<String, Stream>,
+    /// The hash of the configuration file the held keymap came from, so a
+    /// `keymap_changed` event that changes nothing can be ignored.
+    keymap_hash: String,
     /// What the server knows about each visible terminal besides its screen.
     info: HashMap<String, BlockInfo>,
 }
 
 impl Backend {
     async fn on_server_event(&mut self, event: EventMessage, output: &mut Output) -> Result<()> {
+        // The configuration file was read again, which may have changed any
+        // client's keymap. The hash says whether it changed ours.
+        if event.payload.name == "keymap_changed" {
+            let hash = event
+                .payload
+                .payload
+                .as_ref()
+                .and_then(|payload| payload.get("hash"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if hash != self.keymap_hash {
+                self.send_keymap(output).await;
+            }
+            return Ok(());
+        }
+
+        // A Lua action is asking this client to put a question to the person
+        // using it. Every app that can show it is asked, and the first answer
+        // wins.
+        if let Some(prompt) = Prompt::from_event(&event.payload) {
+            if prompt.kind == prompt::Kind::Unknown {
+                // Answering `not_supported` lets the action hear why at once,
+                // rather than wait out its timeout for an app that can show
+                // this kind of question.
+                self.refuse_prompt(&prompt.call_id, "a prompt this client can't show")
+                    .await;
+                return Ok(());
+            }
+            let _ = output.send(Event::Prompt(Arc::new(prompt))).await;
+            return Ok(());
+        }
+        if event.payload.name == "client_prompt_ended" {
+            if let Some(call_id) = event
+                .payload
+                .payload
+                .as_ref()
+                .and_then(|payload| payload.get("call_id"))
+                .and_then(Value::as_str)
+            {
+                let _ = output
+                    .send(Event::PromptEnded { call_id: call_id.to_owned() })
+                    .await;
+            }
+            return Ok(());
+        }
+
         // Events about the set of sessions, rather than about one session.
         if matches!(
             event.payload.name.as_str(),
@@ -677,6 +756,265 @@ impl Backend {
             )
             .await?
             .payload)
+    }
+
+    /// Tells the server this client can't show a prompt.
+    async fn refuse_prompt(&self, call_id: &str, why: &str) {
+        let _ = self
+            .control
+            .call(
+                "client.reply",
+                json!({
+                    "call_id": call_id,
+                    "error": { "code": "not_supported", "message": why },
+                }),
+            )
+            .await;
+    }
+
+    /// Performs one of this client's own actions.
+    ///
+    /// Everything here is a session method, which the server runs in order
+    /// with the keys around it. The scroll actions are not: they are this
+    /// client's own view of a block's scrollback and never leave it, so the UI
+    /// handles those itself.
+    async fn act(&mut self, action: Action, output: &mut Output) -> Result<()> {
+        let session_id = self.session_id.clone();
+        let window = self.view.active_window();
+        let window_id = window.map(|window| window.window_id.clone());
+        let focused = window.and_then(|window| window.focused_block_id.clone());
+
+        match action {
+            Action::Split(direction) => {
+                // `auto` is the client's call: split the long way, so panes
+                // stay as square as the window allows.
+                let direction = match direction {
+                    Direction::Auto => {
+                        if self.canvas_is_wide() { Direction::Right } else { Direction::Down }
+                    }
+                    other => other,
+                };
+                let (axis, side) = match direction {
+                    Direction::Left => ("horizontal", "before"),
+                    Direction::Right => ("horizontal", "after"),
+                    Direction::Up => ("vertical", "before"),
+                    Direction::Down | Direction::Auto => ("vertical", "after"),
+                };
+                self.control
+                    .call(
+                        "session.new_split",
+                        json!({
+                            "session_id": session_id,
+                            "anchor_id": focused,
+                            "direction": axis,
+                            "side": side,
+                            "layout": {
+                                "block": { "flavor": "com.superlogical.terminal.shell" }
+                            },
+                            "focus": true,
+                        }),
+                    )
+                    .await
+                    .map(|_| ())
+            }
+
+            // `undoable`, because a person closed it: the server then holds
+            // the block for about a minute so `client.undo_close` can bring
+            // it back.
+            Action::ClosePane => {
+                let Some(block_id) = focused else { return Ok(()) };
+                self.control
+                    .call(
+                        "block.close",
+                        json!({
+                            "session_id": session_id,
+                            "block_id": block_id,
+                            "undoable": true,
+                        }),
+                    )
+                    .await
+                    .map(|_| ())
+            }
+
+            Action::ZoomPane => self
+                .control
+                .call("session.zoom_block", json!({ "session_id": session_id }))
+                .await
+                .map(|_| ()),
+
+            Action::FocusPane(direction) => {
+                let direction = match direction {
+                    Direction::Left => "left",
+                    Direction::Right => "right",
+                    Direction::Up => "up",
+                    Direction::Down | Direction::Auto => "down",
+                };
+                self.control
+                    .call(
+                        "session.focus_direction",
+                        json!({
+                            "session_id": session_id,
+                            "direction": direction,
+                            "wrap": true,
+                        }),
+                    )
+                    .await
+                    .map(|_| ())
+            }
+
+            Action::FocusNextPane => self
+                .control
+                .call("session.focus_next_pane", json!({ "session_id": session_id }))
+                .await
+                .map(|_| ()),
+            Action::FocusPreviousPane => self
+                .control
+                .call("session.focus_previous_pane", json!({ "session_id": session_id }))
+                .await
+                .map(|_| ()),
+
+            Action::NewTab => self
+                .control
+                .call(
+                    "session.new_window",
+                    json!({
+                        "session_id": session_id,
+                        "layout": {
+                            "block": { "flavor": "com.superlogical.terminal.shell" }
+                        },
+                        "focus": true,
+                    }),
+                )
+                .await
+                .map(|_| ()),
+
+            Action::CloseTab => self
+                .control
+                .call(
+                    "session.close_window",
+                    json!({
+                        "session_id": session_id,
+                        "window_id": window_id,
+                        "undoable": true,
+                    }),
+                )
+                .await
+                .map(|_| ()),
+
+            Action::NextTab => self
+                .control
+                .call("session.focus_next_window", json!({ "session_id": session_id }))
+                .await
+                .map(|_| ()),
+            Action::PreviousTab => self
+                .control
+                .call(
+                    "session.focus_previous_window",
+                    json!({ "session_id": session_id }),
+                )
+                .await
+                .map(|_| ()),
+
+            // Tabs count from 1 the way a person does, and -1 is the last.
+            Action::GotoTab(index) => {
+                let windows = &self.view.windows;
+                let at = if index < 0 {
+                    windows.len().checked_sub(index.unsigned_abs() as usize)
+                } else {
+                    index.checked_sub(1).map(|at| at as usize)
+                };
+                let Some(window) = at.and_then(|at| windows.get(at)) else {
+                    return Ok(());
+                };
+                self.control
+                    .call(
+                        "session.focus_window",
+                        json!({
+                            "session_id": session_id,
+                            "window_id": window.window_id,
+                        }),
+                    )
+                    .await
+                    .map(|_| ())
+            }
+
+            Action::UndoClose => {
+                // What comes back may be in another session, and the answer
+                // names it, so follow it there.
+                let reply = self.control.call("client.undo_close", json!({})).await?;
+                let session = reply
+                    .payload
+                    .get("session_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                if !session.is_empty() && session != self.session_id {
+                    self.select_session(session, output).await?;
+                    self.send_sessions(output).await;
+                }
+                Ok(())
+            }
+
+            Action::Resync => {
+                let Some(block_id) = focused else { return Ok(()) };
+                self.resync(&block_id).await?;
+                let _ = output.send(Event::Redraw { block_id }).await;
+                Ok(())
+            }
+
+            // The UI's own: scrolling never leaves the client, pasting needs
+            // the system clipboard, and a key to forward is sent as a key.
+            Action::Scroll(_) | Action::Paste | Action::ForwardKey => Ok(()),
+        }
+    }
+
+    /// Whether the panes are wider than they are tall, for an `auto` split.
+    ///
+    /// The UI knows the real pixels; this only sees how many columns and rows
+    /// the focused block was last given, which is the same question in cells.
+    fn canvas_is_wide(&self) -> bool {
+        let focused = self
+            .view
+            .active_window()
+            .and_then(|window| window.focused_block_id.clone());
+        let Some(stream) = focused.and_then(|block_id| self.streams.get(&block_id)) else {
+            return true;
+        };
+        let Ok(terminal) = stream.shared.terminal.lock() else { return true };
+        let (cols, rows) = terminal.size();
+        // A cell is about twice as tall as it is wide, so a square pane has
+        // roughly twice as many columns as rows.
+        cols > rows * 2
+    }
+
+    /// Reads what each key does and tells the UI.
+    ///
+    /// The request declares the actions this client performs and the keys it
+    /// ships with; the server stacks the configuration file and the person's
+    /// own shortcuts on top and returns the resolved list. Diagnostics are
+    /// the server's way of reporting a binding to an action nothing has, or a
+    /// key it couldn't read, so they are worth saying out loud.
+    async fn send_keymap(&mut self, output: &mut Output) {
+        let reply = match self.control.call("client.keymap", actions::keymap_request()).await
+        {
+            Ok(reply) => reply.payload,
+            Err(error) => {
+                eprintln!("chicxulub: reading the keymap: {error:#}");
+                return;
+            }
+        };
+        let keymap: Keymap = match serde_json::from_value(reply) {
+            Ok(keymap) => keymap,
+            Err(error) => {
+                eprintln!("chicxulub: reading the keymap: {error}");
+                return;
+            }
+        };
+        for problem in &keymap.diagnostics {
+            let where_ = problem.source.as_deref().unwrap_or("the keymap");
+            eprintln!("chicxulub: {}: {where_}: {}", problem.severity, problem.message);
+        }
+        self.keymap_hash = keymap.config.hash.clone();
+        let _ = output.send(Event::Keymap(Arc::new(keymap))).await;
     }
 
     /// Tells the UI every session on the server, and which one it is showing.
@@ -943,13 +1281,19 @@ impl Backend {
             .and_then(|window| window.focused_block_id.clone());
 
         let result = match command {
-            Command::Key(key) => {
-                let mut payload = json!({ "session_id": self.session_id, "key": key });
+            Command::Key { event, prefix } => {
+                let mut payload = json!({ "session_id": self.session_id, "key": event });
                 // Without a block_id the server uses the session's focused
                 // block, which is what we want anyway; naming it keeps the two
                 // from disagreeing mid-change.
                 if let Some(block_id) = focused {
                     payload["block_id"] = json!(block_id);
+                }
+                // The keys typed before this one, when it ends a sequence. A
+                // key with a prefix reaches only the functions bound to that
+                // exact sequence.
+                if !prefix.is_empty() {
+                    payload["prefix"] = json!(prefix);
                 }
                 self.control.call("client.key", payload).await.map(|_| ())
             }
@@ -991,6 +1335,58 @@ impl Backend {
                 }
                 result
             }
+
+            Command::Act(action) => self.act(action, output).await,
+
+            Command::ServerAction { action, args } => {
+                let mut payload = json!({
+                    "action": action,
+                    "origin": "key",
+                    "session_id": self.session_id,
+                });
+                if let Some(args) = args {
+                    payload["args"] = args;
+                }
+                match self.control.call("client.action", payload).await {
+                    Ok(reply) => {
+                        // The action may have asked this client to perform
+                        // actions of its own, with `rex.client.queue`.
+                        let queued: Vec<(String, Option<Value>)> = reply
+                            .payload
+                            .get("client_actions")
+                            .and_then(Value::as_array)
+                            .map(|queued| {
+                                queued
+                                    .iter()
+                                    .filter_map(|one| {
+                                        Some((
+                                            one.get("action")?.as_str()?.to_owned(),
+                                            one.get("args").cloned(),
+                                        ))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        for (name, args) in queued {
+                            // A name we don't know is ignored, as the
+                            // reference says to.
+                            if let Some(action) = Action::parse(&name, args.as_ref())
+                                && let Err(error) = self.act(action, output).await
+                            {
+                                eprintln!("chicxulub: {name}: {error:#}");
+                            }
+                        }
+                        Ok(())
+                    }
+                    Err(error) => Err(error),
+                }
+            }
+
+            Command::Reply { call_id, result } => self
+                .control
+                .call("client.reply", json!({ "call_id": call_id, "result": result }))
+                .await
+                .map(|_| ()),
 
             Command::Resync(block_id) => {
                 let result = self.resync(&block_id).await;

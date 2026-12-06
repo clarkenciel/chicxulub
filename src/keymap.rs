@@ -7,9 +7,12 @@
 //! so the mapping is mostly mechanical. The exceptions are listed in
 //! [`code_name`].
 
+use crate::actions::Action;
 use iced::keyboard::key::{Code, Physical};
 use iced::keyboard::{Key, Modifiers};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::sync::Arc;
 
 /// What happened to a key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -168,6 +171,353 @@ pub fn key_event(
         unshifted_codepoint: unshifted,
         composing: false,
         action,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The keymap
+// ---------------------------------------------------------------------------
+
+/// One resolved binding, as `client.keymap` returns it.
+///
+/// `keys` has one element per key of a sequence, in the order pressed, each in
+/// the server's own standard spelling.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Binding {
+    #[serde(default, deserialize_with = "crate::session::null_as_empty")]
+    pub keys: Vec<String>,
+    pub action: String,
+    #[serde(default)]
+    pub args: Option<Value>,
+    #[serde(default)]
+    pub source: Option<String>,
+    /// The mode this binding belongs to. A binding in a mode applies only
+    /// while that mode is active, and this client enters none, so they are
+    /// skipped.
+    #[serde(default)]
+    pub mode: Option<String>,
+}
+
+/// Something the server wants shown about the keymap: a binding to an action
+/// no client has, a key it couldn't read.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Diagnostic {
+    pub severity: String,
+    pub message: String,
+    #[serde(default)]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub action: Option<String>,
+    #[serde(default)]
+    pub key: Option<String>,
+}
+
+/// The configuration file a keymap came from, and how to tell whether a
+/// keymap already held is still current.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct KeymapConfig {
+    #[serde(default)]
+    pub path: String,
+    #[serde(default)]
+    pub exists: bool,
+    /// The ID of the server process. A new value means the server restarted.
+    #[serde(default)]
+    pub instance_id: String,
+    /// The SHA-256 of the configuration file. Empty when there is none.
+    #[serde(default)]
+    pub hash: String,
+}
+
+/// What each key does for this client.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Keymap {
+    #[serde(default, deserialize_with = "crate::session::null_as_empty")]
+    pub bindings: Vec<Binding>,
+    #[serde(default, deserialize_with = "crate::session::null_as_empty")]
+    pub diagnostics: Vec<Diagnostic>,
+    #[serde(default)]
+    pub config: KeymapConfig,
+}
+
+/// One key of a binding, read from the server's spelling of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KeySpec {
+    pub mods: Modifiers,
+    pub key: KeyRef,
+}
+
+/// Which key a binding names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyRef {
+    /// A physical key, written `[KeyD]`, or a named key such as `pageup`.
+    /// Both come down to a W3C code in snake case, which is what
+    /// [`code_name`] gives for a pressed key.
+    Code(String),
+    /// A character the key types without shift, which follows the keyboard
+    /// layout. Bindings match on the unshifted code point.
+    Char(char),
+    /// A spelling the server kept as written because it couldn't read it, or
+    /// one this client doesn't know. It matches nothing, so the key goes to
+    /// the program as usual.
+    Unreadable,
+}
+
+impl KeySpec {
+    /// Reads one key of a binding.
+    ///
+    /// The spellings are the server's own standard ones, which a probe against
+    /// a live server settled: modifiers `ctrl`, `alt`, `shift` and `cmd` in
+    /// that order, then a character, a named key, or a physical key in square
+    /// brackets. Anything else is [`KeyRef::Unreadable`].
+    pub fn parse(spelling: &str) -> Self {
+        let mut mods = Modifiers::empty();
+        let mut rest = spelling;
+
+        // Modifiers are separated by `+`, and so is a `+` key, so a part is a
+        // modifier only while something follows it.
+        while let Some((part, tail)) = rest.split_once('+') {
+            if tail.is_empty() {
+                break;
+            }
+            match part {
+                "ctrl" => mods |= Modifiers::CTRL,
+                "alt" => mods |= Modifiers::ALT,
+                "shift" => mods |= Modifiers::SHIFT,
+                // The server spells the Super key `cmd`, whatever the
+                // platform calls it.
+                "cmd" => mods |= Modifiers::LOGO,
+                // A lock or a side, which this client doesn't match on, or a
+                // name it doesn't know.
+                _ => return Self { mods, key: KeyRef::Unreadable },
+            }
+            rest = tail;
+        }
+
+        Self { mods, key: KeyRef::parse(rest) }
+    }
+}
+
+impl KeyRef {
+    fn parse(name: &str) -> Self {
+        if let Some(code) = name.strip_prefix('[').and_then(|name| name.strip_suffix(']')) {
+            return Self::Code(snake_case(code));
+        }
+        if let Some(code) = named_code(name) {
+            return Self::Code(code.to_owned());
+        }
+        let mut chars = name.chars();
+        match (chars.next(), chars.next()) {
+            (Some(one), None) => Self::Char(one),
+            _ => Self::Unreadable,
+        }
+    }
+}
+
+/// The W3C code a named key stands for.
+///
+/// Short: the server reads a character, one of these names, or a physical key
+/// in brackets, and nothing else — which a probe against a live server
+/// settled. `capslock` and the numpad keys are *not* among them, so a binding
+/// for one has to name it as `[CapsLock]`.
+fn named_code(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "esc" => "escape",
+        "enter" => "enter",
+        "tab" => "tab",
+        "space" => "space",
+        "backspace" => "backspace",
+        "delete" => "delete",
+        "insert" => "insert",
+        "home" => "home",
+        "end" => "end",
+        "pageup" => "page_up",
+        "pagedown" => "page_down",
+        "up" => "arrow_up",
+        "down" => "arrow_down",
+        "left" => "arrow_left",
+        "right" => "arrow_right",
+        // f1 to f25, which are their own code names.
+        _ => {
+            let number = name.strip_prefix('f')?;
+            let number: u8 = number.parse().ok()?;
+            if !(1..=25).contains(&number) {
+                return None;
+            }
+            return Some(F_KEYS[number as usize - 1]);
+        }
+    })
+}
+
+const F_KEYS: [&str; 25] = [
+    "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "f11", "f12", "f13",
+    "f14", "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "f25",
+];
+
+/// The key that was pressed, in the shape a binding is matched against.
+#[derive(Debug, Clone)]
+pub struct Pressed {
+    pub code: String,
+    pub unshifted: Option<char>,
+    pub mods: Modifiers,
+}
+
+impl Pressed {
+    pub fn new(physical: Physical, key: &Key, mods: Modifiers) -> Self {
+        Self {
+            code: code_name(physical),
+            unshifted: char::from_u32(unshifted_codepoint(key)),
+            mods,
+        }
+    }
+
+    /// Whether this key is a modifier on its own, which starts nothing and
+    /// finishes nothing.
+    pub fn is_modifier(&self) -> bool {
+        matches!(
+            self.code.as_str(),
+            "shift_left"
+                | "shift_right"
+                | "control_left"
+                | "control_right"
+                | "alt_left"
+                | "alt_right"
+                | "meta_left"
+                | "meta_right"
+                | "caps_lock"
+                | "num_lock"
+                | "fn"
+                | "fn_lock"
+        )
+    }
+
+    /// Whether a binding's key is this one.
+    ///
+    /// The modifiers must match exactly, except that a binding naming a
+    /// character never carries the shift that produced it: Rex's own
+    /// documentation says to "write the key without shift applied", so
+    /// `ctrl+shift+=` is how a US layout spells plus.
+    pub fn matches(&self, spec: &KeySpec) -> bool {
+        if self.mods != spec.mods {
+            return false;
+        }
+        match &spec.key {
+            KeyRef::Code(code) => *code == self.code,
+            KeyRef::Char(wanted) => self.unshifted == Some(*wanted),
+            KeyRef::Unreadable => false,
+        }
+    }
+}
+
+/// What to do with a key.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Dispatch {
+    /// Nothing is bound to it: send it to the server, which runs its own Lua
+    /// bindings and then gives it to the program.
+    Send { prefix: Vec<String> },
+    /// One of this client's own actions.
+    Perform(Action),
+    /// An action of the server's: one from the configuration file, or a
+    /// block's. It goes through `client.action` so that it keeps its place
+    /// among the keys typed around it.
+    Server { action: String, args: Option<Value> },
+    /// The first keys of a sequence. Nothing happens until it finishes.
+    Pending,
+}
+
+/// Matches keys against the keymap, and remembers an unfinished sequence.
+///
+/// The server keeps no state between keys: waiting for the rest of a sequence
+/// is the client's job.
+#[derive(Debug, Default)]
+pub struct Dispatcher {
+    keymap: Arc<Keymap>,
+    /// The keys of a sequence so far, in the server's spelling, so they can go
+    /// back to it as `prefix`.
+    pending: Vec<String>,
+    /// The parsed form of `pending`, to match the next key against.
+    matched: Vec<KeySpec>,
+}
+
+impl Dispatcher {
+    pub fn set_keymap(&mut self, keymap: Arc<Keymap>) {
+        self.keymap = keymap;
+        self.clear();
+    }
+
+    pub fn keymap(&self) -> &Keymap {
+        &self.keymap
+    }
+
+    /// Whether a sequence is half typed.
+    pub fn is_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn clear(&mut self) {
+        self.pending.clear();
+        self.matched.clear();
+    }
+
+    /// What to do with a key press.
+    pub fn dispatch(&mut self, pressed: &Pressed) -> Dispatch {
+        // A modifier on its own is not a key a binding can name, and it must
+        // not break a sequence that is half typed.
+        if pressed.is_modifier() {
+            return Dispatch::Send { prefix: Vec::new() };
+        }
+
+        let depth = self.matched.len();
+        // The first binding this key could be the next step of, kept as the
+        // binding spelled it so that the next key is matched against the same
+        // thing and the server gets its own spelling back as `prefix`.
+        let mut starts_longer: Option<(String, KeySpec)> = None;
+
+        for binding in &self.keymap.bindings {
+            // Modes are a set of bindings a client turns on; this one turns
+            // none on, so a binding in one can never run.
+            if binding.mode.is_some() || binding.keys.len() <= depth {
+                continue;
+            }
+            let specs: Vec<KeySpec> =
+                binding.keys.iter().map(|key| KeySpec::parse(key)).collect();
+            if specs[..depth] != self.matched[..] || !pressed.matches(&specs[depth]) {
+                continue;
+            }
+            if binding.keys.len() > depth + 1 {
+                // The key starts a longer sequence. Keep looking: a binding
+                // further down the list may finish here instead.
+                let spec = specs.into_iter().nth(depth).expect("just matched");
+                starts_longer.get_or_insert((binding.keys[depth].clone(), spec));
+                continue;
+            }
+
+            let prefix = binding.keys[..depth].to_vec();
+            let action = binding.action.clone();
+            let args = binding.args.clone();
+            self.clear();
+            return match Action::parse(&action, args.as_ref()) {
+                // A key bound to a Lua function comes back under this name,
+                // and the way to perform it is to send the key on with the
+                // keys before it.
+                Some(Action::ForwardKey) => Dispatch::Send { prefix },
+                Some(action) => Dispatch::Perform(action),
+                // An action of the server's. A sequence's earlier keys never
+                // reach it: they only chose the action.
+                None => Dispatch::Server { action, args },
+            };
+        }
+
+        if let Some((spelling, spec)) = starts_longer {
+            // Remember the key and wait for the rest.
+            self.pending.push(spelling);
+            self.matched.push(spec);
+            return Dispatch::Pending;
+        }
+
+        // Nothing matched. A sequence that went nowhere ends here, and only
+        // this last key goes to the program, as the server's own notes say.
+        self.clear();
+        Dispatch::Send { prefix: Vec::new() }
     }
 }
 
@@ -363,4 +713,292 @@ mod tests {
             assert_eq!(event.text, raw);
         }
     }
+}
+
+#[cfg(test)]
+mod keymap_tests {
+    use super::*;
+    use crate::actions::{Direction, Scroll};
+    use serde_json::json;
+
+    fn spec(spelling: &str) -> KeySpec {
+        KeySpec::parse(spelling)
+    }
+
+    fn letter(ch: char, mods: Modifiers) -> Pressed {
+        let code = format!("Key{}", ch.to_uppercase());
+        Pressed {
+            code: snake_case(&code),
+            unshifted: Some(ch),
+            mods,
+        }
+    }
+
+    fn named(code: Code, mods: Modifiers) -> Pressed {
+        Pressed { code: code_name(Physical::Code(code)), unshifted: None, mods }
+    }
+
+    #[test]
+    fn a_spelling_splits_into_modifiers_and_a_key() {
+        assert_eq!(
+            spec("ctrl+shift+d"),
+            KeySpec { mods: Modifiers::CTRL | Modifiers::SHIFT, key: KeyRef::Char('d') }
+        );
+        assert_eq!(spec("d"), KeySpec { mods: Modifiers::empty(), key: KeyRef::Char('d') });
+        // `cmd` is what the server calls the Super key.
+        assert_eq!(
+            spec("cmd+k"),
+            KeySpec { mods: Modifiers::LOGO, key: KeyRef::Char('k') }
+        );
+        assert_eq!(
+            spec("ctrl+alt+shift+cmd+x"),
+            KeySpec {
+                mods: Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT | Modifiers::LOGO,
+                key: KeyRef::Char('x'),
+            }
+        );
+    }
+
+    #[test]
+    fn a_named_key_becomes_its_w3c_code() {
+        assert_eq!(spec("pageup").key, KeyRef::Code("page_up".into()));
+        assert_eq!(spec("esc").key, KeyRef::Code("escape".into()));
+        assert_eq!(spec("up").key, KeyRef::Code("arrow_up".into()));
+        assert_eq!(spec("f12").key, KeyRef::Code("f12".into()));
+        assert_eq!(spec("shift+tab").key, KeyRef::Code("tab".into()));
+    }
+
+    #[test]
+    fn a_physical_key_keeps_its_place_on_the_keyboard() {
+        assert_eq!(spec("ctrl+[KeyD]").key, KeyRef::Code("key_d".into()));
+        assert_eq!(spec("[ArrowUp]").key, KeyRef::Code("arrow_up".into()));
+        assert_eq!(spec("[Numpad0]").key, KeyRef::Code("numpad_0".into()));
+    }
+
+    #[test]
+    fn a_plus_key_is_not_a_modifier_separator() {
+        assert_eq!(
+            spec("ctrl++"),
+            KeySpec { mods: Modifiers::CTRL, key: KeyRef::Char('+') }
+        );
+    }
+
+    #[test]
+    fn a_spelling_we_cannot_read_matches_nothing() {
+        // The server keeps a spelling it can't read as written, and so do
+        // names this client has no meaning for. Either way the key must
+        // reach the program rather than do something arbitrary.
+        for spelling in ["totally_not_a_key", "capslock", "ctrl+numpad_0", "hyper+d"] {
+            let spec = spec(spelling);
+            assert_eq!(spec.key, KeyRef::Unreadable, "{spelling}");
+            assert!(!letter('d', spec.mods).matches(&spec), "{spelling}");
+        }
+    }
+
+    #[test]
+    fn a_letter_matches_the_key_it_types_unshifted() {
+        let spec = spec("ctrl+shift+d");
+        assert!(letter('d', Modifiers::CTRL | Modifiers::SHIFT).matches(&spec));
+        // The same physical key on a layout that types something else is not
+        // this binding: bindings follow the layout.
+        assert!(!letter('e', Modifiers::CTRL | Modifiers::SHIFT).matches(&spec));
+        // And the modifiers have to be exactly these.
+        assert!(!letter('d', Modifiers::CTRL).matches(&spec));
+        assert!(
+            !letter('d', Modifiers::CTRL | Modifiers::SHIFT | Modifiers::ALT).matches(&spec)
+        );
+    }
+
+    fn keymap(bindings: Value) -> Arc<Keymap> {
+        Arc::new(
+            serde_json::from_value(json!({
+                "bindings": bindings,
+                "diagnostics": [],
+                "config": {"path": "init.lua", "exists": false, "generation": 1,
+                           "instance_id": "i", "hash": ""},
+            }))
+            .expect("a keymap"),
+        )
+    }
+
+    #[test]
+    fn a_bound_key_performs_the_clients_own_action() {
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.set_keymap(keymap(json!([
+            {"keys": ["ctrl+shift+d"], "action": "pane.split.right"},
+            {"keys": ["shift+pageup"], "action": "client.scroll.page_up"},
+            {"keys": ["ctrl+shift+1"], "action": "client.tab.goto", "args": {"index": 1}},
+        ])));
+
+        assert_eq!(
+            dispatcher.dispatch(&letter('d', Modifiers::CTRL | Modifiers::SHIFT)),
+            Dispatch::Perform(Action::Split(Direction::Right))
+        );
+        assert_eq!(
+            dispatcher.dispatch(&named(Code::PageUp, Modifiers::SHIFT)),
+            Dispatch::Perform(Action::Scroll(Scroll::Pages(-1.0)))
+        );
+        assert_eq!(
+            dispatcher.dispatch(&letter('1', Modifiers::CTRL | Modifiers::SHIFT)),
+            Dispatch::Perform(Action::GotoTab(1))
+        );
+    }
+
+    #[test]
+    fn an_unbound_key_goes_to_the_server() {
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.set_keymap(keymap(json!([
+            {"keys": ["ctrl+shift+d"], "action": "pane.split.right"}
+        ])));
+        assert_eq!(
+            dispatcher.dispatch(&letter('a', Modifiers::empty())),
+            Dispatch::Send { prefix: Vec::new() }
+        );
+        assert_eq!(
+            dispatcher.dispatch(&letter('d', Modifiers::CTRL)),
+            Dispatch::Send { prefix: Vec::new() }
+        );
+    }
+
+    #[test]
+    fn an_action_this_client_does_not_have_goes_to_the_server_by_name() {
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.set_keymap(keymap(json!([
+            {"keys": ["ctrl+shift+r"], "action": "com.superlogical.terminal.reset"},
+            {"keys": ["ctrl+shift+l"], "action": "dev_layout", "args": {"wide": true}},
+        ])));
+
+        assert_eq!(
+            dispatcher.dispatch(&letter('r', Modifiers::CTRL | Modifiers::SHIFT)),
+            Dispatch::Server {
+                action: "com.superlogical.terminal.reset".into(),
+                args: None
+            }
+        );
+        assert_eq!(
+            dispatcher.dispatch(&letter('l', Modifiers::CTRL | Modifiers::SHIFT)),
+            Dispatch::Server {
+                action: "dev_layout".into(),
+                args: Some(json!({"wide": true}))
+            }
+        );
+    }
+
+    #[test]
+    fn a_key_bound_to_a_lua_function_is_sent_on() {
+        // The server reports every key bound to a Lua function as a binding
+        // for `client.key.forward`, and the way to perform it is to send the
+        // key.
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.set_keymap(keymap(json!([
+            {"keys": ["ctrl+shift+n"], "action": "client.key.forward"}
+        ])));
+        assert_eq!(
+            dispatcher.dispatch(&letter('n', Modifiers::CTRL | Modifiers::SHIFT)),
+            Dispatch::Send { prefix: Vec::new() }
+        );
+    }
+
+    #[test]
+    fn a_sequence_waits_for_its_last_key() {
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.set_keymap(keymap(json!([
+            {"keys": ["ctrl+b", "c"], "action": "client.tab.new"},
+            {"keys": ["ctrl+b", "x"], "action": "pane.close"},
+        ])));
+
+        assert_eq!(
+            dispatcher.dispatch(&letter('b', Modifiers::CTRL)),
+            Dispatch::Pending
+        );
+        assert!(dispatcher.is_pending());
+        // A modifier pressed in between is not part of the sequence.
+        assert_eq!(
+            dispatcher.dispatch(&named(Code::ShiftLeft, Modifiers::SHIFT)),
+            Dispatch::Send { prefix: Vec::new() }
+        );
+        assert!(dispatcher.is_pending(), "a modifier must not break a sequence");
+        assert_eq!(
+            dispatcher.dispatch(&letter('c', Modifiers::empty())),
+            Dispatch::Perform(Action::NewTab)
+        );
+        assert!(!dispatcher.is_pending());
+
+        // The other branch of the same prefix.
+        assert_eq!(dispatcher.dispatch(&letter('b', Modifiers::CTRL)), Dispatch::Pending);
+        assert_eq!(
+            dispatcher.dispatch(&letter('x', Modifiers::empty())),
+            Dispatch::Perform(Action::ClosePane)
+        );
+    }
+
+    #[test]
+    fn a_sequence_bound_to_lua_sends_its_earlier_keys_as_a_prefix() {
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.set_keymap(keymap(json!([
+            {"keys": ["ctrl+b", "r"], "action": "client.key.forward"}
+        ])));
+        assert_eq!(dispatcher.dispatch(&letter('b', Modifiers::CTRL)), Dispatch::Pending);
+        assert_eq!(
+            dispatcher.dispatch(&letter('r', Modifiers::empty())),
+            Dispatch::Send { prefix: vec!["ctrl+b".to_owned()] },
+            "the server needs the keys before it, in its own spelling"
+        );
+    }
+
+    #[test]
+    fn a_sequence_that_goes_nowhere_sends_only_its_last_key() {
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.set_keymap(keymap(json!([
+            {"keys": ["ctrl+b", "c"], "action": "client.tab.new"}
+        ])));
+        assert_eq!(dispatcher.dispatch(&letter('b', Modifiers::CTRL)), Dispatch::Pending);
+        assert_eq!(
+            dispatcher.dispatch(&letter('q', Modifiers::empty())),
+            Dispatch::Send { prefix: Vec::new() },
+            "the keys of an abandoned sequence never reach the program"
+        );
+        assert!(!dispatcher.is_pending());
+    }
+
+    #[test]
+    fn a_binding_on_a_key_wins_over_a_sequence_starting_with_it() {
+        // The server keeps both and warns, so whichever it lists first is the
+        // one to run.
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.set_keymap(keymap(json!([
+            {"keys": ["ctrl+b"], "action": "pane.zoom"},
+            {"keys": ["ctrl+b", "c"], "action": "client.tab.new"},
+        ])));
+        assert_eq!(
+            dispatcher.dispatch(&letter('b', Modifiers::CTRL)),
+            Dispatch::Perform(Action::ZoomPane)
+        );
+    }
+
+    #[test]
+    fn a_binding_in_a_mode_never_runs() {
+        // Modes are a set of bindings a client turns on, and this one turns
+        // none on, so the key belongs to the program.
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.set_keymap(keymap(json!([
+            {"keys": ["left"], "action": "pane.focus.left", "mode": "resize"}
+        ])));
+        assert_eq!(
+            dispatcher.dispatch(&named(Code::ArrowLeft, Modifiers::empty())),
+            Dispatch::Send { prefix: Vec::new() }
+        );
+    }
+
+    #[test]
+    fn a_null_binding_list_is_read_as_none() {
+        // The reference documents these arrays as "array of objects or null".
+        let keymap: Keymap = serde_json::from_value(json!({
+            "bindings": null, "diagnostics": null, "config": {}
+        }))
+        .expect("a keymap with nulls");
+        assert!(keymap.bindings.is_empty());
+        assert!(keymap.diagnostics.is_empty());
+    }
+
 }

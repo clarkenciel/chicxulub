@@ -614,3 +614,75 @@ fn read_png(path: &Path) -> (u32, u32, Vec<u8>) {
     bytes.truncate(info.buffer_size());
     (info.width, info.height, bytes)
 }
+
+// ---------------------------------------------------------------------------
+// Prompts
+// ---------------------------------------------------------------------------
+
+impl Scene {
+    /// Puts a question from a Lua action to the UI, as the backend would.
+    pub fn prompt(mut self, prompt: chicxulub::prompt::Prompt) -> Self {
+        self.send(backend::Event::Prompt(Arc::new(prompt)));
+        self
+    }
+}
+
+/// A `client_prompt_requested` event's payload, as a prompt.
+pub fn prompt_from(payload: serde_json::Value) -> chicxulub::prompt::Prompt {
+    chicxulub::prompt::Prompt::from_event(&chicxulub::proto::Event {
+        name: "client_prompt_requested".to_owned(),
+        payload: Some(payload),
+    })
+    .expect("a prompt")
+}
+
+// ---------------------------------------------------------------------------
+// What the UI asks the server to do
+// ---------------------------------------------------------------------------
+
+/// A scene that keeps the commands the UI sends, so a test can check what a
+/// key press asked the server for.
+pub struct Wired {
+    pub scene: Scene,
+    commands: tokio::sync::mpsc::UnboundedReceiver<backend::Command>,
+}
+
+impl Wired {
+    /// Hands the UI a command channel, as the backend's first event does.
+    pub fn new(mut scene: Scene) -> Self {
+        let (sender, commands) = tokio::sync::mpsc::unbounded_channel();
+        scene.send(backend::Event::Ready { commands: sender });
+        Self { scene, commands }
+    }
+
+    /// What each key does, as the server would resolve it.
+    pub fn keymap(&mut self, bindings: serde_json::Value) {
+        let keymap = serde_json::from_value(serde_json::json!({
+            "bindings": bindings,
+            "diagnostics": [],
+            "config": {"path": "init.lua", "exists": true, "generation": 1,
+                       "instance_id": "i", "hash": "h"},
+        }))
+        .expect("a keymap");
+        self.scene.send(backend::Event::Keymap(Arc::new(keymap)));
+    }
+
+    pub fn press(&mut self, physical: iced::keyboard::key::Code, key: &str, mods: iced::keyboard::Modifiers) {
+        self.scene.send_message(Message::KeyPressed {
+            physical: iced::keyboard::key::Physical::Code(physical),
+            key: iced::keyboard::Key::Character(key.into()),
+            modifiers: mods,
+            text: Some(key.to_owned()),
+            repeat: false,
+        });
+    }
+
+    /// Every command the UI has sent since this was last called.
+    pub fn drain(&mut self) -> Vec<backend::Command> {
+        let mut sent = Vec::new();
+        while let Ok(command) = self.commands.try_recv() {
+            sent.push(command);
+        }
+        sent
+    }
+}

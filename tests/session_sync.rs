@@ -84,6 +84,9 @@ impl Harness {
             Ok(Some(Event::Redraw { .. }))
             | Ok(Some(Event::Info { .. }))
             | Ok(Some(Event::Status(_)))
+            | Ok(Some(Event::Keymap(_)))
+            | Ok(Some(Event::Prompt(_)))
+            | Ok(Some(Event::PromptEnded { .. }))
             | Ok(Some(Event::Clipboard(_))) => {}
             Ok(Some(Event::Failed(error))) => {
                 panic!("the backend failed while waiting for {what}: {error}")
