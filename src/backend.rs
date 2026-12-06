@@ -515,6 +515,15 @@ impl Backend {
             let _ = output.send(Event::Prompt(Arc::new(prompt))).await;
             return Ok(());
         }
+        // Another client is asking this one to perform one of the actions it
+        // declared to `client.keymap` — `rex -C <label> do pane.split.right`,
+        // say. The caller waits, and later requests to this client wait
+        // behind it, so answer either way.
+        if event.payload.name == "client_perform_requested" {
+            self.perform_for(event.payload.payload.as_ref(), output).await;
+            return Ok(());
+        }
+
         if event.payload.name == "client_prompt_ended" {
             if let Some(call_id) = event
                 .payload
@@ -756,6 +765,49 @@ impl Backend {
             )
             .await?
             .payload)
+    }
+
+    /// Performs an action for another client's `client.perform`, and says how
+    /// it went.
+    ///
+    /// Only the actions this client declared can be asked for — the server
+    /// checks the name against them first — but it doesn't know that some of
+    /// them belong to the UI rather than here, so those are refused rather
+    /// than quietly dropped.
+    async fn perform_for(&mut self, payload: Option<&Value>, output: &mut Output) {
+        let Some(call_id) = payload
+            .and_then(|payload| payload.get("call_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+        else {
+            return;
+        };
+        let name = payload
+            .and_then(|payload| payload.get("action"))
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let args = payload.and_then(|payload| payload.get("args"));
+
+        let outcome = match Action::parse(name, args) {
+            None => Err(format!("{name} is not an action this client performs")),
+            // Scrolling and pasting are the UI's own, and nothing here can
+            // reach them.
+            Some(Action::Scroll(_) | Action::Paste | Action::ForwardKey) => {
+                Err(format!("{name} can only be run from the keyboard"))
+            }
+            Some(action) => self.act(action, output).await.map_err(|error| format!("{error:#}")),
+        };
+
+        let reply = match outcome {
+            Ok(()) => json!({ "call_id": call_id, "result": null }),
+            Err(message) => json!({
+                "call_id": call_id,
+                "error": { "code": "not_supported", "message": message },
+            }),
+        };
+        if let Err(error) = self.control.call("client.reply", reply).await {
+            eprintln!("chicxulub: answering a perform request: {error:#}");
+        }
     }
 
     /// Tells the server this client can't show a prompt.

@@ -321,6 +321,14 @@ A key bound to a Lua function has no name, and comes back as a binding for `clie
 the way to perform it is to send the key to `client.key`, with the earlier keys of a sequence in
 `prefix`.
 
+**Declaring actions makes a client drivable, and obliges it to answer.** The `actions` a client
+sends to `client.keymap` are the ones the server will let another client ask for with
+`client.perform`, which is what `rex -C <client> do <action>` is. The request arrives as
+`client_perform_requested` and the caller *waits*, with its later requests queued behind it, so a
+client that declares actions must answer every one — with `client.reply`, even when the answer is
+`not_supported`. That also makes the design doc's "live client" test layer work with no extra
+socket: `tests/keymap.rs` splits a pane from the command line.
+
 ## Prompts, confirmed end to end
 
 A `rex.ui.input` or `rex.ui.pick` in a configuration file action reaches a client of kind `app` as

@@ -56,6 +56,9 @@ struct Harness {
     keymap: Option<Arc<Keymap>>,
     prompts: Vec<Arc<Prompt>>,
     ended: Vec<String>,
+    /// How many panes the active window has, from the last view.
+    panes: usize,
+    failed: Option<String>,
 }
 
 impl Harness {
@@ -69,6 +72,8 @@ impl Harness {
             keymap: None,
             prompts: Vec::new(),
             ended: Vec::new(),
+            panes: 0,
+            failed: None,
         }
     }
 
@@ -78,7 +83,10 @@ impl Harness {
             Ok(Some(Event::Keymap(keymap))) => self.keymap = Some(keymap),
             Ok(Some(Event::Prompt(prompt))) => self.prompts.push(prompt),
             Ok(Some(Event::PromptEnded { call_id })) => self.ended.push(call_id),
-            Ok(Some(Event::Failed(error))) => println!("backend: {error}"),
+            Ok(Some(Event::View(view))) => {
+                self.panes = view.active_window().map(|window| window.panes().len()).unwrap_or(0);
+            }
+            Ok(Some(Event::Failed(error))) => self.failed = Some(error),
             Ok(Some(_)) => {}
             Ok(None) => panic!("the backend stopped while waiting for {what}"),
             Err(_) => {}
@@ -279,5 +287,102 @@ fn a_lua_action_can_ask_a_question_and_hear_the_answer() {
             );
             println!("{action}: answered, and the action went on with it");
         }
+    });
+}
+
+/// The actions this client declares can be run from outside it.
+///
+/// `client.keymap` tells the server what this client performs, and
+/// `client.perform` asks it to — which is what `rex -C <client> do <action>`
+/// is. The design doc's "live client" test layer rests on this: an action the
+/// client declares is how a test drives the real app.
+#[test]
+#[ignore = "needs a rex binary; run with --ignored"]
+fn another_client_can_ask_this_one_to_perform_an_action() {
+    let Some(server) = TestServer::start() else {
+        panic!("no rex binary: set $REX_BIN or put rex on PATH");
+    };
+    server.rex(&["new", "perform", "--", "cat"]);
+
+    let runtime = tokio::runtime::Runtime::new().expect("a tokio runtime");
+    runtime.block_on(async {
+        let mut client = Harness::start(&server.endpoint);
+        client.wait_until("the keymap", |client| client.keymap.is_some()).await;
+
+        // The server knows what this client can do, because the keymap
+        // request said so.
+        let listed = server.rex(&["client", "ls", "--json"]);
+        let listed: serde_json::Value = serde_json::from_str(&listed).expect("client ls");
+        let client_id = listed["clients"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|one| one["info"]["name"] == serde_json::json!("chicxulub"))
+            .and_then(|one| one["client_id"].as_str())
+            .expect("this client, as the server sees it")
+            .to_owned();
+
+        let inspected = server.rex(&[
+            "api",
+            "call",
+            "client.inspect",
+            &format!(r#"{{"client_id":"{client_id}"}}"#),
+        ]);
+        assert!(
+            inspected.contains("pane.split.right"),
+            "the server should know this client's actions: {inspected}"
+        );
+
+        // Splitting the pane from outside: the window should end up with two.
+        let perform = {
+            let mut command = server.command();
+            command.args([
+                "api",
+                "call",
+                "client.perform",
+                &format!(
+                    r#"{{"client_id":"{client_id}","action":"pane.split.right",
+                         "origin":"cli"}}"#
+                ),
+            ]);
+            tokio::task::spawn_blocking(move || command.output().expect("rex"))
+        };
+        // The client has to be running to answer, so keep reading its events
+        // while the call waits.
+        client
+            .wait_until("the split", |client| {
+                client.panes >= 2 || client.failed.is_some()
+            })
+            .await;
+        let output = perform.await.expect("client.perform");
+        assert!(
+            output.status.success(),
+            "the client should have performed it: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(client.failed, None, "the client reported a failure");
+        println!("the pane split, asked for from the command line");
+
+        // And an action it declared but can only run from the keyboard is
+        // refused, rather than left to time out.
+        let mut command = server.command();
+        let refused = command
+            .args([
+                "api",
+                "call",
+                "client.perform",
+                &format!(
+                    r#"{{"client_id":"{client_id}","action":"client.scroll.top"}}"#
+                ),
+            ])
+            .output()
+            .expect("rex");
+        let stderr = String::from_utf8_lossy(&refused.stderr);
+        assert!(!refused.status.success(), "it should have been refused");
+        assert!(
+            stderr.contains("keyboard"),
+            "and say why, rather than time out: {stderr}"
+        );
+        println!("and one that only the keyboard can run was refused, with a reason");
     });
 }
