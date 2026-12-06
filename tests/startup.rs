@@ -124,7 +124,7 @@ fn a_server_with_no_sessions_gets_one() {
     runtime.block_on(async {
         let (output, mut events) = mpsc::channel::<Event>(256);
         let endpoint = server.endpoint.clone();
-        tokio::spawn(async move { backend::run(endpoint, output).await });
+        tokio::spawn(async move { backend::run(endpoint, None, output).await });
 
         // Hold the command sender: the backend stops without it.
         let mut commands: Option<tokio::sync::mpsc::UnboundedSender<BackendCommand>> = None;
@@ -216,7 +216,7 @@ fn an_empty_session_does_not_leave_an_empty_window() {
 
         let (output, mut events) = mpsc::channel::<Event>(256);
         let endpoint = server.endpoint.clone();
-        tokio::spawn(async move { backend::run(endpoint, output).await });
+        tokio::spawn(async move { backend::run(endpoint, None, output).await });
 
         let mut commands: Option<tokio::sync::mpsc::UnboundedSender<BackendCommand>> = None;
         let mut panes = 0;
@@ -270,7 +270,7 @@ fn a_new_session_is_created_and_shown() {
     runtime.block_on(async {
         let (output, mut events) = mpsc::channel::<Event>(256);
         let endpoint = server.endpoint.clone();
-        tokio::spawn(async move { backend::run(endpoint, output).await });
+        tokio::spawn(async move { backend::run(endpoint, None, output).await });
 
         let mut commands: Option<tokio::sync::mpsc::UnboundedSender<BackendCommand>> = None;
         let mut showing = String::new();
@@ -412,7 +412,7 @@ fn selecting_an_empty_session_shows_a_window_and_reports_nothing() {
 
         let (output, mut events) = mpsc::channel::<Event>(256);
         let endpoint = server.endpoint.clone();
-        tokio::spawn(async move { backend::run(endpoint, output).await });
+        tokio::spawn(async move { backend::run(endpoint, None, output).await });
 
         let mut commands: Option<tokio::sync::mpsc::UnboundedSender<BackendCommand>> = None;
         let mut showing = String::new();
@@ -466,7 +466,7 @@ impl Watched {
     async fn start(server: &TestServer) -> Self {
         let (output, mut events) = mpsc::channel::<Event>(256);
         let endpoint = server.endpoint.clone();
-        tokio::spawn(async move { backend::run(endpoint, output).await });
+        tokio::spawn(async move { backend::run(endpoint, None, output).await });
         let commands = loop {
             match tokio::time::timeout(Duration::from_secs(20), events.next()).await {
                 Ok(Some(Event::Ready { commands })) => break commands,
@@ -746,7 +746,7 @@ fn a_session_is_renamed_and_the_strip_follows() {
     runtime.block_on(async {
         let (output, mut events) = mpsc::channel::<Event>(256);
         let endpoint = server.endpoint.clone();
-        tokio::spawn(async move { backend::run(endpoint, output).await });
+        tokio::spawn(async move { backend::run(endpoint, None, output).await });
 
         let mut commands: Option<tokio::sync::mpsc::UnboundedSender<BackendCommand>> = None;
         let mut shown: Option<(String, String)> = None;

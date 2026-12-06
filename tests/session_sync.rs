@@ -32,6 +32,9 @@ struct Harness {
     sessions: Vec<chicxulub::session::SessionSummary>,
     current: String,
     grids: Vec<(String, Arc<chicxulub::backend::Shared>)>,
+    /// Sessions that are not shown, and what is known of their blocks.
+    outlines: std::collections::HashMap<String, Arc<SessionView>>,
+    info: std::collections::HashMap<String, Arc<chicxulub::blockinfo::BlockInfo>>,
 }
 
 impl Harness {
@@ -44,6 +47,8 @@ impl Harness {
             sessions: Vec::new(),
             current: String::new(),
             grids: Vec::new(),
+            outlines: Default::default(),
+            info: Default::default(),
         }
     }
 
@@ -81,8 +86,13 @@ impl Harness {
             }
             // Milestone 4's events, and the connection's own; this test is
             // about the session model.
+            Ok(Some(Event::Outline(view))) => {
+                self.outlines.insert(view.session_id.clone(), view);
+            }
+            Ok(Some(Event::Info { block_id, info })) => {
+                self.info.insert(block_id, info);
+            }
             Ok(Some(Event::Redraw { .. }))
-            | Ok(Some(Event::Info { .. }))
             | Ok(Some(Event::Status(_)))
             | Ok(Some(Event::Keymap(_)))
             | Ok(Some(Event::Client { .. }))
@@ -143,7 +153,7 @@ fn the_view_follows_another_clients_changes() {
     runtime.block_on(async {
         let (output, events) = mpsc::channel::<Event>(256);
         let endpoint = server.endpoint.clone();
-        tokio::spawn(async move { backend::run(endpoint, output).await });
+        tokio::spawn(async move { backend::run(endpoint, None, output).await });
         let mut app = Harness::new(events);
 
         // One pane to start with, and a grid for it.
@@ -276,7 +286,7 @@ fn every_pane_that_is_already_there_gets_its_content() {
     runtime.block_on(async {
         let (output, events) = mpsc::channel::<Event>(256);
         let endpoint = server.endpoint.clone();
-        tokio::spawn(async move { backend::run(endpoint, output).await });
+        tokio::spawn(async move { backend::run(endpoint, None, output).await });
         let mut app = Harness::new(events);
 
         app.wait_until("all three panes and their grids", |app| {
@@ -321,7 +331,7 @@ fn the_client_can_switch_between_sessions() {
     runtime.block_on(async {
         let (output, events) = mpsc::channel::<Event>(256);
         let endpoint = server.endpoint.clone();
-        tokio::spawn(async move { backend::run(endpoint, output).await });
+        tokio::spawn(async move { backend::run(endpoint, None, output).await });
         let mut app = Harness::new(events);
 
         // Both sessions are offered, and one of them is being shown.
@@ -360,5 +370,73 @@ fn the_client_can_switch_between_sessions() {
         let now = app.blocks.iter().next().cloned().expect("a block");
         assert_ne!(now, before, "a different block is shown");
         println!("switched sessions, and the old session's stream stopped");
+    });
+}
+
+#[test]
+#[ignore = "needs a rex binary; run with --ignored"]
+fn other_sessions_are_followed_without_streams_and_new_tabs_open_in_place() {
+    let Some(server) = TestServer::start() else {
+        panic!("no rex binary: set $REX_BIN or put rex on PATH");
+    };
+    let hold = "sleep 900";
+    // A terminal that reports itself blocked, as Program Status does.
+    let blocked = format!(
+        "printf '\\033]7501;state=blocked:kind=question\\033\\\\'; {hold}"
+    );
+    let ids: Vec<String> = [("one", hold.to_owned()), ("two", blocked)]
+        .iter()
+        .map(|(name, script)| {
+            let made = server.rex(&["new", name, "--json", "--", "sh", "-c", script]);
+            let made: Value = serde_json::from_str(&made).expect("session.create");
+            made["session_id"].as_str().expect("session_id").to_owned()
+        })
+        .collect();
+
+    let runtime = tokio::runtime::Runtime::new().expect("a tokio runtime");
+    runtime.block_on(async {
+        let (output, events) = mpsc::channel::<Event>(256);
+        let endpoint = server.endpoint.clone();
+        tokio::spawn(async move { backend::run(endpoint, None, output).await });
+        let mut app = Harness::new(events);
+
+        app.wait_until("the shown session and the other's outline", |app| {
+            app.view.is_some() && !app.outlines.is_empty()
+        })
+        .await;
+        let shown = app.view().session_id.clone();
+        let other = ids.iter().find(|id| **id != shown).expect("another session").clone();
+        assert!(app.outlines.contains_key(&other), "the other session is outlined");
+        assert!(!app.outlines.contains_key(&shown), "the shown one is not an outline");
+        let block = app.outlines[&other].terminals()[0].to_owned();
+
+        // What its terminal reports is read, though no stream is open for it.
+        app.wait_until("the other session's block info", |app| app.info.contains_key(&block))
+            .await;
+        assert!(!app.blocks.contains(&block), "no grid for a session that is not shown");
+
+        // A new tab there is made there, and nothing is switched.
+        let windows = app.outlines[&other].windows.len();
+        app.commands
+            .as_ref()
+            .expect("commands")
+            .send(Command::NewTabIn(other.clone()))
+            .expect("sent");
+        app.wait_until("the new tab to show in the outline", |app| {
+            app.outlines[&other].windows.len() == windows + 1
+        })
+        .await;
+        assert_eq!(app.view().session_id, shown, "still showing the same session");
+        assert!(app.blocks.iter().all(|b| !app.outlines[&other].terminals().contains(&b.as_str())));
+        assert!(!app.blocks.is_empty());
+
+        // And another client's change to it is followed too.
+        server.rex(&[
+            "window", "new", "Extra", "-s", &other, "--", "sh", "-c", hold,
+        ]);
+        app.wait_until("another client's window in the outline", |app| {
+            app.outlines[&other].windows.iter().any(|w| w.label == "Extra")
+        })
+        .await;
     });
 }

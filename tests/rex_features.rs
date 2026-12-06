@@ -135,7 +135,7 @@ fn a_block_is_read_when_it_becomes_visible() {
 
         let (output, events) = mpsc::channel::<Event>(256);
         let endpoint = server.endpoint.clone();
-        tokio::spawn(async move { backend::run(endpoint, output).await });
+        tokio::spawn(async move { backend::run(endpoint, None, output).await });
         let mut app = Harness::new(events);
 
         app.wait_until("the block's title", |app| {
@@ -184,7 +184,7 @@ fn block_events_keep_the_picture_current() {
     runtime.block_on(async {
         let (output, events) = mpsc::channel::<Event>(256);
         let endpoint = server.endpoint.clone();
-        tokio::spawn(async move { backend::run(endpoint, output).await });
+        tokio::spawn(async move { backend::run(endpoint, None, output).await });
         let mut app = Harness::new(events);
 
         // The server skips title and directory changes that come in quick
@@ -238,7 +238,7 @@ fn a_cleared_status_is_removed() {
     runtime.block_on(async {
         let (output, events) = mpsc::channel::<Event>(256);
         let endpoint = server.endpoint.clone();
-        tokio::spawn(async move { backend::run(endpoint, output).await });
+        tokio::spawn(async move { backend::run(endpoint, None, output).await });
         let mut app = Harness::new(events);
 
         app.wait_until("a working status", |app| {
@@ -280,7 +280,7 @@ fn a_silent_terminal_is_named_after_its_foreground_program() {
     runtime.block_on(async {
         let (output, events) = mpsc::channel::<Event>(256);
         let endpoint = server.endpoint.clone();
-        tokio::spawn(async move { backend::run(endpoint, output).await });
+        tokio::spawn(async move { backend::run(endpoint, None, output).await });
         let mut app = Harness::new(events);
 
         app.wait_until("the foreground process", |app| {
@@ -332,7 +332,7 @@ fn terminals_in_other_windows_are_read_too() {
     runtime.block_on(async {
         let (output, events) = mpsc::channel::<Event>(256);
         let endpoint = server.endpoint.clone();
-        tokio::spawn(async move { backend::run(endpoint, output).await });
+        tokio::spawn(async move { backend::run(endpoint, None, output).await });
         let mut app = Harness::new(events);
 
         // Two terminals known, though only one of them is drawn.

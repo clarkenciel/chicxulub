@@ -55,9 +55,23 @@ pub enum Action {
     ClosePane,
     ZoomPane,
     FocusPane(Direction),
+    /// Move the focused pane's border one step that way, as a drag on its gap
+    /// would. `Auto` is not a way to move.
+    ResizePane(Direction),
     FocusNextPane,
     FocusPreviousPane,
     Paste,
+    /// Put the focused pane's selection on the clipboard. Does nothing with
+    /// none, so a key bound to it never reaches the program as a stray ^C.
+    Copy,
+    /// Select everything in the focused pane, scrollback included.
+    SelectAll,
+    /// Open the search bar on the focused pane, or on the pane a menu was
+    /// opened on. Rex has no search of its own, so the name is this client's.
+    Find,
+    /// The next match of the open search, or the bar when none is open.
+    FindNext,
+    FindPrevious,
     NewTab,
     CloseTab,
     NextTab,
@@ -80,6 +94,11 @@ pub enum Action {
     /// Open the settings panel: what this client is attached to, and what
     /// every key does.
     Settings,
+    /// Switch the sidebar between the tree and the rail. The UI's own: the
+    /// state is remembered per client, and the server never hears of it.
+    ToggleSidebar,
+    /// Fold the shown session's windows away in the sidebar, or unfold them.
+    FoldSession,
     /// Send the key that ran this to the server, for a Lua function bound to
     /// it. The server reports every such binding under this name.
     ForwardKey,
@@ -118,9 +137,18 @@ impl Action {
             "pane.focus.right" => Self::FocusPane(Direction::Right),
             "pane.focus.up" => Self::FocusPane(Direction::Up),
             "pane.focus.down" => Self::FocusPane(Direction::Down),
+            "pane.resize.left" => Self::ResizePane(Direction::Left),
+            "pane.resize.right" => Self::ResizePane(Direction::Right),
+            "pane.resize.up" => Self::ResizePane(Direction::Up),
+            "pane.resize.down" => Self::ResizePane(Direction::Down),
             "pane.focus_next" => Self::FocusNextPane,
             "pane.focus_previous" => Self::FocusPreviousPane,
             "pane.paste" => Self::Paste,
+            "pane.copy" => Self::Copy,
+            "pane.select_all" => Self::SelectAll,
+            "pane.find" => Self::Find,
+            "pane.find_next" => Self::FindNext,
+            "pane.find_previous" => Self::FindPrevious,
             "client.tab.new" => Self::NewTab,
             "client.tab.close" => Self::CloseTab,
             "client.tab.next" => Self::NextTab,
@@ -142,6 +170,8 @@ impl Action {
             "client.resync" => Self::Resync,
             "client.palette.toggle" => Self::TogglePalette,
             "client.settings" => Self::Settings,
+            "client.sidebar.toggle" => Self::ToggleSidebar,
+            "session.fold" => Self::FoldSession,
             "client.key.forward" => Self::ForwardKey,
             _ => return None,
         })
@@ -248,9 +278,45 @@ pub fn catalogue() -> Vec<Declared> {
         declare("pane.focus.right", "Focus Pane Right", "Pane"),
         declare("pane.focus.up", "Focus Pane Up", "Pane"),
         declare("pane.focus.down", "Focus Pane Down", "Pane"),
+        declare("pane.resize.left", "Move Pane Border Left", "Pane").about(
+            "Move the border next to this pane one step to the left.",
+            "resize pane border size smaller larger divider",
+        ),
+        declare("pane.resize.right", "Move Pane Border Right", "Pane").about(
+            "Move the border next to this pane one step to the right.",
+            "resize pane border size smaller larger divider",
+        ),
+        declare("pane.resize.up", "Move Pane Border Up", "Pane").about(
+            "Move the border next to this pane one step up.",
+            "resize pane border size smaller larger divider",
+        ),
+        declare("pane.resize.down", "Move Pane Border Down", "Pane").about(
+            "Move the border next to this pane one step down.",
+            "resize pane border size smaller larger divider",
+        ),
         declare("pane.focus_next", "Focus Next Pane", "Pane"),
         declare("pane.focus_previous", "Focus Previous Pane", "Pane"),
         declare("pane.paste", "Paste into Pane", "Pane"),
+        declare("pane.copy", "Copy", "Pane").about(
+            "Copy the selected text in this pane to the clipboard.",
+            "copy selection clipboard text",
+        ),
+        declare("pane.select_all", "Select All", "Pane").about(
+            "Select everything in this pane, scrollback included.",
+            "select all text selection",
+        ),
+        declare("pane.find", "Find in Pane", "Pane").about(
+            "Search this pane's screen and scrollback for text.",
+            "find search match text scrollback",
+        ),
+        declare("pane.find_next", "Find Next", "Pane").about(
+            "Go to the next match of the search in this pane.",
+            "find search next match",
+        ),
+        declare("pane.find_previous", "Find Previous", "Pane").about(
+            "Go to the previous match of the search in this pane.",
+            "find search previous match",
+        ),
         declare("client.tab.new", "New Tab", "Tab"),
         declare("client.tab.close", "Close Tab", "Tab"),
         declare("client.tab.next", "Show Next Tab", "Tab"),
@@ -300,6 +366,14 @@ pub fn catalogue() -> Vec<Declared> {
         declare("session.rename", "Rename Session\u{2026}", "Session").about(
             "Give the session being shown a new name, or clear it for the one the server chose.",
             "rename session name label title",
+        ),
+        declare("client.sidebar.toggle", "Toggle Sidebar", "View").about(
+            "Switch the session list between the tree and the narrow rail.",
+            "sidebar rail collapse expand sessions tabs panel hide show",
+        ),
+        declare("session.fold", "Fold Session", "Session").about(
+            "Hide the shown session's windows in the sidebar, or show them again.",
+            "fold unfold collapse expand tree sidebar session tabs",
         ),
         declare("client.undo_close", "Undo Close", "Session").about(
             "Bring back the pane, window or session closed most recently.",
@@ -406,6 +480,11 @@ pub fn super_bindings() -> Vec<Bound> {
         bind("cmd+up", "client.prompt.previous"),
         bind("cmd+down", "client.prompt.next"),
         bind("cmd+v", "pane.paste"),
+        bind("cmd+c", "pane.copy"),
+        bind("cmd+a", "pane.select_all"),
+        bind("cmd+f", "pane.find"),
+        bind("cmd+g", "pane.find_next"),
+        bind("shift+cmd+g", "pane.find_previous"),
         bind("shift+cmd+p", "client.palette.toggle"),
         bind("cmd+,", "client.settings"),
         bind("shift+cmd+r", "client.resync"),
@@ -436,6 +515,9 @@ pub fn fallback_bindings() -> Vec<Bound> {
     let mut bound = vec![
         bind("ctrl+shift+p", "client.palette.toggle"),
         bind("ctrl+shift+v", "pane.paste"),
+        bind("ctrl+shift+c", "pane.copy"),
+        bind("ctrl+shift+a", "pane.select_all"),
+        bind("ctrl+shift+f", "pane.find"),
         // Rex binds these two itself, outside Command, and so does every
         // other tabbed thing.
         bind("ctrl+tab", "client.tab.next"),
@@ -490,6 +572,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn copy_and_select_all_are_declared_parsed_and_bound_on_both_layers() {
+        let declared: Vec<_> = catalogue().into_iter().map(|declared| declared.name).collect();
+        for name in ["pane.copy", "pane.select_all"] {
+            assert!(declared.contains(&name), "{name} is declared");
+        }
+        assert_eq!(Action::parse("pane.copy", None), Some(Action::Copy));
+        assert_eq!(Action::parse("pane.select_all", None), Some(Action::SelectAll));
+        let bound = |bindings: Vec<Bound>, action: &str| bindings.iter().any(|bound| bound.action == action);
+        for action in ["pane.copy", "pane.select_all"] {
+            assert!(bound(super_bindings(), action), "{action} on the super layer");
+            assert!(bound(fallback_bindings(), action), "{action} on the fallback layer");
+        }
+    }
+
+    #[test]
+    fn find_is_declared_parsed_and_bound_on_both_layers() {
+        let declared: Vec<_> = catalogue().into_iter().map(|declared| declared.name).collect();
+        for name in ["pane.find", "pane.find_next", "pane.find_previous"] {
+            assert!(declared.contains(&name), "{name} is declared");
+        }
+        assert_eq!(Action::parse("pane.find", None), Some(Action::Find));
+        assert_eq!(Action::parse("pane.find_next", None), Some(Action::FindNext));
+        assert_eq!(Action::parse("pane.find_previous", None), Some(Action::FindPrevious));
+        let bound = |bindings: Vec<Bound>, action: &str| bindings.iter().any(|bound| bound.action == action);
+        assert!(bound(super_bindings(), "pane.find") && bound(fallback_bindings(), "pane.find"));
     }
 
     /// A key this client can't read is a key that never fires: the dispatcher
@@ -589,6 +699,20 @@ mod tests {
             "dev_layout",
         ] {
             assert_eq!(Action::parse(name, None), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_border_can_be_moved_each_way_from_the_palette_or_a_key() {
+        for (name, direction) in [
+            ("pane.resize.left", Direction::Left),
+            ("pane.resize.right", Direction::Right),
+            ("pane.resize.up", Direction::Up),
+            ("pane.resize.down", Direction::Down),
+        ] {
+            assert_eq!(Action::parse(name, None), Some(Action::ResizePane(direction)));
+            let declared = catalogue().into_iter().find(|declared| declared.name == name);
+            assert!(declared.is_some_and(|declared| declared.args.is_none()), "{name}");
         }
     }
 

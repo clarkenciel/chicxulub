@@ -22,7 +22,7 @@ use crate::transport::{Transport, UnixTransport};
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::SinkExt;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::mpsc;
@@ -42,6 +42,9 @@ const RECONNECT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(5
 /// The server holds a stream for 60 seconds, so there is room to be patient.
 const RESUME_ATTEMPTS: u32 = 4;
 
+/// How far a key moves a border: a twentieth of the split it is in.
+const RESIZE_STEP: f32 = 0.05;
+
 /// What the UI asks the server to do.
 ///
 /// `PartialEq` so that a test can say which command a key press asked for.
@@ -60,8 +63,21 @@ pub enum Command {
     Resize { block_id: String, cols: u16, rows: u16, cell_width_px: u32, cell_height_px: u32 },
     /// Show a different session.
     SelectSession(String),
+    /// A new tab in this session, which need not be the one being shown.
+    NewTabIn(String),
     /// Rebuild a block's grid from the server's own screen.
     Resync(String),
+    /// Move the border between two blocks (`session.resize_pane`): the share
+    /// of their split the `before` side gets.
+    ResizePane {
+        direction: crate::session::Direction,
+        before: String,
+        after: String,
+        ratio: f32,
+    },
+    /// Move a floating layer (`session.resize_layer`), to `[x, y, w, h]`
+    /// fractions of the window.
+    ResizeLayer { layer_id: String, bounds: [f64; 4] },
     /// One of this client's own actions, bound to a key.
     Act(Action),
     /// One of this client's own actions, applied to this block instead of the
@@ -84,6 +100,9 @@ pub enum Command {
     RenameSession(String),
     /// Answer a prompt a Lua action asked this client to show.
     Reply { call_id: String, result: Value },
+    /// Stop waiting out the backoff and try to reach the server now. Only
+    /// meaningful while the connection is down; anywhere else it is ignored.
+    RetryNow,
 }
 
 /// What asked for an action, which a configuration file action reads as
@@ -111,8 +130,12 @@ pub enum Event {
     /// Who this client is, and what every client calls itself, so a pane can
     /// tell its owner is someone else and say who. Sent at every attach.
     Client { id: String, labels: HashMap<String, String> },
-    /// The session's structure, whenever it changes.
+    /// The shown session's structure, whenever it changes.
     View(Arc<SessionView>),
+    /// The structure of a session that is *not* shown, whenever it changes.
+    /// Its windows and its blocks, and nothing more: no stream is opened for
+    /// any of them.
+    Outline(Arc<SessionView>),
     /// Every session on the server, and which one is being shown.
     Sessions { sessions: Vec<SessionSummary>, current: String },
     /// A block that is now drawn, and the grid to read it from.
@@ -149,8 +172,10 @@ pub enum Status {
     Connecting,
     Online,
     /// The connection dropped and is being made again. Everything on screen is
-    /// as stale as the moment it dropped.
-    Reconnecting { attempt: u32, reason: String },
+    /// as stale as the moment it dropped. `retry_in` is how long the backend
+    /// waits before attempt `attempt + 1`; there is no attempt limit, so the
+    /// loop never gives up.
+    Reconnecting { attempt: u32, reason: String, retry_in: std::time::Duration },
 }
 
 impl Status {
@@ -159,7 +184,7 @@ impl Status {
         match self {
             Self::Online => None,
             Self::Connecting => Some("connecting…".to_owned()),
-            Self::Reconnecting { attempt, reason } => {
+            Self::Reconnecting { attempt, reason, .. } => {
                 Some(format!("reconnecting (attempt {attempt}): {reason}"))
             }
         }
@@ -208,7 +233,7 @@ type Output = iced::futures::channel::mpsc::Sender<Event>;
 /// them. Reconnecting presents the `reconnect_token` from the last welcome,
 /// which continues the same client; events that happened meanwhile are gone,
 /// so every reconnect reads the state again.
-pub async fn run(endpoint: String, mut output: Output) {
+pub async fn run(endpoint: String, requested: Option<String>, mut output: Output) {
     let transport: Arc<dyn Transport> = match UnixTransport::new(&endpoint) {
         Ok(transport) => Arc::new(transport),
         Err(error) => {
@@ -231,6 +256,7 @@ pub async fn run(endpoint: String, mut output: Output) {
         let _ = output.send(Event::Status(Status::Connecting)).await;
         let outcome = serve(
             Arc::clone(&transport),
+            requested.as_deref(),
             &mut commands,
             &mut token,
             &mut output,
@@ -245,18 +271,63 @@ pub async fn run(endpoint: String, mut output: Output) {
                 attempt += 1;
                 let wait = backoff(attempt);
                 let sent = output
-                    .send(Event::Status(Status::Reconnecting { attempt, reason }))
+                    .send(Event::Status(Status::Reconnecting { attempt, reason, retry_in: wait }))
                     .await;
                 if sent.is_err() {
                     return;
                 }
-                tokio::time::sleep(wait).await;
+                if !wait_or_retry(wait, &mut commands).await {
+                    return;
+                }
             }
         }
         // Keys typed while the connection was down are stale: sending them on
         // reconnect would type them into a terminal minutes later.
         while commands.try_recv().is_ok() {}
     }
+}
+
+/// Waits out the backoff, or less if the person asks to retry now. Anything
+/// else typed meanwhile is dropped, as it would be after the wait. `false`
+/// when the UI has gone away.
+async fn wait_or_retry(
+    wait: std::time::Duration,
+    commands: &mut mpsc::UnboundedReceiver<Command>,
+) -> bool {
+    let sleep = tokio::time::sleep(wait);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            () = &mut sleep => return true,
+            command = commands.recv() => match command {
+                None => return false,
+                Some(Command::RetryNow) => return true,
+                Some(_) => {}
+            },
+        }
+    }
+}
+
+/// Commands in the order they were sent, less every `ResizePane` that a later
+/// one for the same pair of blocks overtakes. Only the latest ratio of a drag
+/// is worth a call, and nothing else is dropped or moved.
+fn coalesce(commands: Vec<Command>) -> Vec<Command> {
+    let same = |a: &Command, b: &Command| match (a, b) {
+        (
+            Command::ResizePane { direction: d1, before: b1, after: a1, .. },
+            Command::ResizePane { direction: d2, before: b2, after: a2, .. },
+        ) => d1 == d2 && b1 == b2 && a1 == a2,
+        (Command::ResizeLayer { layer_id: l1, .. }, Command::ResizeLayer { layer_id: l2, .. }) => l1 == l2,
+        _ => false,
+    };
+    let mut kept = Vec::with_capacity(commands.len());
+    for (index, command) in commands.iter().enumerate() {
+        if commands[index + 1..].iter().any(|later| same(command, later)) {
+            continue;
+        }
+        kept.push(command.clone());
+    }
+    kept
 }
 
 /// How long to wait before the next attempt. Doubles up to
@@ -271,6 +342,7 @@ fn backoff(attempt: u32) -> std::time::Duration {
 
 async fn serve(
     transport: Arc<dyn Transport>,
+    requested: Option<&str>,
     commands: &mut mpsc::UnboundedReceiver<Command>,
     token: &mut Option<String>,
     output: &mut Output,
@@ -291,7 +363,11 @@ async fn serve(
         .call(
             "session.bootstrap",
             json!({
-                "event_scope": "session",
+                // `all`, not `session`: only `all` delivers `block_event` from
+                // sessions this client is not attached to, which is what keeps
+                // a blocked agent in another session visible. It also brings
+                // `client_joined`, `client_left` and `client_changed`.
+                "event_scope": "all",
                 "data_tickets": [{
                     "creator_name": "com.superlogical.terminal",
                     "data_ref_id": "terminal",
@@ -302,7 +378,7 @@ async fn serve(
         .await?
         .payload;
 
-    let view = open_session(&control, &bootstrap).await?;
+    let view = open_session(&control, &bootstrap, requested).await?;
 
     let mut state = Backend {
         transport,
@@ -316,6 +392,10 @@ async fn serve(
         streams: HashMap::new(),
         keymap_hash: String::new(),
         info: HashMap::new(),
+        client_id,
+        outlines: Outlines::default(),
+        listed: Vec::new(),
+        work: VecDeque::new(),
     };
 
     state.apply_view(output).await?;
@@ -324,11 +404,14 @@ async fn serve(
     // new `instance_id`, and its configuration file may have changed while we
     // were away.
     state.send_keymap(output).await;
-    state.send_clients(client_id, output).await;
+    state.send_clients(output).await;
     let _ = output.send(Event::Status(Status::Online)).await;
 
     loop {
         tokio::select! {
+            // Events and commands first: the background reading of other
+            // sessions only runs when nothing else is waiting.
+            biased;
             event = events.recv() => {
                 // The control task has stopped, which means the connection
                 // went: reconnect rather than give up.
@@ -340,9 +423,84 @@ async fn serve(
             command = commands.recv() => {
                 // The UI dropped its sender, so the window has closed.
                 let Some(command) = command else { return Ok(()) };
-                state.on_command(command, output).await;
+                // A drag sends a border's ratio at every step, and each call
+                // waits for the last. Whatever piled up behind one is
+                // answered once, with the latest ratio for each border.
+                let mut batch = vec![command];
+                while let Ok(more) = commands.try_recv() {
+                    batch.push(more);
+                }
+                for command in coalesce(batch) {
+                    state.on_command(command, output).await;
+                }
+            }
+            _ = std::future::ready(()), if state.has_work() => {
+                state.work_one(output).await;
             }
         }
+    }
+}
+
+/// Resolves what `--session` was given against the server's sessions.
+///
+/// Accepts a full id (`session:<uuid>`), a bare uuid, a unique id prefix, or a
+/// label. `None` asks for nothing, so the caller keeps its default choice.
+/// Anything that matches more than one session, or none, is an error that
+/// lists the candidates: two sessions can share a label, and guessing between
+/// them is exactly what made the wrong one show.
+pub fn resolve_session(
+    requested: Option<&str>,
+    sessions: &[SessionSummary],
+) -> Result<Option<String>, String> {
+    let Some(requested) = requested else { return Ok(None) };
+    let wanted = requested.trim();
+    let bare = wanted.strip_prefix("session:").unwrap_or(wanted);
+    let bare_id = |s: &SessionSummary| {
+        s.session_id.strip_prefix("session:").unwrap_or(&s.session_id).to_owned()
+    };
+    let describe = |list: &[&SessionSummary]| {
+        list.iter()
+            .map(|s| {
+                if s.label.is_empty() {
+                    format!("  {}", s.session_id)
+                } else {
+                    format!("  {}  {}", s.session_id, s.label)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let all: Vec<&SessionSummary> = sessions.iter().collect();
+
+    // A whole id is never ambiguous, even if it is also a prefix of another.
+    if !bare.is_empty()
+        && let Some(found) = sessions.iter().find(|s| bare_id(s) == bare)
+    {
+        return Ok(Some(found.session_id.clone()));
+    }
+
+    let by_id = |s: &SessionSummary| !bare.is_empty() && bare_id(s).starts_with(bare);
+    // `session:` marks an id, so it never names a label.
+    let by_label = |s: &SessionSummary| {
+        !wanted.starts_with("session:") && !s.label.is_empty() && s.label == wanted
+    };
+    let matches: Vec<&SessionSummary> =
+        sessions.iter().filter(|s| by_id(s) || by_label(s)).collect();
+
+    match matches.as_slice() {
+        [one] => Ok(Some(one.session_id.clone())),
+        [] if all.is_empty() => {
+            Err(format!("no session matches '{requested}': the server has no sessions"))
+        }
+        [] => Err(format!(
+            "no session matches '{requested}'. the server has:\n{}",
+            describe(&all)
+        )),
+        many => Err(format!(
+            "'{requested}' matches {} sessions, so it is ambiguous. use a full session id:\n{}",
+            many.len(),
+            describe(many)
+        )),
     }
 }
 
@@ -354,7 +512,19 @@ async fn serve(
 /// that one leaves the client with nothing to draw while another session holds
 /// the real terminal, so prefer a session that has windows, and give the one
 /// we land on a window if none has any.
-async fn open_session(control: &ControlClient, bootstrap: &Value) -> Result<SessionView> {
+async fn open_session(
+    control: &ControlClient,
+    bootstrap: &Value,
+    requested: Option<&str>,
+) -> Result<SessionView> {
+    // An explicit choice beats the default, which exists only to avoid a
+    // dead session when nobody chose. An empty chosen session still gets a
+    // window rather than a blank screen.
+    if let Some(wanted) = requested {
+        let view = attach_session(control, wanted).await?;
+        return if view.windows.is_empty() { add_window(control, view).await } else { Ok(view) };
+    }
+
     let selected = bootstrap
         .get("selected_session")
         .and_then(|selected| selected.get("view"))
@@ -510,8 +680,62 @@ struct Backend {
     /// The hash of the configuration file the held keymap came from, so a
     /// `keymap_changed` event that changes nothing can be ignored.
     keymap_hash: String,
-    /// What the server knows about each visible terminal besides its screen.
+    /// What the server knows about each terminal in every session, shown or
+    /// not, besides its screen.
     info: HashMap<String, BlockInfo>,
+    /// This client's own ID, to tell it from the others in `client.list`.
+    client_id: String,
+    /// The latest view of every session that is not the one shown.
+    outlines: Outlines,
+    /// The IDs of the server's sessions, as last listed.
+    listed: Vec<String>,
+    /// What is left to read about the other sessions, one item at a time.
+    work: VecDeque<Work>,
+}
+
+/// One piece of background reading about a session that is not shown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Work {
+    /// Read the session's view.
+    View(String),
+    /// Read what a block in the session is doing.
+    Info { session_id: String, block_id: String },
+}
+
+/// The views of the sessions that are not shown.
+///
+/// They are kept current from `session_view_changed`, which carries only a
+/// revision, so a view is read again only when the revision is newer.
+#[derive(Default)]
+struct Outlines {
+    views: HashMap<String, Arc<SessionView>>,
+}
+
+impl Outlines {
+    /// Whether a view at `revision` is news: none is held, or it is newer.
+    fn wants(&self, session_id: &str, revision: u64) -> bool {
+        self.views.get(session_id).is_none_or(|held| revision > held.revision)
+    }
+
+    /// Keeps a view read from the server, unless a newer one is held already.
+    /// Returns it when it was kept. A slow reply can land after a newer one.
+    fn accept(&mut self, view: SessionView) -> Option<Arc<SessionView>> {
+        if !self.wants(&view.session_id, view.revision) {
+            return None;
+        }
+        let view = Arc::new(view);
+        self.views.insert(view.session_id.clone(), Arc::clone(&view));
+        Some(view)
+    }
+
+    /// Forgets the sessions the server no longer has.
+    fn keep_only(&mut self, ids: &[String]) {
+        self.views.retain(|id, _| ids.contains(id));
+    }
+
+    fn terminals(&self) -> impl Iterator<Item = &str> {
+        self.views.values().flat_map(|view| view.terminals())
+    }
 }
 
 impl Backend {
@@ -571,6 +795,16 @@ impl Backend {
             return Ok(());
         }
 
+        // Another client came, went or changed. The list is short and the
+        // events rare, so read it again rather than patch it.
+        if matches!(
+            event.payload.name.as_str(),
+            "client_joined" | "client_left" | "client_changed"
+        ) {
+            self.send_clients(output).await;
+            return Ok(());
+        }
+
         // Events about the set of sessions, rather than about one session.
         if matches!(
             event.payload.name.as_str(),
@@ -589,10 +823,7 @@ impl Backend {
             return Ok(());
         };
         if session_event.session_id != self.session_id {
-            // Another session's label changed, so the switcher needs it.
-            if session_event.event.name == "session_label_changed" {
-                self.send_sessions(output).await;
-            }
+            self.on_other_session_event(session_event, output).await;
             return Ok(());
         }
         if session_event.event.name == "session_label_changed" {
@@ -622,6 +853,119 @@ impl Backend {
             }
         }
         Ok(())
+    }
+
+    /// An event from a session that is not shown.
+    ///
+    /// Only structure and block info are kept up: a view that has changed is
+    /// read again (once, however many changes land first), and what a
+    /// terminal reports about itself is applied to the info already held.
+    async fn on_other_session_event(
+        &mut self,
+        session_event: proto::SessionEvent,
+        output: &mut Output,
+    ) {
+        let session_id = session_event.session_id;
+        let event = session_event.event;
+        match event.name.as_str() {
+            // The switcher needs the new name.
+            "session_label_changed" => self.send_sessions(output).await,
+            "session_view_changed" => {
+                let revision = event
+                    .payload
+                    .as_ref()
+                    .and_then(|payload| payload.get("revision"))
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if self.outlines.wants(&session_id, revision) {
+                    self.enqueue(Work::View(session_id));
+                }
+            }
+            _ => {
+                if let Some(block_event) = event.as_block_event()
+                    // A copy in a session nobody is looking at is not for this
+                    // clipboard.
+                    && block_event.name != "clipboard_written"
+                {
+                    self.on_block_event(block_event, output).await;
+                }
+            }
+        }
+    }
+
+    fn enqueue(&mut self, work: Work) {
+        if !self.work.contains(&work) {
+            self.work.push_back(work);
+        }
+    }
+
+    fn has_work(&self) -> bool {
+        !self.work.is_empty()
+    }
+
+    /// Does the next piece of background reading, and only that. One call
+    /// chain at a time, in between everything else, so that a server with
+    /// hundreds of terminals is read over a while rather than all at once.
+    async fn work_one(&mut self, output: &mut Output) {
+        let Some(work) = self.work.pop_front() else { return };
+        match work {
+            Work::View(session_id) => {
+                if session_id == self.session_id || !self.listed.contains(&session_id) {
+                    return;
+                }
+                let view = match self
+                    .control
+                    .call("session.view", json!({ "session_id": session_id }))
+                    .await
+                    .map(|reply| serde_json::from_value::<SessionView>(reply.payload))
+                {
+                    Ok(Ok(view)) => view,
+                    Ok(Err(error)) => {
+                        eprintln!("chicxulub: reading the view of {session_id}: {error}");
+                        return;
+                    }
+                    Err(error) => {
+                        eprintln!("chicxulub: reading the view of {session_id}: {error:#}");
+                        return;
+                    }
+                };
+                let Some(view) = self.outlines.accept(view) else { return };
+                for block_id in view.terminals() {
+                    if !self.info.contains_key(block_id) {
+                        self.enqueue(Work::Info {
+                            session_id: session_id.clone(),
+                            block_id: block_id.to_owned(),
+                        });
+                    }
+                }
+                self.prune_info();
+                let _ = output.send(Event::Outline(view)).await;
+            }
+            Work::Info { session_id, block_id } => {
+                // It may have been read since this was queued, or have gone.
+                if self.info.contains_key(&block_id) || !self.holds(&block_id) {
+                    return;
+                }
+                self.fetch_info(&session_id, &block_id, output).await;
+            }
+        }
+    }
+
+    /// Whether any session this client holds a view of has the block.
+    fn holds(&self, block_id: &str) -> bool {
+        self.view.terminals().contains(&block_id)
+            || self.outlines.terminals().any(|held| held == block_id)
+    }
+
+    /// Forgets what blocks were doing once no session holds them.
+    fn prune_info(&mut self) {
+        let held: HashSet<&str> = self
+            .view
+            .terminals()
+            .into_iter()
+            .chain(self.outlines.terminals())
+            .collect();
+        self.info.retain(|block_id, _| held.contains(block_id.as_str()));
     }
 
     /// Applies what a terminal reported about itself.
@@ -733,26 +1077,26 @@ impl Backend {
     /// Four calls, each the "call it once" half of a method that has an event
     /// to follow. A block that answers none of them still gets an empty entry,
     /// so its events have somewhere to land.
-    async fn fetch_info(&mut self, block_id: &str, output: &mut Output) {
+    async fn fetch_info(&mut self, session_id: &str, block_id: &str, output: &mut Output) {
         let mut info = BlockInfo::default();
 
-        if let Ok(reply) = self.block_call("title", block_id).await {
+        if let Ok(reply) = self.block_call(session_id, "title", block_id).await {
             info.set_title(Some(&reply));
         }
-        if let Ok(reply) = self.block_call("pwd", block_id).await {
+        if let Ok(reply) = self.block_call(session_id, "pwd", block_id).await {
             info.set_pwd(Some(&reply));
         }
-        match self.block_call("program_status", block_id).await {
+        match self.block_call(session_id, "program_status", block_id).await {
             Ok(reply) => info.set_statuses(&reply),
             Err(error) => eprintln!("chicxulub: reading program status of {block_id}: {error:#}"),
         }
-        if let Ok(reply) = self.block_call("ports", block_id).await {
+        if let Ok(reply) = self.block_call(session_id, "ports", block_id).await {
             info.set_ports(Some(&reply));
         }
         // What is actually running. `title` and `pwd` hold only what a
         // program reported, and a shell without shell integration reports
         // neither, so without this most panes have no name at all.
-        if let Ok(reply) = self.block_call("process", block_id).await {
+        if let Ok(reply) = self.block_call(session_id, "process", block_id).await {
             info.set_process(Some(&reply));
         }
 
@@ -781,12 +1125,12 @@ impl Backend {
     }
 
     /// One `com.superlogical.terminal` method on a block, with no arguments.
-    async fn block_call(&self, method: &str, block_id: &str) -> Result<Value> {
+    async fn block_call(&self, session_id: &str, method: &str, block_id: &str) -> Result<Value> {
         Ok(self
             .control
             .call_block(
                 &format!("com.superlogical.terminal.{method}"),
-                &self.session_id,
+                session_id,
                 block_id,
                 json!({}),
             )
@@ -822,8 +1166,15 @@ impl Backend {
             Some(
                 Action::Scroll(_)
                 | Action::Paste
+                | Action::Copy
+                | Action::SelectAll
+                | Action::Find
+                | Action::FindNext
+                | Action::FindPrevious
                 | Action::TogglePalette
                 | Action::Settings
+                | Action::ToggleSidebar
+                | Action::FoldSession
                 | Action::RenameSession
                 | Action::ForwardKey,
             ) => Err(format!("{name} can only be run from the keyboard")),
@@ -934,6 +1285,27 @@ impl Backend {
                     )
                     .await
                     .map(|_| ())
+            }
+
+            // The border next to the pane moves one step, through the same
+            // method a drag uses. A pane with no split that way has none to
+            // move, and nothing is sent.
+            Action::ResizePane(direction) => {
+                let (axis, sign) = match direction {
+                    Direction::Left => (crate::session::Direction::Horizontal, -1.0),
+                    Direction::Right => (crate::session::Direction::Horizontal, 1.0),
+                    Direction::Up => (crate::session::Direction::Vertical, -1.0),
+                    Direction::Down | Direction::Auto => (crate::session::Direction::Vertical, 1.0),
+                };
+                let Some(block_id) = focused else { return Ok(()) };
+                let Some((border, ratio)) = self
+                    .view
+                    .active_window()
+                    .and_then(|window| window.nudge(&block_id, axis, sign, RESIZE_STEP))
+                else {
+                    return Ok(());
+                };
+                self.resize_pane(axis, &border.before_block, &border.after_block, ratio).await
             }
 
             Action::ZoomPane => self
@@ -1079,8 +1451,15 @@ impl Backend {
             // to forward is sent as a key.
             Action::Scroll(_)
             | Action::Paste
+            | Action::Copy
+            | Action::SelectAll
+            | Action::Find
+            | Action::FindNext
+            | Action::FindPrevious
             | Action::TogglePalette
             | Action::Settings
+            | Action::ToggleSidebar
+            | Action::FoldSession
             | Action::RenameSession
             | Action::ForwardKey => Ok(()),
         }
@@ -1108,7 +1487,7 @@ impl Backend {
     /// Tells the UI who this client is and what the others are called, so a
     /// pane owned by another client can say whose size it follows. Best
     /// effort: without the labels a pane says "another client".
-    async fn send_clients(&self, id: String, output: &mut Output) {
+    async fn send_clients(&self, output: &mut Output) {
         let mut labels = HashMap::new();
         if let Ok(reply) = self.control.call("client.list", json!({})).await
             && let Some(clients) = reply.payload.get("clients").and_then(Value::as_array)
@@ -1134,7 +1513,7 @@ impl Backend {
                 }
             }
         }
-        let _ = output.send(Event::Client { id, labels }).await;
+        let _ = output.send(Event::Client { id: self.client_id.clone(), labels }).await;
     }
 
     /// Reads what each key does and tells the UI.
@@ -1169,7 +1548,7 @@ impl Backend {
     }
 
     /// Tells the UI every session on the server, and which one it is showing.
-    async fn send_sessions(&self, output: &mut Output) {
+    async fn send_sessions(&mut self, output: &mut Output) {
         let sessions = match self.control.call("session.list", json!({})).await {
             Ok(reply) => reply
                 .payload
@@ -1184,6 +1563,19 @@ impl Backend {
                 return;
             }
         };
+        // Sessions the server has dropped take their views with them, and
+        // ones this client has not read yet are queued to be.
+        self.listed = sessions.iter().map(|s| s.session_id.clone()).collect();
+        self.outlines.keep_only(&self.listed);
+        self.work.retain(|work| match work {
+            Work::View(id) | Work::Info { session_id: id, .. } => self.listed.contains(id),
+        });
+        self.prune_info();
+        for id in self.listed.clone() {
+            if id != self.session_id && self.outlines.wants(&id, 0) {
+                self.enqueue(Work::View(id));
+            }
+        }
         let _ = output
             .send(Event::Sessions { sessions, current: self.session_id.clone() })
             .await;
@@ -1211,9 +1603,14 @@ impl Backend {
         view: SessionView,
         output: &mut Output,
     ) -> Result<()> {
-        self.session_id = view.session_id.clone();
-        self.revision = view.revision;
-        self.view = Arc::new(view);
+        let before = std::mem::replace(&mut self.view, Arc::new(view));
+        self.session_id = self.view.session_id.clone();
+        self.revision = self.view.revision;
+        // The session we are leaving is still read, as an outline.
+        self.outlines.views.remove(&self.session_id);
+        if before.session_id != self.session_id {
+            self.outlines.views.insert(before.session_id.clone(), before);
+        }
         // Tickets were issued for the session we are leaving.
         self.tickets.clear();
         self.apply_view(output).await
@@ -1363,12 +1760,13 @@ impl Backend {
         let known: Vec<String> =
             self.view.terminals().into_iter().map(str::to_owned).collect();
 
-        self.info.retain(|block_id, _| known.contains(block_id));
+        self.prune_info();
+        let session_id = self.session_id.clone();
         for block_id in &known {
             if self.info.contains_key(block_id) {
                 continue;
             }
-            self.fetch_info(block_id, output).await;
+            self.fetch_info(&session_id, block_id, output).await;
         }
     }
 
@@ -1468,6 +1866,34 @@ impl Backend {
         Ok(())
     }
 
+    /// `session.resize_pane`, which the server answers by moving the border
+    /// and sending the view.
+    async fn resize_pane(
+        &mut self,
+        direction: crate::session::Direction,
+        before: &str,
+        after: &str,
+        ratio: f32,
+    ) -> Result<()> {
+        let direction = match direction {
+            crate::session::Direction::Horizontal => "horizontal",
+            crate::session::Direction::Vertical => "vertical",
+        };
+        self.control
+            .call(
+                "session.resize_pane",
+                json!({
+                    "session_id": self.session_id,
+                    "direction": direction,
+                    "before_block_id": before,
+                    "after_block_id": after,
+                    "ratio": ratio,
+                }),
+            )
+            .await
+            .map(|_| ())
+    }
+
     async fn on_command(&mut self, command: Command, output: &mut Output) {
         let focused = self
             .view
@@ -1530,7 +1956,24 @@ impl Backend {
                 result
             }
 
+            Command::NewTabIn(session_id) => self
+                .control
+                .call(
+                    "session.new_window",
+                    json!({
+                        "session_id": session_id,
+                        "layout": {
+                            "block": { "flavor": "com.superlogical.terminal.shell" }
+                        },
+                        "focus": true,
+                    }),
+                )
+                .await
+                .map(|_| ()),
+
             Command::Act(action) => self.act(action, output).await,
+            // Nothing is waiting to be cut short while connected.
+            Command::RetryNow => Ok(()),
             Command::Own(block_id) => self
                 .control
                 .call(
@@ -1620,6 +2063,23 @@ impl Backend {
                 }
                 result
             }
+
+            Command::ResizePane { direction, before, after, ratio } => {
+                self.resize_pane(direction, &before, &after, ratio).await
+            }
+
+            Command::ResizeLayer { layer_id, bounds } => self
+                .control
+                .call(
+                    "session.resize_layer",
+                    json!({
+                        "session_id": self.session_id,
+                        "layer_id": layer_id,
+                        "bounds": bounds,
+                    }),
+                )
+                .await
+                .map(|_| ()),
 
             Command::Resize { block_id, cols, rows, cell_width_px, cell_height_px } => {
                 // Resize our own grid at once so the view doesn't lag; the
@@ -2068,6 +2528,140 @@ fn names_session(payload: Option<&Value>, session_id: &str) -> bool {
 mod tests {
     use super::*;
 
+    fn pane_resize(before: &str, ratio: f32) -> Command {
+        Command::ResizePane {
+            direction: crate::session::Direction::Horizontal,
+            before: before.into(),
+            after: "z".into(),
+            ratio,
+        }
+    }
+
+    #[test]
+    fn a_drag_that_piled_up_is_answered_once_with_its_latest_ratio() {
+        let queue = vec![
+            pane_resize("a", 0.4),
+            Command::FocusBlock("x".into()),
+            pane_resize("a", 0.5),
+            pane_resize("b", 0.3),
+            pane_resize("a", 0.6),
+            Command::Paste("p".into()),
+        ];
+        // The older ratios for `a` go; the order of the rest is as sent.
+        assert_eq!(
+            coalesce(queue),
+            vec![
+                Command::FocusBlock("x".into()),
+                pane_resize("b", 0.3),
+                pane_resize("a", 0.6),
+                Command::Paste("p".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_layer_move_is_never_dropped_for_another_layers() {
+        let moved = |layer: &str, x: f64| Command::ResizeLayer {
+            layer_id: layer.into(),
+            bounds: [x, 0.0, 0.5, 0.5],
+        };
+        assert_eq!(
+            coalesce(vec![moved("l1", 0.1), moved("l2", 0.2), moved("l1", 0.3)]),
+            vec![moved("l2", 0.2), moved("l1", 0.3)]
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_now_cuts_the_backoff_short_and_drops_what_else_was_typed() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        tx.send(Command::Paste("stale".into())).unwrap();
+        tx.send(Command::RetryNow).unwrap();
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            wait_or_retry(std::time::Duration::from_secs(60), &mut rx),
+        )
+        .await;
+        assert_eq!(waited, Ok(true), "it should not wait out a minute");
+    }
+
+    #[tokio::test]
+    async fn the_backoff_is_waited_out_when_nobody_asks_and_ends_if_the_ui_is_gone() {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        assert!(wait_or_retry(std::time::Duration::from_millis(20), &mut rx).await);
+        drop(tx);
+        assert!(!wait_or_retry(std::time::Duration::from_secs(60), &mut rx).await);
+    }
+
+    fn sess(id: &str, label: &str) -> SessionSummary {
+        SessionSummary { session_id: id.into(), label: label.into() }
+    }
+
+    fn fleet() -> Vec<SessionSummary> {
+        vec![
+            sess("session:aaaa1111-0000-4000-8000-000000000001", "work"),
+            sess("session:aaaa2222-0000-4000-8000-000000000002", "work"),
+            sess("session:bbbb3333-0000-4000-8000-000000000003", "demo"),
+        ]
+    }
+
+    #[test]
+    fn a_session_is_found_by_full_id_bare_uuid_or_unique_prefix() {
+        let sessions = fleet();
+        let demo = Some("session:bbbb3333-0000-4000-8000-000000000003".to_string());
+        for ask in [
+            "session:bbbb3333-0000-4000-8000-000000000003",
+            "bbbb3333-0000-4000-8000-000000000003",
+            "bbbb",
+            "session:bbbb",
+        ] {
+            assert_eq!(resolve_session(Some(ask), &sessions), Ok(demo.clone()), "{ask}");
+        }
+    }
+
+    #[test]
+    fn a_session_is_found_by_exact_label() {
+        assert_eq!(
+            resolve_session(Some("demo"), &fleet()),
+            Ok(Some("session:bbbb3333-0000-4000-8000-000000000003".into()))
+        );
+    }
+
+    #[test]
+    fn a_shared_label_is_an_error_naming_both() {
+        let error = resolve_session(Some("work"), &fleet()).unwrap_err();
+        assert!(error.contains("ambiguous"), "{error}");
+        assert!(error.contains("aaaa1111") && error.contains("aaaa2222"), "{error}");
+        assert!(!error.contains("bbbb3333"), "{error}");
+    }
+
+    #[test]
+    fn a_shared_prefix_is_an_error() {
+        let error = resolve_session(Some("aaaa"), &fleet()).unwrap_err();
+        assert!(error.contains("ambiguous") && error.contains("aaaa1111"), "{error}");
+        // A longer prefix settles it.
+        assert!(resolve_session(Some("aaaa2"), &fleet()).unwrap().is_some());
+    }
+
+    #[test]
+    fn nothing_matching_lists_what_exists() {
+        let error = resolve_session(Some("nope"), &fleet()).unwrap_err();
+        assert!(error.contains("'nope'"), "{error}");
+        assert!(error.contains("demo") && error.contains("aaaa1111"), "{error}");
+        assert!(resolve_session(Some("x"), &[]).unwrap_err().contains("no sessions"));
+    }
+
+    #[test]
+    fn session_prefix_marks_an_id_and_blank_matches_nothing() {
+        assert!(resolve_session(Some("session:demo"), &fleet()).is_err());
+        assert!(resolve_session(Some(""), &fleet()).is_err());
+    }
+
+    #[test]
+    fn no_request_keeps_the_default_choice() {
+        assert_eq!(resolve_session(None, &fleet()), Ok(None));
+        assert_eq!(resolve_session(None, &[]), Ok(None));
+    }
+
     #[test]
     fn hex_colors_parse_with_and_without_a_hash() {
         assert_eq!(parse_hex("ff0000"), Some([255, 0, 0]));
@@ -2129,3 +2723,83 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod outline_tests {
+    use super::*;
+
+    fn view(session_id: &str, revision: u64, block: &str) -> SessionView {
+        serde_json::from_value(json!({
+            "session_id": session_id,
+            "revision": revision,
+            "windows": [{
+                "window_id": format!("window:{session_id}"),
+                "layers": [{
+                    "layer_id": "layer", "kind": "tiled", "bounds": [0, 0, 1, 1],
+                    "blocks": [{
+                        "block_id": block,
+                        "creator_name": "com.superlogical.terminal",
+                    }],
+                }],
+            }],
+        }))
+        .expect("a view")
+    }
+
+    #[test]
+    fn views_of_several_sessions_are_held_at_once() {
+        let mut held = Outlines::default();
+        assert!(held.accept(view("session:a", 1, "block:a")).is_some());
+        assert!(held.accept(view("session:b", 7, "block:b")).is_some());
+        assert_eq!(held.views.len(), 2);
+        let mut blocks: Vec<&str> = held.terminals().collect();
+        blocks.sort_unstable();
+        assert_eq!(blocks, ["block:a", "block:b"]);
+    }
+
+    #[test]
+    fn a_view_changed_for_a_session_not_shown_replaces_its_view() {
+        let mut held = Outlines::default();
+        held.accept(view("session:b", 3, "block:old"));
+        // `session_view_changed` carries only a revision; a newer one is news.
+        assert!(held.wants("session:b", 4));
+        let kept = held.accept(view("session:b", 4, "block:new")).expect("newer");
+        assert_eq!(kept.revision, 4);
+        assert_eq!(held.terminals().collect::<Vec<_>>(), ["block:new"]);
+    }
+
+    #[test]
+    fn a_stale_or_repeated_revision_is_ignored() {
+        let mut held = Outlines::default();
+        held.accept(view("session:b", 5, "block:five"));
+        assert!(!held.wants("session:b", 5), "a revision already held");
+        assert!(!held.wants("session:b", 4), "an older one");
+        // A slow reply landing after a newer one must not win.
+        assert!(held.accept(view("session:b", 4, "block:four")).is_none());
+        assert_eq!(held.terminals().collect::<Vec<_>>(), ["block:five"]);
+        // A session never seen is always wanted.
+        assert!(held.wants("session:other", 0));
+    }
+
+    #[test]
+    fn sessions_the_server_dropped_are_forgotten() {
+        let mut held = Outlines::default();
+        held.accept(view("session:a", 1, "block:a"));
+        held.accept(view("session:b", 1, "block:b"));
+        held.keep_only(&["session:b".to_owned()]);
+        assert_eq!(held.terminals().collect::<Vec<_>>(), ["block:b"]);
+    }
+
+    #[test]
+    fn the_same_work_is_not_queued_twice() {
+        let mut queue: VecDeque<Work> = VecDeque::new();
+        let mut enqueue = |work: Work| {
+            if !queue.contains(&work) {
+                queue.push_back(work);
+            }
+        };
+        enqueue(Work::View("session:a".into()));
+        enqueue(Work::View("session:a".into()));
+        assert_eq!(queue.len(), 1);
+    }
+}

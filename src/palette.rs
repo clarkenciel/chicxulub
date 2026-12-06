@@ -37,6 +37,11 @@ pub struct Entry {
     pub category: String,
     /// Every key bound to it, ready to show.
     pub keys: Vec<String>,
+    /// The same keys as chips: one list per binding, one label per key.
+    pub chips: Vec<Vec<String>>,
+    /// Where a configuration file declared the action (`init.lua:12`). Empty
+    /// for every other.
+    pub source: String,
     pub run: Run,
     /// Everything the search matches against, already lowercased.
     haystack: String,
@@ -54,7 +59,27 @@ impl Entry {
     ) -> Self {
         let haystack =
             format!("{title} {name} {category} {keywords} {description}").to_lowercase();
-        Self { name, title, description, category, keys, run, haystack }
+        Self {
+            name,
+            title,
+            description,
+            category,
+            keys,
+            chips: Vec::new(),
+            source: String::new(),
+            run,
+            haystack,
+        }
+    }
+
+    /// What the row says after the title: the group, and for a configuration
+    /// action where it came from, as `Actions · init.lua:12`.
+    pub fn label(&self) -> String {
+        if self.source.is_empty() {
+            self.category.clone()
+        } else {
+            format!("{} \u{b7} {}", self.category, self.source)
+        }
     }
 
     /// The second line: what the action does, or the group it belongs to.
@@ -85,7 +110,7 @@ pub fn entries(keymap: &Keymap) -> Vec<Entry> {
         if action == Action::TogglePalette {
             continue;
         }
-        all.push(Entry::new(
+        let mut entry = Entry::new(
             declared.name.to_owned(),
             declared.title.to_owned(),
             declared.description.to_owned(),
@@ -93,7 +118,9 @@ pub fn entries(keymap: &Keymap) -> Vec<Entry> {
             declared.keywords,
             keymap.keys_for(declared.name, None),
             Run::Here(action),
-        ));
+        );
+        entry.chips = keymap.chips_for(declared.name, None);
+        all.push(entry);
     }
 
     for action in &keymap.actions {
@@ -101,7 +128,7 @@ pub fn entries(keymap: &Keymap) -> Vec<Entry> {
         if action.title.is_empty() || !action.takes_no_arguments() {
             continue;
         }
-        all.push(Entry::new(
+        let mut entry = Entry::new(
             action.name.clone(),
             action.title.clone(),
             action.description.clone(),
@@ -111,7 +138,14 @@ pub fn entries(keymap: &Keymap) -> Vec<Entry> {
             &action.keywords,
             keymap.keys_for(&action.name, None),
             Run::There(action.name.clone()),
-        ));
+        );
+        entry.chips = keymap.chips_for(&action.name, None);
+        // Only the configuration file's own say where they came from; a
+        // block creator's source is an identifier, not a place to look.
+        if action.kind == "lua" {
+            entry.source = action.source.clone().unwrap_or_default();
+        }
+        all.push(entry);
     }
 
     all.sort_by(|one, two| {
@@ -163,6 +197,43 @@ pub fn search<'a>(all: &'a [Entry], query: &str) -> Vec<&'a Entry> {
     // in: by category, then by title.
     found.sort_by_key(|(rank, _)| *rank);
     found.into_iter().map(|(_, entry)| entry).collect()
+}
+
+/// A run of text that is either what the search matched or is not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Piece {
+    pub text: String,
+    pub matched: bool,
+}
+
+/// Splits `text` into the runs a query matched and the runs between them, so
+/// a row can draw the matched letters differently.
+///
+/// The search is by whole words, so each word is marked where it first
+/// appears in the text. A word that only occurs in an entry's name or
+/// keywords marks nothing here.
+pub fn highlight(text: &str, query: &str) -> Vec<Piece> {
+    let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
+    let chars: Vec<char> = text.chars().collect();
+    let lower: Vec<char> = chars.iter().copied().map(fold).collect();
+    let mut marked = vec![false; chars.len()];
+    for word in query.split_whitespace() {
+        let word: Vec<char> = word.chars().map(fold).collect();
+        if word.is_empty() || word.len() > lower.len() {
+            continue;
+        }
+        if let Some(at) = lower.windows(word.len()).position(|window| window == word.as_slice()) {
+            marked[at..at + word.len()].iter_mut().for_each(|mark| *mark = true);
+        }
+    }
+    let mut pieces: Vec<Piece> = Vec::new();
+    for (c, matched) in chars.into_iter().zip(marked) {
+        match pieces.last_mut() {
+            Some(last) if last.matched == matched => last.text.push(c),
+            _ => pieces.push(Piece { text: c.to_string(), matched }),
+        }
+    }
+    pieces
 }
 
 /// How well an entry answers a query. Lower is better.
@@ -307,6 +378,33 @@ mod tests {
                 .iter()
                 .any(|entry| entry.name == "com.superlogical.terminal.reset")
         );
+    }
+
+    #[test]
+    fn the_letters_a_query_matched_are_surfaced() {
+        let pieces = highlight("Split Pane Right", "spl pane");
+        let shown: Vec<(&str, bool)> =
+            pieces.iter().map(|piece| (piece.text.as_str(), piece.matched)).collect();
+        assert_eq!(
+            shown,
+            vec![("Spl", true), ("it ", false), ("Pane", true), (" Right", false)]
+        );
+        // Nothing typed, nothing marked.
+        let none = highlight("Close", "");
+        assert_eq!(none.len(), 1);
+        assert!(!none[0].matched);
+    }
+
+    #[test]
+    fn a_configuration_action_names_its_source_and_keys_come_as_chips() {
+        let all = entries(&resolved());
+        let lua = named(&all, "ask_name").unwrap();
+        assert_eq!(lua.label(), "Actions \u{b7} init.lua:3");
+        // `ctrl+b` then `s`: a sequence is one chip per key.
+        assert_eq!(lua.chips, vec![vec!["ctrl+b".to_owned(), "s".to_owned()]]);
+        let split = named(&all, "pane.split.right").unwrap();
+        assert_eq!(split.chips, vec![vec!["super+d".to_owned()]]);
+        assert_eq!(split.label(), "Pane");
     }
 
     #[test]

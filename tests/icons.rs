@@ -122,6 +122,7 @@ fn every_glyph_draws_in_the_colour_it_was_given() {
     let color = t.fg;
     let all = [
         (Glyph::ChevronDown, "chevron-down"),
+        (Glyph::ChevronUp, "chevron-up"),
         (Glyph::ChevronRight, "chevron-right"),
         (Glyph::Minimize, "minimize"),
         (Glyph::Maximize, "maximize"),
@@ -183,7 +184,7 @@ fn stroke_width_scales_with_the_size() {
 #[test]
 fn bell_is_yellow_and_eighteen_pixels() {
     let t = theme();
-    let render = draw("icon-bell", icons::bell::<()>(&t));
+    let render = draw("icon-bell", icons::bell::<()>(theme::color(t.pop_yellow)));
     let area = square(18.0);
     assert!(render.contains(area, t.pop_yellow), "{}", render.sketch());
     let ink = render.ink_bounds(area, t.term_bg).unwrap();

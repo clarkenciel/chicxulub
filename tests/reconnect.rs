@@ -30,7 +30,7 @@ impl Harness {
     fn start(endpoint: &str) -> Self {
         let (output, events) = mpsc::channel::<Event>(256);
         let endpoint = endpoint.to_owned();
-        tokio::spawn(async move { backend::run(endpoint, output).await });
+        tokio::spawn(async move { backend::run(endpoint, None, output).await });
         Self {
             events,
             commands: None,

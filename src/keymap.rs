@@ -294,18 +294,30 @@ impl Keymap {
     /// A binding in a mode is skipped, as the dispatcher skips it: this client
     /// enters no modes, so those keys never run.
     pub fn keys_for(&self, action: &str, args: Option<&Value>) -> Vec<String> {
+        self.bound(action, args).map(|binding| describe_keys(&binding.keys)).collect()
+    }
+
+    /// The same bindings as [`Keymap::keys_for`], spelled for key chips: one
+    /// list per binding, one lowercase entry per key of its sequence.
+    pub fn chips_for(&self, action: &str, args: Option<&Value>) -> Vec<Vec<String>> {
+        self.bound(action, args).map(|binding| chip_keys(&binding.keys)).collect()
+    }
+
+    fn bound<'a>(
+        &'a self,
+        action: &'a str,
+        args: Option<&'a Value>,
+    ) -> impl Iterator<Item = &'a Binding> {
         self.bindings
             .iter()
-            .filter(|binding| binding.mode.is_none() && binding.action == action)
-            .filter(|binding| match (args, &binding.args) {
+            .filter(move |binding| binding.mode.is_none() && binding.action == action)
+            .filter(move |binding| match (args, &binding.args) {
                 // An action bound with arguments is a different thing on each
                 // of them: `client.tab.goto` with 1 is not the key for 2.
                 (Some(wanted), Some(held)) => held == wanted,
                 (None, None) => true,
                 _ => false,
             })
-            .map(|binding| describe_keys(&binding.keys))
-            .collect()
     }
 }
 
@@ -332,6 +344,13 @@ impl Keymap {
 pub fn describe_keys(keys: &[String]) -> String {
     let described: Vec<String> = keys.iter().map(|key| describe_key(key)).collect();
     described.join(" then ")
+}
+
+/// A binding's keys as key chips are labelled: one entry per key of the
+/// sequence, in Linux's lowercase names (`ctrl+shift+c`, never a symbol for
+/// Command).
+pub fn chip_keys(keys: &[String]) -> Vec<String> {
+    keys.iter().map(|key| describe_key(key).to_lowercase()).collect()
 }
 
 /// One key of a binding, from the server's spelling to a readable one.

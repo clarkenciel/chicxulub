@@ -48,6 +48,11 @@ enum Command {
     },
     /// Show a terminal in a window.
     Run {
+        /// The session to show: an id (`session:<uuid>`, a bare uuid or a
+        /// unique prefix of one) or a label. Fails if it matches more than
+        /// one session. Defaults to a session that has windows.
+        #[arg(long, value_name = "SESSION")]
+        session: Option<String>,
         /// Write a PNG of the window to this path, then exit with status 0.
         #[arg(long, value_name = "PATH")]
         screenshot: Option<std::path::PathBuf>,
@@ -55,6 +60,28 @@ enum Command {
         /// attach, first view and first output land.
         #[arg(long, value_name = "MS", default_value = "2500")]
         screenshot_after: u64,
+        /// Open a panel before the screenshot: `palette`, `palette:QUERY`,
+        /// `settings`, `rename`, `pick` or `input` (a demo prompt), or raise
+        /// notices 1.5s in: `notice` (a restart), `danger` (connection lost),
+        /// `notices` (both) or `tray` (both, the tray open), or a right-click
+        /// menu 1.5s in: `menu:pane`, `menu:pane-edge`, `menu:header`,
+        /// `menu:session`, `menu:rail`, `menu:window` or `menu:notice`, or a
+        /// selection in the focused pane 1.5s in: `select:drag`, `select:word`,
+        /// `select:line`, `select:all` or `select:menu` (a drag, with the pane's
+        /// menu open over it), or what a drag asks of the server, 1.5s in:
+        /// `drag:pane`, `drag:pane:RATIO`, `drag:layer` or `drag:key`, or
+        /// a search in the focused pane 1.5s in: `find:QUERY`, with `:next` or
+        /// `:previous` after it to step on (`find:error:next:next`), or the
+        /// focused pane's first OSC 8 link 1.5s in: `link:hover` (drawn as if
+        /// the pointer were on it) or `link:menu` (that, and the pane's menu
+        /// as a right-click on it opens it). For
+        /// looking at the real window without sending it any keys.
+        #[arg(long, value_name = "PANEL", hide = true)]
+        open: Option<String>,
+        /// Keep KWin's own window frame and drop the window controls drawn
+        /// by the app, for a decoration theme used everywhere.
+        #[arg(long)]
+        system_chrome: bool,
     },
     /// Fetch the server's own API reference, with its real limits and its full
     /// method and event reference.
@@ -79,12 +106,22 @@ fn main() -> Result<()> {
     }
     let endpoint = launch.endpoint;
 
-    if let Command::Run { screenshot, screenshot_after } = cli.command {
+    if let Command::Run { session, screenshot, screenshot_after, open, system_chrome } = cli.command {
+        // Resolve before opening a window, so a bad choice is a message and
+        // a non-zero exit rather than a blank window.
+        let chosen = match session {
+            Some(requested) => Some(
+                tokio::runtime::Runtime::new()?
+                    .block_on(resolve_requested(&endpoint, &requested))?,
+            ),
+            None => None,
+        };
         let capture = screenshot.map(|path| chicxulub::capture::Capture {
             path,
             after: std::time::Duration::from_millis(screenshot_after),
+            open,
         });
-        return chicxulub::ui::run_with(endpoint, capture).map_err(Into::into);
+        return chicxulub::ui::run_with(endpoint, chosen, capture, system_chrome).map_err(Into::into);
     }
 
     let runtime = tokio::runtime::Runtime::new()?;
@@ -102,6 +139,23 @@ fn main() -> Result<()> {
             }
         }
     })
+}
+
+/// Asks the server for its sessions and resolves `--session` against them.
+async fn resolve_requested(endpoint: &str, requested: &str) -> Result<String> {
+    let transport = UnixTransport::new(endpoint)?;
+    let mut control =
+        ControlConnection::open(&transport, ClientInfo::cli("chicxulub", VERSION), None).await?;
+    let reply = control.call("session.list", json!({})).await?;
+    let sessions: Vec<chicxulub::session::SessionSummary> = serde_json::from_value(
+        reply.payload.get("sessions").cloned().unwrap_or_else(|| json!([])),
+    )
+    .context("reading the session list")?;
+    match chicxulub::backend::resolve_session(Some(requested), &sessions) {
+        Ok(Some(id)) => Ok(id),
+        Ok(None) => unreachable!("a request was given"),
+        Err(message) => anyhow::bail!("{message}"),
+    }
 }
 
 async fn spike(

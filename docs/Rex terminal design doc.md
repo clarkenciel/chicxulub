@@ -45,10 +45,54 @@ Output flows down the right-hand column, one stream per terminal block. Structur
 
 | Crate | Used for |
 | --- | --- |
-| `iced` | Window, tabs, panes, the terminal widget |
+| `iced` | Window and its own chrome, the sidebar, panes, the terminal widget |
 | `rio-vt` | `Processor` and `Crosswords`: parsing the stream and holding each block's grid |
 | `tokio`, `tokio-tungstenite` | Control and data connections |
 | `serde`, `serde_json` | API requests, replies and events |
+
+## Design system
+
+The client's appearance comes from a design system kept at [docs/design-system](./design-system),
+and nothing in the code invents a colour, a size or a typeface. `src/theme.rs` transcribes its
+tokens, and tests parse `tokens.json` at build time so the two cannot drift apart unnoticed: a
+token without a field in `Theme` fails a test rather than a review.
+
+Its principles decide more than the palette. Terminals are never dimmed or tinted, so chrome takes
+the edges and colour appears only when a program has something to say. Boxes are told apart by
+outlines and gaps rather than by shade, which is why `bg` and `term-bg` are the same value and a
+focused pane is a thicker ring rather than a brighter fill. No status is told by hue alone: each
+carries its own drawn shape and its word in a tooltip. Nothing animates.
+
+| Piece | Where |
+| --- | --- |
+| Tokens: colour, spacing, radius, elevation, type | `src/theme.rs`, from `docs/design-system/tokens.json` |
+| Drawn shapes: status icons, chrome glyphs, the bell, the prompt arrow | `src/icons.rs` |
+| Primitives: buttons, key chips, the dialog shell | `src/components.rs` |
+
+**Dark only.** The system defines a light theme and the client does not implement one: `Theme` is a
+value with a `dark()` constructor and call sites read fields off it, so adding light is a second
+constructor rather than a rewrite. Reading `color-scheme` from the XDG portal, which the system
+asks for, would need a D-Bus dependency and is not worth it yet.
+
+### Where this client departs from the system
+
+Four places, each decided deliberately rather than drifted into. They are listed here because a
+difference nobody wrote down becomes a bug report later.
+
+| Departure | The system says | Why we differ |
+| --- | --- | --- |
+| The pane body has **no top inset**: `pane-inset` is 8 on the left, right and bottom and 0 on top | `.rt-pane-body { padding: var(--pane-inset) }`, uniform | The inset exists so the `radius-pane` corner never clips a glyph. At the top the header already covers both corners, so the inset bought nothing but air — and with the header text centred in its 32px it put 22.5px between that text and the first row against 6.5px between rows. `panes::body_padding()` is the one source of truth, and `grid_area` derives from it so the size we report can't disagree with what we draw. |
+| The **bell is always drawn**, `pop-yellow` only while the tray holds a notice and `chrome-muted` otherwise | "the bell is there only while the tray holds at least one notice… so its presence is the signal" | A control that comes and goes is harder to aim at than one that changes colour, and a fixed bell gives the tray a permanent home. The consequence is that the tray must open when empty, so it has an explicit empty state rather than a dead button. |
+| The **command palette** carries `accent-shadow` | `panel-shadow`, with `accent-shadow` reserved for "prompts, context menus and the rail's tab selector" | The token's own stated usage is "surfaces that ask for input or a choice", which is exactly what a palette is; listing it under `panel-shadow` reads as an oversight in the system. The palette and the prompt now match. |
+| The **search bar is anchored to its pane's top-right corner** | Dialogs float centre-top, as the palette and prompts do | Centre-top covers the rows where the matches are. A find bar that hides what you are finding is the wrong trade, so this one follows the palette in style but not in placement. |
+
+**Elevation is hard offsets, never blurs**, which rests on an iced behaviour worth knowing about —
+see the zero-blur shadow entry in [learnings.md](./learnings.md).
+
+**Fonts** are the system sans and fixed-width faces resolved through fontconfig: Noto Sans at 13px
+for the chrome and Hack at 13.33px with a 16px line box for the grid, both pinned by the flake. The
+cell height is rounded to whole device pixels at every scale so fractional scaling never blurs
+text, and the cell width comes from Hack's measured advance rather than a guessed ratio.
 
 ## Components
 
@@ -80,10 +124,16 @@ Each terminal block has one rio-vt `Crosswords` behind its lock: grid, local scr
 
 ### iced UI
 
-- **Session view.** Window tabs come from `windows`. Each window draws its tiled layer, then its floating layers in order, skipping minimized ones. `zoomed_block_id` and `tiled_zoomed_block_id` decide which block fills the window and in front of or behind the floating layers.
-- **Panes.** The layout tree's `rect` fractions give each block's pixel rectangle directly, so no split arithmetic happens on the client. Dragging a border calls `session.resize_pane`; the server's next view moves it.
-- **Terminal widget.** A custom iced widget (canvas first, a wgpu shader if the canvas is too slow) draws the visible rows of a `Crosswords`, the cursor and the selection. Smooth scrolling keeps a fractional pixel offset in the widget and draws one extra row from local scrollback. It applies only to scrollback; on the alternate screen the wheel goes to the program.
+- **Window chrome.** The client draws its own frame. It asks KWin for no server-side decoration, keeps the surface translucent so the compositor can blur the wallpaper behind `window-ground`, and rounds the window to `radius-pane`. Minimize, maximize and close sit in Plasma's order in the control strip; empty strip space and the sidebar's empty top start a window move, a double-click there toggles maximize, a right-click opens the compositor's own menu, and invisible 6px edges start a resize. `--system-chrome` hands the frame back to KWin and drops our three buttons. There is no drop shadow: KWin draws none for an undecorated window, and both ways to get one — an oversized transparent surface we paint ourselves, or `org_kde_kwin_shadow` plumbed by hand — cost more than the gain.
+- **Sidebar.** Sessions and their windows live in a vertical sidebar; there is no horizontal tab strip. Expanded it is 208px: a host block with a connection dot, one row per session with its windows nested beneath, and "+ New session" at the foot. Collapsed it is a 52px rail of session initials, where hovering one floats its window list over the panes without moving them. The connection dot keeps the same pixels in both states — one constant places it and a test asserts the two agree — because it is the one thing on screen that never changes meaning, and a control that jumps when its neighbours collapse reads as a glitch. Clicking it opens the settings panel, which is where "what am I attached to" is answered at length; the dot is the short version of the same question. A session row carries the **most urgent** status among every pane of every one of its windows, so a blocked agent is visible without switching sessions; a window row carries the status of its **most recently focused** pane. The two rules can disagree, and that disagreement is the point — the session tells you something needs you, the window tells you where you left off.
+- **Every session is live.** The control connection bootstraps with `event_scope: "all"`, so block events arrive from sessions the client is not showing and the sidebar stays current for all of them. Only the shown session opens data streams and holds grids; the rest are read one call chain at a time, behind everything else, so a server with many terminals fills in gradually rather than in a burst.
+- **Panes.** The layout tree's `rect` fractions give each block's pixel rectangle directly, so no split arithmetic happens on the client. A custom layout widget places one widget subtree per pane at its rectangle, inset by half a `pane-gap` on each shared edge and snapped to whole device pixels. Each pane is a 32px header above its grid: the title and working directory, an owner chip when another client holds the block, the scroll and port indicators, a status icon, and split, zoom and close controls that appear on hover or focus. The grid starts directly under the header, with the body's inset on three sides but not the top — see the departures table above. Dragging a border calls `session.resize_pane`; the server's next view moves it.
+- **Terminal widget.** A custom iced widget per pane draws the visible rows of a `Crosswords`, the cursor, the selection, search matches and hyperlinks, clipped with the renderer's `with_layer`. It is a widget rather than a `Canvas` because a canvas cannot clip at all in iced 0.14, and smooth scrolling needs a real clip. Smooth scrolling keeps a fractional pixel offset and draws one extra row from local scrollback. It applies only to scrollback; on the alternate screen the wheel goes to the program.
+- **Selection, search and links** come from `Crosswords` rather than from a second implementation of our own. Three overrides can land on one cell, and they are ordered: selection wins its fill and text, then a search match, then a link — a selection is the person's, a match was found for them. The current match keeps its `fg` ring through a selection so the search never loses its place. Local selection is gated on the program having asked for mouse reports, not on the alternate screen, so a pager that never asked still lets you select; Shift forces it when a program does hold the mouse.
+- **A link is untrusted input.** Only `http`, `https`, `mailto` and `file` are opened, never through a shell, never without the person choosing the menu item, and the real target is shown first — see [learnings.md](./learnings.md).
+- **Dragging.** The `pane-gap` is the resize hit area; dragging it sends `session.resize_pane` continuously, because the design draws no local preview and the border would otherwise not move until release. A floating layer moves by its header and sends `session.resize_layer` once, on release, following the pointer locally meanwhile. The backend coalesces queued resizes, keeping the latest per block pair and per layer.
 - **Panels.** One panel at a time sits over the panes and holds the keyboard while it is open, as a Lua prompt does; a prompt arriving closes it, because something is waiting on the prompt. The **command palette** (`client.palette.toggle`, `Shift+Super+P` as in Rex for Mac) lists every action in one place: this client's own, which it declared, and the server's, which come back in `client.keymap`'s `actions` — the configuration file's and each block creator's. A block *method* has no title and is left out, as the reference says to; so is any action whose schema has required arguments, which is why Rex ships a separate action per direction. Each row carries the key bound to it, so the list teaches the shortcut while it is used, and the server's own actions run through `client.action` with `origin: "palette"`. The **settings panel** (`client.settings`, `Super+,`) shows what the client is attached to, where the configuration file is, the keymap's diagnostics, and every resolved binding grouped the same way — plus a probe that reports the last key the client received, in the spelling a binding would use. The probe is the only way to tell a key the desktop swallowed from a key that did nothing. **Rename Session** (`session.rename`, which Rex calls it too, with no key by default) is a third panel: one field, prefilled with the session's name, where Enter sends `session.set_label` and Esc cancels. The text is made acceptable before it is sent — control characters become spaces, it is trimmed and cut to the server's 128 characters — and an empty field is sent as empty, which the server answers with the name it generated. The strip is not refreshed by hand; it follows `session_label_changed`. It is a panel of this client's own and not a prompt, because nothing on the server is waiting for the answer, and a `client.perform` of it is refused like the other panels.
+- **Notices and the tray.** A notice is keyed by its *cause* — the connection, one restart's `instance_id`, one pane — so a cause never has two of them and an update rewrites the one it has. Dismissing takes a notice out of the corner but not out of the tray behind the bell, which holds every notice whose cause is still live; a cause that clears removes both together. The causes raised today are the connection, a server restart, and **a pane that has gone blocked**: the client reconciles the tray against the blocked panes after every event that can change them, rather than reacting to transitions, so the tray is a statement about the present and not a log. A blocked pane that is the focused pane of the session on screen raises nothing, because the person is already looking at it; one anywhere else offers "Go to pane", which switches session and window before focusing the block. **A toast is for something that just happened**, so a pane notice only floats into the corner when this client watched that pane go from calm to blocked. A pane that was already blocked the first time the client ever saw it goes straight to the tray: the bell lights and the sidebar shows it, but nothing pops. That is what stops a restart from replaying every toast the person had already dismissed, and it is kept as a per-block rule rather than a "during startup" one because background sessions load lazily — a session arriving a minute in must not announce its history either. The notice clears when the view reports that pane focused — arrival, not intent — because clearing on the click would only invite the next reconcile to post it again.
 
 ### Input
 
@@ -147,7 +197,7 @@ The client must be drivable and inspectable from code, so tests can send input, 
 | Headless UI | Layout, panes, terminal widget rendering | `iced_test`'s `Simulator` runs the view without a window, simulates clicks and typing, and compares PNG snapshots against stored baselines. Recorded end-to-end runs use its `.ice` format and `iced_tester` |
 | Fake server | Control and stream task logic, reconnects, event ordering | A `FakeTransport` behind the `Transport` trait replays recorded control events and data streams |
 | Grid oracle | rio-vt against the server's Ghostty | After a scripted run, compare each block's `Crosswords` text with the server's `format` output (`text`, then `vt` with extras) |
-| Live client | The real app against a real local server | The client declares test actions to `client.keymap`, such as `test.snapshot_ui`, `test.dump_grid` and `test.wait_idle`. A test calls them with `client.perform` (for example through `rex api call`), so the automation path is Rex's own and needs no extra socket |
+| Live client | The real app against a real local server | `run --screenshot PATH --screenshot-after MS` starts the app, waits, writes a PNG of its own window and exits. This is how a change is confirmed to have reached the screen without capturing the rest of the desktop. The planned form is a set of test actions declared to `client.keymap` — `test.snapshot_ui`, `test.dump_grid`, `test.wait_idle` — called with `client.perform` (for example through `rex api call`), so the automation path is Rex's own and needs no extra socket |
 
 Output formats are part of the design: a UI snapshot is a PNG plus a JSON dump of the session model, and a grid dump is per-row text plus attributes, so diffs stay readable. Test actions are compiled in only with a `test-hooks` feature.
 
@@ -157,7 +207,7 @@ Development happens on NixOS, and the project's own flake provides everything: t
 
 | Flake output | What it gives |
 | --- | --- |
-| `devShells.default` | Rust toolchain, `rex` CLI and server, and the runtime libraries for iced's wgpu and tiny-skia renderers (Wayland, X11, libxkbcommon, Vulkan loader, fontconfig) |
+| `devShells.default` | Rust toolchain, `rex` CLI and server, the design system's fonts (Noto Sans and Hack), and the runtime libraries for iced's wgpu and tiny-skia renderers (Wayland, X11, libxkbcommon, Vulkan loader, fontconfig) |
 | `apps.test-server` | Starts an isolated personal rex server with `rex -S <socket> server start`, its state and config in a temporary directory, and prints the socket path |
 | `packages.default` | The client, run with nix run; no release packaging |
 | `checks.unit`, `checks.snapshots` | `cargo test` and the headless `iced_test` snapshot suite, with fonts pinned by the flake so snapshots render the same everywhere |
@@ -185,28 +235,37 @@ The wire formats are the main unknown: the server's method reference describes w
 
 **Open questions:**
 
-- [ ] How the control connection is framed: transport per endpoint, request IDs, and the shape of replies, errors and events.
-- [ ] What `rex.data.terminal.v1` carries: raw VT bytes or its own frames, whether it starts with the current screen and scrollback, and whether the HELLO message names the subprotocol.
-- [ ] The payload shapes of `mouse` and `wheel` events for `block.event`.
-- [ ] The full list of events and their fields, beyond those the method notes name.
+- [x] How the control connection is framed. Settled: one JSON object per WebSocket text message at `/api/control`, subprotocol `rex.control.v1`. The server's own reference is checked in at [rex-api-protocol.md](./rex-api-protocol.md).
+- [x] What `rex.data.terminal.v1` carries. Settled, and not what was assumed: a Ghostty snapshot, then VT bytes, with Rex's messages interleaved as APC sequences. See the stream entry in [learnings.md](./learnings.md).
+- [x] The payload shapes of `mouse` and `wheel` events for `block.event`. Recovered by probing a live server; written down in [protocol-findings.md](./protocol-findings.md).
+- [x] The full list of events and their fields. Block events are in `block_creator.list` under `api.events`, not in the method reference.
 - [ ] Whether the stream forwards Kitty graphics, and whether to render them with rio-vt's image events later.
 
 **Risks:**
 
 | Risk | Effect | Mitigation |
 | --- | --- | --- |
-| Undocumented protocol changes | Client breaks on a server upgrade | Check `api_revision` and `api_min_revision` from `server.version` at connect; refuse unknown ranges with a clear message |
-| rio-vt API churn (pre-1.0; the 0.5.32 docs and the example on main already disagree on the terminal lock type) | Build breaks on update | Pin an exact version; keep rio-vt behind one module |
+| Undocumented protocol changes | Client breaks on a server upgrade | Retired: the handshake already negotiates a revision both ends speak and the server translates to it, so a version gate of our own would refuse servers that work. Pin the revision we are written against; the only failure worth handling is a 1008 close meaning no shared revision |
+| rio-vt API churn (pre-1.0) | Build breaks on update | Pin an exact version; keep rio-vt behind one module. The lock-type worry was unfounded — `Processor::advance` takes `&mut Crosswords` |
+| A zero-blur shadow is undefined in WGSL, so hard-offset elevation may not render on some GPU | Every elevated surface loses its shadow, or gains a solid block | Measured correct here and covered by a test that fails loudly elsewhere; the fallback is a one-child widget drawing the offset quad itself |
 | rio-vt and Ghostty interpret sequences differently | Local screen drifts from the server's | Resync from `format` (see Drift above) |
 | Local scrollback only covers what streamed since connect | Smooth scrolling has little history to show | Seed scrollback from `format` on attach, if the stream doesn't send it |
 
 **Milestones:**
 
-1. Protocol spike: a CLI that bootstraps, lists sessions, opens one data stream and dumps its bytes. Settles the first two open questions.
-2. One terminal: a single block in an iced window, rio-vt grid rendered, keys through `client.key`, resize as owner.
-3. Whole session: tabs, layout tree, floating layers, zoom, focus kept in sync with other clients.
-4. Rex features: status badges, resume records, clipboard, file drop, prompts.
-5. Polish: smooth scrolling, reconnect and resync, keymap and Lua prompt support.
+1. ~~Protocol spike: a CLI that bootstraps, lists sessions, opens one data stream and dumps its bytes.~~ Done.
+2. ~~One terminal: a single block in an iced window, rio-vt grid rendered, keys through `client.key`, resize as owner.~~ Done.
+3. ~~Whole session: layout tree, floating layers, zoom, focus kept in sync with other clients.~~ Done.
+4. ~~Rex features: status badges, resume records, clipboard, file drop, prompts.~~ Done.
+5. ~~Polish: smooth scrolling, reconnect and resync, keymap and Lua prompt support.~~ Done.
+6. Design system, in four parts: the token foundation and fonts; pane chrome and the drawn icons; the sidebar, the control strip and client-side window decoration; then the dialog shell, notices, the notification tray and context menus.
+7. ~~The interactions the design system assumes and the client still lacks: dragging a pane gap to resize and a floating layer to move, selecting and copying terminal text, searching the grid, and OSC 8 hyperlinks.~~ Done.
+
+Still open after that: a light theme and following the desktop's `color-scheme`; the session-number
+chips the sidebar shows while the shortcut modifier is held; detecting bare filesystem paths in
+output, which the ContextMenu card asks for beside links; and the remaining context-menu rows that
+need actions the client does not have — renaming a pane or window, reordering sessions, and closing
+a session outright.
 
 ## Sources
 

@@ -125,6 +125,27 @@ impl Prompt {
         })
     }
 
+    /// The items of a `pick` that what has been typed leaves in the list:
+    /// every word of it must appear somewhere in the item, as in the palette.
+    pub fn visible(&self, typed: &str) -> Vec<&Item> {
+        let typed = typed.to_lowercase();
+        let words: Vec<&str> = typed.split_whitespace().collect();
+        self.items
+            .iter()
+            .filter(|item| {
+                let haystack = format!(
+                    "{} {} {} {}",
+                    item.label(),
+                    item.subtitle,
+                    item.id,
+                    item.detail
+                )
+                .to_lowercase();
+                words.iter().all(|word| haystack.contains(word))
+            })
+            .collect()
+    }
+
     /// The label for the control that submits.
     pub fn confirm_label(&self) -> String {
         if !self.confirm.is_empty() {
@@ -222,6 +243,23 @@ mod tests {
         assert!(prompt.items[0].selected);
         assert_eq!(prompt.items[1].label(), "notes.md");
         assert_eq!(prompt.confirm_label(), "Choose");
+    }
+
+    #[test]
+    fn typing_narrows_a_pick_by_word() {
+        let prompt = Prompt::from_event(&event(
+            "client_prompt_requested",
+            json!({"call_id": "1", "prompt": {"kind": "pick", "title": "Open", "items": [
+                {"id": "/src/rex", "title": "rex-term", "subtitle": "~/src"},
+                {"id": "/src/rex-server", "title": "rex-server", "subtitle": "~/src"},
+                {"id": "/etc", "title": "etc"},
+            ]}, "timeout_ms": 1}),
+        ))
+        .unwrap();
+        assert_eq!(prompt.visible("").len(), 3);
+        assert_eq!(prompt.visible("REX").len(), 2);
+        assert_eq!(prompt.visible("rex serv").len(), 1);
+        assert!(prompt.visible("nothing").is_empty());
     }
 
     #[test]

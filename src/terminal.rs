@@ -11,14 +11,16 @@
 
 use rio_vt::ansi::CursorShape;
 use rio_vt::config::colors::{AnsiColor, NamedColor};
-use rio_vt::crosswords::grid::Scroll;
 use rio_vt::crosswords::grid::row::Row;
-use rio_vt::crosswords::pos::{Column, Line};
+use rio_vt::crosswords::grid::{Dimensions, Scroll};
+use rio_vt::crosswords::pos::{Boundary, Column, Direction, Line, Pos, Side};
+use rio_vt::crosswords::search::{RegexIter, RegexSearch};
 use rio_vt::crosswords::square::Square;
 use rio_vt::crosswords::style::StyleFlags;
 use rio_vt::crosswords::{Crosswords, CrosswordsSize, Mode};
 use rio_vt::event::{VoidListener, WindowId};
 use rio_vt::performer::handler::Processor;
+use rio_vt::selection::{Selection, SelectionType};
 
 /// How much scrollback each block keeps locally. The server keeps the
 /// authoritative history; this is only what smooth scrolling can reach without
@@ -36,6 +38,19 @@ pub struct Cell {
     pub italic: bool,
     pub underline: bool,
     pub strikeout: bool,
+    /// The OSC 8 hyperlink this cell is part of, as one more than its index
+    /// in [`Screen::links`]; 0 is none. Cells of one link share the number.
+    pub link: u16,
+}
+
+/// An OSC 8 hyperlink: what a program asked to be linked, and so untrusted.
+/// The text over it may say anything.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    /// The `id=` the program gave, or one rio-vt made up. Cells with the same
+    /// id and target are one link.
+    pub id: String,
+    pub uri: String,
 }
 
 impl Cell {
@@ -45,6 +60,7 @@ impl Cell {
             && self.bg == background
             && !self.underline
             && !self.strikeout
+            && self.link == 0
     }
 }
 
@@ -72,12 +88,129 @@ pub struct Screen {
     /// gap at the top of the pane; this is the row that fills it. Empty at the
     /// top of the scrollback, where there is nothing above the view.
     pub lead: Vec<Cell>,
+    /// The distinct hyperlinks of the visible rows and the row above them,
+    /// which [`Cell::link`] indexes (from 1).
+    pub links: Vec<Link>,
     /// True while a program holds the alternate screen. There is no scrollback
     /// to show then, and the wheel belongs to the program.
     pub alt_screen: bool,
+    /// True while the program has asked for mouse reports, in which case the
+    /// mouse is the program's and a local selection takes Shift.
+    pub mouse_reporting: bool,
+    /// The selected cells that show, in view coordinates.
+    pub selection: Option<Span>,
+    /// Which visible cells a search matched, when one is open.
+    pub search: Option<SearchMarks>,
 }
 
+/// What a search looks like on the visible rows.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchMarks {
+    /// One byte per cell of the rows from the one above the view to the last:
+    /// `(row + 1) * cols + col`. [`MARK_NONE`], [`MARK_MATCH`] or
+    /// [`MARK_CURRENT`].
+    pub cells: Vec<u8>,
+    pub cols: usize,
+    /// Which match is the current one, counting from 1, and how many there are
+    /// in the whole grid, scrollback included. 0 for none.
+    pub current: usize,
+    pub total: usize,
+}
+
+pub const MARK_NONE: u8 = 0;
+pub const MARK_MATCH: u8 = 1;
+pub const MARK_CURRENT: u8 = 2;
+
+/// One match, as `(line, col)` of its first and last cell. Lines are the
+/// grid's own: 0 is the top of the live screen and scrollback is negative.
+type Found = ((i32, usize), (i32, usize));
+
+/// The most matches one search keeps, so a one-letter query over a full
+/// scrollback stays a count rather than a stall.
+const MAX_MATCHES: usize = 20_000;
+
+/// A search of one grid: what is looked for, and where it was found.
+#[derive(Debug, Clone, Default)]
+struct Search {
+    query: String,
+    case_sensitive: bool,
+    /// In reading order.
+    matches: Vec<Found>,
+    current: Option<usize>,
+}
+
+/// A query as a pattern for rio-vt's regex search, which is what it has: every
+/// character is taken literally, and the case is said outright because rio-vt
+/// otherwise decides it by whether the query has a capital.
+fn literal_pattern(query: &str, case_sensitive: bool) -> String {
+    let mut pattern = String::from(if case_sensitive { "(?-i)" } else { "(?i)" });
+    for ch in query.chars() {
+        if "\\.+*?()|[]{}^$#&-~".contains(ch) {
+            pattern.push('\\');
+        }
+        pattern.push(ch);
+    }
+    pattern
+}
+
+/// Which cells a selection covers, as the view sees it.
+///
+/// Rows are relative to the top of the view, so row `-1` is the one above it
+/// and a selection that began in scrollback has a negative start. Reading
+/// order, first cell to last, both included: a linear selection, which is all
+/// the three modes make (a line or a word is just a wider span).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Span {
+    pub start: (i32, usize),
+    pub end: (i32, usize),
+}
+
+impl Span {
+    pub fn contains(&self, col: usize, row: i32) -> bool {
+        (row, col) >= self.start && (row, col) <= self.end
+    }
+}
+
+/// How a press starts a selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SelectKind {
+    /// A drag: exactly the cells between the press and the pointer.
+    Simple,
+    /// A double click: the word under it, and words as it drags.
+    Word,
+    /// A triple click: the whole line, wrapped rows and all.
+    Line,
+}
+
+/// A selection that spans more lines than this is not compared against the
+/// output on every write, which would be a megabyte of text per chunk of a
+/// busy program's output with everything selected.
+const WATCHED_LINES: i32 = 2000;
+
 impl Screen {
+    /// Whether this cell is selected. Row `-1` is the row above the view.
+    pub fn is_selected(&self, col: usize, row: i32) -> bool {
+        self.selection.is_some_and(|span| span.contains(col, row))
+    }
+
+    /// What a search made of this cell: [`MARK_NONE`], [`MARK_MATCH`] or
+    /// [`MARK_CURRENT`]. Row `-1` is the row above the view.
+    pub fn search_mark(&self, col: usize, row: i32) -> u8 {
+        let Some(search) = &self.search else { return MARK_NONE };
+        if col >= search.cols || row < -1 {
+            return MARK_NONE;
+        }
+        search.cells.get((row + 1) as usize * search.cols + col).copied().unwrap_or(MARK_NONE)
+    }
+
+    /// The link a cell is part of, as its number in [`Cell::link`] and the
+    /// link. Row `-1` is the row above the view.
+    pub fn link_at(&self, col: usize, row: i32) -> Option<(u16, &Link)> {
+        let cell = if row < 0 { self.lead.get(col)? } else { self.cell(col, row as usize)? };
+        let at = (cell.link as usize).checked_sub(1)?;
+        self.links.get(at).map(|link| (cell.link, link))
+    }
+
     pub fn cell(&self, col: usize, row: usize) -> Option<&Cell> {
         if col >= self.cols || row >= self.rows {
             return None;
@@ -186,6 +319,11 @@ pub struct Terminal {
     term: Crosswords<VoidListener>,
     parser: Processor,
     palette: Palette,
+    /// The selected text as of the last write, to tell whether a program
+    /// wrote over it. `None` until there is something to compare.
+    seen: Option<String>,
+    /// The search open on this grid, if one is.
+    search: Option<Search>,
 }
 
 impl Terminal {
@@ -202,17 +340,134 @@ impl Terminal {
             0,
             scrollback,
         );
-        Self { term, parser: Processor::default(), palette: Palette::default() }
+        Self { term, parser: Processor::default(), palette: Palette::default(), seen: None, search: None }
     }
 
     /// Applies VT bytes. These must already have the Ghostty snapshot and Rex's
     /// own APC messages taken out of them: see [`crate::stream`].
+    ///
+    /// A selection survives output that only moves it: rio-vt carries it up
+    /// with its lines as they scroll. One whose text a write changed is
+    /// cleared, since it now selects something the user never chose.
     pub fn feed(&mut self, bytes: &[u8]) {
+        let watching = self.watching_selection();
+        if watching && self.seen.is_none() {
+            self.seen = self.selection_text();
+        }
+        let history = self.term.history_size();
         self.parser.advance(&mut self.term, bytes);
+        if self.search.is_some() {
+            self.refresh_search(history);
+        }
+        if watching {
+            let now = self.selection_text();
+            if now != self.seen {
+                self.term.selection = None;
+                self.seen = None;
+            }
+        }
+    }
+
+    fn watching_selection(&self) -> bool {
+        self.term
+            .selection
+            .as_ref()
+            .filter(|selection| !selection.is_empty())
+            .and_then(|selection| selection.to_range(&self.term))
+            .is_some_and(|range| range.end.row.0 - range.start.row.0 <= WATCHED_LINES)
+    }
+
+    /// The cell at this view position, as a grid position. Row `-1` is the row
+    /// above the view; anything outside the grid lands on its nearest cell.
+    fn point(&self, col: usize, row: i32) -> Pos {
+        let line = Line(row - self.term.display_offset() as i32);
+        Pos::new(line, Column(col)).grid_clamp(&self.term.grid, Boundary::Grid)
+    }
+
+    /// Starts a selection at a cell of the view, replacing any. `right` says
+    /// which half of the cell the pointer was in, which is what decides
+    /// whether a drag includes the cell it began on.
+    pub fn select_start(&mut self, kind: SelectKind, col: usize, row: i32, right: bool) {
+        let ty = match kind {
+            SelectKind::Simple => SelectionType::Simple,
+            SelectKind::Word => SelectionType::Semantic,
+            SelectKind::Line => SelectionType::Lines,
+        };
+        let point = self.point(col, row);
+        // rio-vt's word search, started on a blank, reaches out to the words on
+        // either side and takes both. A blank is not a word: it is the one cell.
+        if kind == SelectKind::Word && matches!(self.term.grid[point].c(), ' ' | '\0' | '\t') {
+            let mut selection = Selection::new(SelectionType::Simple, point, Side::Left);
+            selection.update(point, Side::Right);
+            self.term.selection = Some(selection);
+            self.seen = None;
+            return;
+        }
+        let side = if right { Side::Right } else { Side::Left };
+        self.term.selection = Some(Selection::new(ty, point, side));
+        self.seen = None;
+    }
+
+    /// Moves the moving end of the selection to a cell of the view. With no
+    /// selection yet this begins one there, so an extend with nothing to
+    /// extend is an ordinary press.
+    pub fn select_to(&mut self, col: usize, row: i32, right: bool) {
+        let point = self.point(col, row);
+        let side = if right { Side::Right } else { Side::Left };
+        match self.term.selection.as_mut() {
+            Some(selection) => selection.update(point, side),
+            None => self.term.selection = Some(Selection::new(SelectionType::Simple, point, side)),
+        }
+        self.seen = None;
+    }
+
+    /// Selects everything: the scrollback and the screen.
+    pub fn select_all(&mut self) {
+        let grid = &self.term.grid;
+        let first = Pos::new(grid.topmost_line(), Column(0));
+        let last = Pos::new(grid.bottommost_line(), grid.last_column());
+        let mut selection = Selection::new(SelectionType::Simple, first, Side::Left);
+        selection.update(last, Side::Right);
+        self.term.selection = Some(selection);
+        self.seen = None;
+    }
+
+    pub fn clear_selection(&mut self) {
+        self.term.selection = None;
+        self.seen = None;
+    }
+
+    /// Whether anything is selected. A press with no drag leaves a selection
+    /// of no cells, which is not one.
+    pub fn has_selection(&self) -> bool {
+        self.term
+            .selection
+            .as_ref()
+            .is_some_and(|selection| !selection.is_empty() && selection.to_range(&self.term).is_some())
+    }
+
+    /// The selected text, as it should land on the clipboard.
+    ///
+    /// rio-vt reads it out of the grid itself: a row that wrapped is joined to
+    /// the next without a newline, so a soft-wrapped line comes back as the one
+    /// line it was, and rows end where their content does. Trailing spaces
+    /// are trimmed on top of that, and the newline a line selection ends with
+    /// is dropped, so pasting it runs nothing.
+    pub fn selection_text(&self) -> Option<String> {
+        if !self.has_selection() {
+            return None;
+        }
+        let text = self.term.selection_to_string()?;
+        let text = text.lines().map(str::trim_end).collect::<Vec<_>>().join("\n");
+        (!text.is_empty()).then_some(text)
     }
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
+        let history = self.term.history_size();
         self.term.resize(CrosswordsSize::new(cols.max(1), rows.max(1)));
+        if self.search.is_some() {
+            self.refresh_search(history);
+        }
     }
 
     pub fn size(&self) -> (usize, usize) {
@@ -273,7 +528,156 @@ impl Terminal {
     /// Throws away the grid and its local scrollback, for a resync.
     pub fn reset(&mut self) {
         let (cols, rows) = self.size();
+        let search = self.search.take();
         *self = Self::with_scrollback(cols, rows, DEFAULT_SCROLLBACK);
+        // A search is the person's, not the grid's: it goes on looking.
+        if let Some(search) = search {
+            self.search_set(&search.query, search.case_sensitive);
+        }
+    }
+
+    // --- search --------------------------------------------------------------
+
+    /// Starts looking for `query`, replacing any search, and makes a match
+    /// current. A search that was already running keeps its place; a new one
+    /// starts at the match nearest the bottom of what is on screen, which is
+    /// where a terminal's news is. Nothing found leaves no current match.
+    pub fn search_set(&mut self, query: &str, case_sensitive: bool) {
+        let anchor = self
+            .search
+            .as_ref()
+            .and_then(|search| search.current.and_then(|at| search.matches.get(at)))
+            .map(|found| found.0);
+        let matches = self.find_all(query, case_sensitive);
+        let current = match anchor {
+            // Typing on: the first match from where the last one was.
+            Some(anchor) => matches.iter().position(|found| found.0 >= anchor).or(Some(0)),
+            None => {
+                let bottom = self.term.screen_lines() as i32 - 1 - self.term.display_offset() as i32;
+                matches.iter().rposition(|found| found.0.0 <= bottom).or(Some(0))
+            }
+        }
+        .filter(|_| !matches.is_empty());
+        self.search = Some(Search { query: query.to_owned(), case_sensitive, matches, current });
+        self.reveal_search();
+    }
+
+    /// Makes the next match (or the previous) current and brings it into view,
+    /// wrapping round the ends of the scrollback.
+    pub fn search_step(&mut self, forward: bool) {
+        let Some(search) = self.search.as_mut() else { return };
+        let total = search.matches.len();
+        if total == 0 {
+            return;
+        }
+        search.current = Some(match (search.current, forward) {
+            (None, true) => 0,
+            (None, false) => total - 1,
+            (Some(at), true) => (at + 1) % total,
+            (Some(at), false) => (at + total - 1) % total,
+        });
+        self.reveal_search();
+    }
+
+    /// Ends the search. What it found stops being drawn.
+    pub fn search_clear(&mut self) {
+        self.search = None;
+    }
+
+    pub fn is_searching(&self) -> bool {
+        self.search.is_some()
+    }
+
+    /// The current match, counting from 1 (0 for none), and how many there are.
+    pub fn search_count(&self) -> (usize, usize) {
+        self.search.as_ref().map_or((0, 0), |search| (search.current.map_or(0, |at| at + 1), search.matches.len()))
+    }
+
+    /// The first row of the current match as a row of the view, whether or not
+    /// it is on screen.
+    pub fn search_current_row(&self) -> Option<i32> {
+        let search = self.search.as_ref()?;
+        Some(search.matches.get(search.current?)?.0.0 + self.term.display_offset() as i32)
+    }
+
+    /// Every match of `query` in the grid and its scrollback.
+    fn find_all(&self, query: &str, case_sensitive: bool) -> Vec<Found> {
+        if query.is_empty() {
+            return Vec::new();
+        }
+        let Ok(mut regex) = RegexSearch::new(&literal_pattern(query, case_sensitive)) else {
+            return Vec::new();
+        };
+        let grid = &self.term.grid;
+        let first = Pos::new(grid.topmost_line(), Column(0));
+        let last = Pos::new(grid.bottommost_line(), grid.last_column());
+        RegexIter::new(first, last, Direction::Right, &self.term, &mut regex)
+            .take(MAX_MATCHES)
+            .map(|found| {
+                let (start, end) = (found.start(), found.end());
+                ((start.row.0, start.col.0), (end.row.0, end.col.0))
+            })
+            .collect()
+    }
+
+    /// Looks again after the grid changed under a search. `history` is how long
+    /// the scrollback was before: every line that scrolled off has moved up
+    /// that much, and the match that was current is looked for where it went.
+    fn refresh_search(&mut self, history: usize) {
+        let Some(old) = self.search.take() else { return };
+        let moved = self.term.history_size() as i32 - history as i32;
+        let matches = self.find_all(&old.query, old.case_sensitive);
+        let current = old.current.and_then(|at| {
+            let (line, col) = old.matches.get(at)?.0;
+            matches
+                .iter()
+                .position(|found| found.0 == (line - moved, col))
+                .or_else(|| (!matches.is_empty()).then(|| at.min(matches.len() - 1)))
+        });
+        self.search = Some(Search { matches, current, ..old });
+    }
+
+    /// Scrolls so the current match is on screen, near the middle when it had
+    /// to move: a match at the very edge is one the eye has to hunt for.
+    fn reveal_search(&mut self) {
+        let Some(row) = self.search_current_row() else { return };
+        let rows = self.term.screen_lines() as i32;
+        if (0..rows).contains(&row) {
+            return;
+        }
+        let line = row - self.term.display_offset() as i32;
+        self.scroll_to((rows / 2 - line).max(0) as usize);
+    }
+
+    /// The marks for the rows on screen, with the row above them.
+    fn search_marks(&self, rows: usize, cols: usize, offset: usize) -> Option<SearchMarks> {
+        let search = self.search.as_ref()?;
+        let mut cells = vec![MARK_NONE; (rows + 1) * cols];
+        // The lines the cells stand for, as grid lines.
+        let (top, bottom) = (-(offset as i32) - 1, rows as i32 - 1 - offset as i32);
+        let first = search.matches.partition_point(|found| found.1.0 < top);
+        let last_col = cols.saturating_sub(1);
+        for (at, found) in search.matches.iter().enumerate().skip(first) {
+            if found.0.0 > bottom {
+                break;
+            }
+            let mark = if search.current == Some(at) { MARK_CURRENT } else { MARK_MATCH };
+            for line in found.0.0.max(top)..=found.1.0.min(bottom) {
+                let from = if line == found.0.0 { found.0.1 } else { 0 };
+                let to = if line == found.1.0 { found.1.1 } else { last_col };
+                let row = (line + offset as i32 + 1) as usize;
+                for col in from..=to.min(last_col) {
+                    let cell = &mut cells[row * cols + col];
+                    *cell = (*cell).max(mark);
+                }
+            }
+        }
+        Some(SearchMarks {
+            cells,
+            cols,
+            current: search.current.map_or(0, |at| at + 1),
+            total: search.matches.len(),
+        })
     }
 
     /// Copies the visible grid out for drawing.
@@ -282,8 +686,9 @@ impl Terminal {
         let cols = self.term.columns();
         let mut cells = Vec::with_capacity(rows.len() * cols);
 
+        let mut links = Vec::new();
         for row in &rows {
-            self.push_row(row, cols, &mut cells);
+            self.push_row(row, cols, &mut cells, &mut links);
         }
 
         let cursor = self.term.cursor();
@@ -297,7 +702,7 @@ impl Terminal {
         let mut lead = Vec::new();
         if display_offset < history {
             let line = Line(-(display_offset as i32) - 1);
-            self.push_row(&self.term.grid[line], cols, &mut lead);
+            self.push_row(&self.term.grid[line], cols, &mut lead, &mut links);
         }
         // The cursor belongs to the live screen, so scrolling back hides it.
         let cursor_pos = if display_offset == 0 {
@@ -312,6 +717,17 @@ impl Terminal {
             None
         };
 
+        let selection = self
+            .term
+            .selection
+            .as_ref()
+            .filter(|selection| !selection.is_empty())
+            .and_then(|selection| selection.to_range(&self.term))
+            .map(|range| Span {
+                start: (range.start.row.0 + display_offset as i32, range.start.col.0),
+                end: (range.end.row.0 + display_offset as i32, range.end.col.0),
+            });
+
         Screen {
             cols,
             rows: rows.len(),
@@ -323,12 +739,16 @@ impl Terminal {
             display_offset,
             history,
             lead,
+            links,
             alt_screen: self.is_alt_screen(),
+            mouse_reporting: self.term.mode().intersects(Mode::MOUSE_MODE),
+            selection,
+            search: self.search_marks(rows.len(), cols, display_offset),
         }
     }
 
     /// Resolves one grid row into drawable cells.
-    fn push_row(&self, row: &Row<Square>, cols: usize, out: &mut Vec<Cell>) {
+    fn push_row(&self, row: &Row<Square>, cols: usize, out: &mut Vec<Cell>, links: &mut Vec<Link>) {
         for col in 0..cols {
             let square = &row[Column(col)];
             let style = self.term.grid.style_of(square);
@@ -346,7 +766,25 @@ impl Terminal {
                 fg = bg;
             }
 
+            // rio-vt keeps a hyperlink in the cell's extras, shared by every
+            // cell of equal content, so equal links come out as one entry.
+            let link = square
+                .has_hyperlink()
+                .then(|| square.extras_id_checked())
+                .flatten()
+                .and_then(|id| self.term.grid.extras_table.get(id))
+                .and_then(|extras| extras.hyperlink.as_ref())
+                .map_or(0, |link| {
+                    let found = links.iter().position(|held| held.id == link.id() && held.uri == link.uri());
+                    let at = found.unwrap_or_else(|| {
+                        links.push(Link { id: link.id().to_owned(), uri: link.uri().to_owned() });
+                        links.len() - 1
+                    });
+                    at as u16 + 1
+                });
+
             out.push(Cell {
+                link,
                 ch: square.c(),
                 fg,
                 bg,
@@ -535,5 +973,465 @@ mod tests {
         assert_eq!(screen.row_text(0).trim_end(), "abcdefgh");
         assert_eq!(screen.row_text(1).trim_end(), "");
         assert_eq!(screen.cursor, Some((8, 0)));
+    }
+}
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+
+    fn dragged(terminal: &mut Terminal, from: (usize, i32), to: (usize, i32)) {
+        terminal.select_start(SelectKind::Simple, from.0, from.1, false);
+        terminal.select_to(to.0, to.1, true);
+    }
+
+    #[test]
+    fn a_drag_selects_the_cells_between_its_ends_whichever_way_it_went() {
+        let mut terminal = Terminal::new(20, 3);
+        terminal.feed(b"hello world\r\nsecond line");
+
+        dragged(&mut terminal, (6, 0), (4, 1));
+        let forward = terminal.selection_text();
+        assert_eq!(forward.as_deref(), Some("world\nsecon"));
+        let span = terminal.screen().selection.unwrap();
+        assert_eq!((span.start, span.end), ((0, 6), (1, 4)));
+
+        // The same drag the other way round: anchor and head swap, nothing else.
+        terminal.select_start(SelectKind::Simple, 4, 1, true);
+        terminal.select_to(6, 0, false);
+        assert_eq!(terminal.selection_text(), forward);
+        assert_eq!(terminal.screen().selection.unwrap(), span);
+    }
+
+    #[test]
+    fn a_press_with_no_drag_selects_nothing() {
+        let mut terminal = Terminal::new(20, 2);
+        terminal.feed(b"hello");
+        terminal.select_start(SelectKind::Simple, 2, 0, false);
+        assert!(!terminal.has_selection());
+        assert_eq!(terminal.selection_text(), None);
+        assert_eq!(terminal.screen().selection, None);
+    }
+
+    #[test]
+    fn a_double_click_takes_the_word_and_stops_at_its_edges() {
+        let mut terminal = Terminal::new(30, 2);
+        terminal.feed(b"cargo build --release (now)");
+        terminal.select_start(SelectKind::Word, 7, 0, false);
+        assert_eq!(terminal.selection_text().as_deref(), Some("build"));
+
+        // On a space the word is the space, which is nothing to copy.
+        terminal.select_start(SelectKind::Word, 5, 0, false);
+        assert_eq!(terminal.selection_text(), None);
+
+        terminal.select_start(SelectKind::Word, 14, 0, false);
+        assert_eq!(terminal.selection_text().as_deref(), Some("--release"));
+    }
+
+    #[test]
+    fn a_triple_click_takes_the_line_without_its_trailing_space_or_newline() {
+        let mut terminal = Terminal::new(30, 3);
+        terminal.feed(b"first   \r\nsecond one\r\nthird");
+        terminal.select_start(SelectKind::Line, 3, 1, false);
+        assert_eq!(terminal.selection_text().as_deref(), Some("second one"));
+        let span = terminal.screen().selection.unwrap();
+        assert_eq!((span.start, span.end), ((1, 0), (1, 29)), "the whole row is drawn");
+
+        // Dragging on from a line press takes whole lines.
+        terminal.select_to(0, 2, false);
+        assert_eq!(terminal.selection_text().as_deref(), Some("second one\nthird"));
+    }
+
+    #[test]
+    fn a_wrapped_line_comes_back_as_one_line() {
+        let mut terminal = Terminal::new(10, 4);
+        terminal.feed(b"abcdefghijklmnopqrstuvwxy\r\nnext");
+        // Triple click on the middle row of the three the first line wrapped over.
+        terminal.select_start(SelectKind::Line, 2, 1, false);
+        assert_eq!(terminal.selection_text().as_deref(), Some("abcdefghijklmnopqrstuvwxy"));
+
+        // A drag across the wrap joins it too, and still breaks at the real newline.
+        dragged(&mut terminal, (5, 0), (2, 3));
+        assert_eq!(terminal.selection_text().as_deref(), Some("fghijklmnopqrstuvwxy\nnex"));
+    }
+
+    #[test]
+    fn trailing_whitespace_is_trimmed_on_every_line() {
+        let mut terminal = Terminal::new(12, 3);
+        terminal.feed(b"ab   \r\n  cd  \r\n\r\nef");
+        terminal.select_all();
+        assert_eq!(terminal.selection_text().as_deref(), Some("ab\n  cd\n\nef"));
+    }
+
+    #[test]
+    fn select_all_covers_scrollback_and_screen() {
+        let mut terminal = Terminal::with_scrollback(20, 3, 100);
+        for line in 0..10 {
+            terminal.feed(format!("line {line}\r\n").as_bytes());
+        }
+        terminal.select_all();
+        let text = terminal.selection_text().unwrap();
+        assert!(text.starts_with("line 0\nline 1\n"), "{text:?}");
+        assert!(text.ends_with("line 9"), "{text:?}");
+        let span = terminal.screen().selection.unwrap();
+        assert_eq!(span.end, (2, 19), "through the last cell of the view");
+        assert!(span.start.0 < 0, "and back into the scrollback");
+    }
+
+    #[test]
+    fn a_selection_follows_its_text_through_a_scroll() {
+        let mut terminal = Terminal::with_scrollback(20, 5, 100);
+        for line in 0..10 {
+            terminal.feed(format!("line {line}\r\n").as_bytes());
+        }
+        // The bottom row is the empty one under the last newline.
+        assert_eq!(terminal.screen().row_text(2).trim_end(), "line 8");
+        terminal.select_start(SelectKind::Line, 0, 2, false);
+        let before = terminal.screen().selection.unwrap();
+        assert_eq!(before.start.0, 2);
+
+        terminal.scroll_to(3);
+        let screen = terminal.screen();
+        assert_eq!(screen.selection.unwrap().start.0, 5, "three rows further down the view");
+        assert!(screen.is_selected(0, 5) && !screen.is_selected(0, 2));
+        assert_eq!(terminal.selection_text().as_deref(), Some("line 8"));
+
+        // Scrolled far enough that it is off the view: still selected, not shown.
+        terminal.scroll_to(0);
+        assert_eq!(terminal.selection_text().as_deref(), Some("line 8"));
+    }
+
+    #[test]
+    fn a_selection_can_start_in_scrollback_and_end_on_the_screen() {
+        let mut terminal = Terminal::with_scrollback(20, 5, 100);
+        for line in 0..10 {
+            terminal.feed(format!("line {line}\r\n").as_bytes());
+        }
+        terminal.scroll_to(4);
+        terminal.select_start(SelectKind::Simple, 0, 0, false);
+        terminal.scroll_to(0);
+        terminal.select_to(5, 1, true);
+        assert_eq!(
+            terminal.selection_text().as_deref(),
+            Some("line 2\nline 3\nline 4\nline 5\nline 6\nline 7"),
+        );
+    }
+
+    #[test]
+    fn new_output_that_scrolls_the_selection_leaves_it_selected() {
+        let mut terminal = Terminal::with_scrollback(20, 5, 100);
+        for line in 0..6 {
+            terminal.feed(format!("line {line}\r\n").as_bytes());
+        }
+        terminal.select_start(SelectKind::Line, 0, 1, false);
+        let text = terminal.selection_text();
+        assert_eq!(text.as_deref(), Some("line 3"));
+
+        terminal.feed(b"more\r\nand more\r\n");
+        assert!(terminal.has_selection());
+        assert_eq!(terminal.selection_text(), text);
+        // It moved up with the text rather than staying on its row, and out of the view.
+        assert_eq!(terminal.screen().selection.unwrap().start.0, -1, "above the view now");
+    }
+
+    #[test]
+    fn a_write_over_the_selected_cells_clears_it() {
+        let mut terminal = Terminal::new(20, 3);
+        terminal.feed(b"hello\r\nworld");
+        terminal.select_start(SelectKind::Line, 0, 0, false);
+        // Output elsewhere leaves it be.
+        terminal.feed(b"!");
+        assert!(terminal.has_selection());
+        // A program redrawing the line does not.
+        terminal.feed(b"\x1b[1;1Hjello");
+        assert!(!terminal.has_selection());
+        assert_eq!(terminal.screen().selection, None);
+    }
+
+    #[test]
+    fn writing_the_same_text_back_does_not_clear_it() {
+        // A prompt that redraws itself identically is not a change.
+        let mut terminal = Terminal::new(20, 3);
+        terminal.feed(b"hello");
+        terminal.select_start(SelectKind::Line, 0, 0, false);
+        terminal.feed(b"\x1b[1;1Hhello");
+        assert!(terminal.has_selection());
+    }
+
+    #[test]
+    fn clearing_the_screen_or_leaving_for_the_alternate_screen_clears_it() {
+        let mut terminal = Terminal::new(20, 3);
+        terminal.feed(b"hello");
+        terminal.select_start(SelectKind::Line, 0, 0, false);
+        terminal.feed(b"\x1b[?1049h");
+        assert!(!terminal.has_selection());
+    }
+
+    #[test]
+    fn extending_moves_only_the_head() {
+        let mut terminal = Terminal::new(20, 2);
+        terminal.feed(b"one two three");
+        terminal.select_start(SelectKind::Word, 5, 0, false);
+        assert_eq!(terminal.selection_text().as_deref(), Some("two"));
+        terminal.select_to(10, 0, true);
+        assert_eq!(terminal.selection_text().as_deref(), Some("two three"));
+    }
+
+    #[test]
+    fn mouse_reporting_is_reported() {
+        let mut terminal = Terminal::new(20, 2);
+        assert!(!terminal.screen().mouse_reporting);
+        terminal.feed(b"\x1b[?1000h");
+        assert!(terminal.screen().mouse_reporting);
+        terminal.feed(b"\x1b[?1000l");
+        assert!(!terminal.screen().mouse_reporting);
+    }
+
+    // --- search ------------------------------------------------------------
+
+    /// Ten numbered lines in a three-row view, so most are scrollback.
+    fn numbered() -> Terminal {
+        let mut terminal = Terminal::with_scrollback(20, 3, 100);
+        for line in 0..10 {
+            terminal.feed(format!("line {line}\r\n").as_bytes());
+        }
+        terminal
+    }
+
+    #[test]
+    fn a_search_finds_matches_in_scrollback_as_well_as_on_screen() {
+        let mut terminal = numbered();
+        terminal.search_set("line", false);
+        assert_eq!(terminal.search_count().1, 10, "every line, not just the three in view");
+        terminal.search_set("line 1", false);
+        assert_eq!(terminal.search_count().1, 1);
+        // It was far above the view, and the view went to it.
+        assert!(terminal.display_offset() > 0);
+        let marks = terminal.screen().search.unwrap();
+        assert_eq!((marks.current, marks.total), (1, 1));
+        assert!(terminal.screen().cells.iter().zip(&marks.cells[terminal.screen().cols..]).any(|(_, mark)| *mark == MARK_CURRENT));
+    }
+
+    #[test]
+    fn a_new_search_starts_at_the_match_nearest_the_bottom_of_the_view() {
+        let mut terminal = numbered();
+        terminal.search_set("line", false);
+        let (at, total) = terminal.search_count();
+        assert_eq!((at, total), (10, 10), "line 9 is the last line, and on screen");
+        assert_eq!(terminal.display_offset(), 0, "nothing had to scroll");
+    }
+
+    #[test]
+    fn next_and_previous_wrap_at_both_ends() {
+        let mut terminal = numbered();
+        terminal.search_set("line", false);
+        assert_eq!(terminal.search_count(), (10, 10));
+        terminal.search_step(true);
+        assert_eq!(terminal.search_count(), (1, 10), "past the last is the first");
+        terminal.search_step(false);
+        assert_eq!(terminal.search_count(), (10, 10), "before the first is the last");
+        terminal.search_step(false);
+        assert_eq!(terminal.search_count(), (9, 10));
+    }
+
+    #[test]
+    fn stepping_scrolls_the_current_match_into_view() {
+        let mut terminal = numbered();
+        terminal.search_set("line", false);
+        terminal.search_step(true);
+        let row = terminal.search_current_row().expect("a current match");
+        assert!((0..3).contains(&row), "line 0 is on screen at row {row}");
+        assert!(terminal.display_offset() > 0, "which meant scrolling back");
+        terminal.search_step(false);
+        assert_eq!(terminal.display_offset(), 0, "and forward again");
+    }
+
+    #[test]
+    fn a_query_that_matches_nothing_has_no_current_match() {
+        let mut terminal = numbered();
+        terminal.search_set("absent", false);
+        assert_eq!(terminal.search_count(), (0, 0));
+        terminal.search_step(true);
+        assert_eq!(terminal.search_count(), (0, 0));
+        let marks = terminal.screen().search.expect("the search is still open");
+        assert!(marks.cells.iter().all(|mark| *mark == MARK_NONE));
+        // An empty query is nothing to look for, not everything.
+        terminal.search_set("", false);
+        assert_eq!(terminal.search_count(), (0, 0));
+    }
+
+    #[test]
+    fn a_search_ignores_case_unless_asked() {
+        let mut terminal = Terminal::new(30, 3);
+        terminal.feed(b"Error error ERROR");
+        terminal.search_set("error", false);
+        assert_eq!(terminal.search_count().1, 3);
+        // A capital in the query does not make it case-sensitive on its own.
+        terminal.search_set("Error", false);
+        assert_eq!(terminal.search_count().1, 3);
+        terminal.search_set("Error", true);
+        assert_eq!(terminal.search_count().1, 1);
+        terminal.search_set("error", true);
+        assert_eq!(terminal.search_count().1, 1);
+    }
+
+    #[test]
+    fn a_query_is_text_not_a_pattern() {
+        let mut terminal = Terminal::new(30, 3);
+        terminal.feed(b"a.b a+b axb (x) [y]");
+        terminal.search_set("a.b", false);
+        assert_eq!(terminal.search_count().1, 1, "the dot is a dot");
+        terminal.search_set("(x)", false);
+        assert_eq!(terminal.search_count().1, 1);
+        terminal.search_set("[y]", false);
+        assert_eq!(terminal.search_count().1, 1);
+        terminal.search_set("a+b", false);
+        assert_eq!(terminal.search_count().1, 1);
+    }
+
+    #[test]
+    fn matches_are_marked_on_the_cells_they_cover() {
+        let mut terminal = Terminal::new(20, 3);
+        terminal.feed(b"ab ab\r\nxab");
+        terminal.search_set("ab", false);
+        let screen = terminal.screen();
+        let marks: Vec<(usize, i32, u8)> = (0..3)
+            .flat_map(|row| (0..20).map(move |col| (col, row)))
+            .map(|(col, row)| (col, row, screen.search_mark(col, row)))
+            .filter(|(_, _, mark)| *mark != MARK_NONE)
+            .collect();
+        // The last is current: "ab" after the x.
+        assert_eq!(
+            marks,
+            [(0, 0, 1), (1, 0, 1), (3, 0, 1), (4, 0, 1), (1, 1, 2), (2, 1, 2)]
+        );
+    }
+
+    #[test]
+    fn a_match_that_wraps_is_marked_on_both_rows() {
+        let mut terminal = Terminal::new(10, 3);
+        terminal.feed(b"aaaaaaaaxyz");
+        terminal.search_set("xyz", false);
+        let screen = terminal.screen();
+        assert_eq!(screen.search_mark(8, 0), MARK_CURRENT);
+        assert_eq!(screen.search_mark(9, 0), MARK_CURRENT);
+        assert_eq!(screen.search_mark(0, 1), MARK_CURRENT);
+        assert_eq!(screen.search_mark(1, 1), MARK_NONE);
+    }
+
+    #[test]
+    fn matches_follow_what_the_program_writes() {
+        let mut terminal = Terminal::with_scrollback(20, 3, 100);
+        terminal.feed(b"ok\r\nerror one\r\n");
+        terminal.search_set("error", false);
+        assert_eq!(terminal.search_count(), (1, 1));
+
+        // More output with a match in it: counted without asking again.
+        terminal.feed(b"error two\r\n");
+        assert_eq!(terminal.search_count().1, 2);
+        // The current match is still the one it was, though it scrolled.
+        assert_eq!(terminal.search_count().0, 1);
+
+        // Output that moves the lines up does not lose it, and a match that
+        // scrolls into the scrollback is still counted.
+        terminal.feed(b"a\r\nb\r\nc\r\nd\r\n");
+        assert_eq!(terminal.search_count(), (1, 2));
+
+        // Overwriting the text removes the match.
+        terminal.feed(b"\x1b[2J\x1b[Hnothing");
+        assert_eq!(terminal.search_count().1, 2, "the scrollback still has both");
+        terminal.feed(b"\x1b[3J");
+        assert_eq!(terminal.search_count().1, 0);
+    }
+
+    #[test]
+    fn clearing_ends_the_search() {
+        let mut terminal = numbered();
+        terminal.search_set("line", false);
+        assert!(terminal.is_searching() && terminal.screen().search.is_some());
+        terminal.search_clear();
+        assert!(!terminal.is_searching());
+        assert!(terminal.screen().search.is_none());
+        assert_eq!(terminal.search_count(), (0, 0));
+    }
+
+    const OPEN: &str = "\x1b]8;;https://example.com/a\x1b\\";
+    const CLOSE: &str = "\x1b]8;;\x1b\\";
+
+    #[test]
+    fn a_cell_carries_its_link_through_the_parser() {
+        let mut terminal = Terminal::new(30, 3);
+        terminal.feed(format!("see {OPEN}here{CLOSE} now").as_bytes());
+        let screen = terminal.screen();
+        assert_eq!(screen.row_text(0).trim_end(), "see here now");
+        assert!(screen.link_at(3, 0).is_none(), "the space before");
+        let (_, link) = screen.link_at(4, 0).expect("the first cell of the link");
+        assert_eq!(link.uri, "https://example.com/a");
+        assert!(screen.link_at(8, 0).is_none(), "the space after");
+        assert!(screen.link_at(9, 0).is_none(), "text after the close");
+    }
+
+    #[test]
+    fn a_link_across_several_cells_is_one_link() {
+        let mut terminal = Terminal::new(30, 3);
+        terminal.feed(format!("{OPEN}abcdef{CLOSE}").as_bytes());
+        let screen = terminal.screen();
+        let numbers: Vec<u16> = (0..6).map(|col| screen.link_at(col, 0).unwrap().0).collect();
+        assert!(numbers.iter().all(|&number| number == numbers[0]), "{numbers:?}");
+        assert_eq!(screen.links.len(), 1);
+    }
+
+    #[test]
+    fn two_adjacent_links_are_not_merged() {
+        let mut terminal = Terminal::new(30, 3);
+        // Same target, no ids: still two links, as the program opened two.
+        terminal.feed(format!("{OPEN}ab{OPEN}cd{CLOSE}").as_bytes());
+        terminal.feed(b"\x1b]8;;https://example.com/b\x1b\\ef\x1b]8;;\x1b\\");
+        let screen = terminal.screen();
+        let at = |col| screen.link_at(col, 0).unwrap().0;
+        assert_ne!(at(1), at(2), "ab and cd");
+        assert_ne!(at(3), at(4), "cd and ef");
+        assert_eq!(at(0), at(1));
+        assert_eq!(screen.link_at(4, 0).unwrap().1.uri, "https://example.com/b");
+    }
+
+    #[test]
+    fn an_explicit_id_joins_links_that_are_not_adjacent() {
+        let mut terminal = Terminal::new(30, 3);
+        terminal.feed(b"\x1b]8;id=k;https://example.com/a\x1b\\a\x1b]8;;\x1b\\ - ");
+        terminal.feed(b"\x1b]8;id=k;https://example.com/a\x1b\\b\x1b]8;;\x1b\\");
+        let screen = terminal.screen();
+        assert_eq!(screen.link_at(0, 0).unwrap().0, screen.link_at(4, 0).unwrap().0);
+    }
+
+    #[test]
+    fn a_link_survives_a_scroll() {
+        let mut terminal = Terminal::new(30, 4);
+        terminal.feed(format!("{OPEN}top{CLOSE}\r\n").as_bytes());
+        for line in 0..6 {
+            terminal.feed(format!("line {line}\r\n").as_bytes());
+        }
+        assert!(terminal.screen().link_at(0, 0).is_none(), "scrolled off");
+        let top = terminal.screen().history;
+        terminal.scroll_to(top);
+        let screen = terminal.screen();
+        assert_eq!(screen.row_text(0).trim_end(), "top");
+        assert_eq!(screen.link_at(1, 0).unwrap().1.uri, "https://example.com/a");
+
+        // And in the row above the view, which a fractional scroll shows.
+        terminal.scroll_to(top - 1);
+        let screen = terminal.screen();
+        assert_eq!(screen.link_at(1, -1).unwrap().1.uri, "https://example.com/a");
+    }
+
+    #[test]
+    fn refining_the_query_keeps_the_place() {
+        let mut terminal = numbered();
+        terminal.search_set("line", false);
+        terminal.search_step(false);
+        terminal.search_step(false);
+        assert_eq!(terminal.search_count(), (8, 10), "line 7");
+        terminal.search_set("line ", false);
+        assert_eq!(terminal.search_count(), (8, 10), "typing on stays at line 7");
     }
 }

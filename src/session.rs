@@ -251,7 +251,152 @@ pub struct Pane {
     pub zoomed: bool,
 }
 
+/// The border between the two halves of one split: what a drag on the gap
+/// there needs to know.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Border {
+    pub direction: Direction,
+    /// The split's own rectangle, which the ratio is a fraction of.
+    pub rect: Rect,
+    /// The two halves' rectangles. The gap lies between them.
+    pub before: Rect,
+    pub after: Rect,
+    /// A block on each side. Any leaf will do: the server takes the innermost
+    /// split in `direction` with the first on its before side and the second
+    /// on its after side, and that is this one whichever leaves are named.
+    pub before_block: String,
+    pub after_block: String,
+    /// Where the split is now.
+    pub ratio: f32,
+    /// The index of the first pane drawn over this border, so that a layer
+    /// above it hides it.
+    pub front: usize,
+}
+
+impl Border {
+    fn of(node: &Node, split: &Split, front: usize) -> Option<Self> {
+        Some(Border {
+            direction: split.direction,
+            rect: node.rect,
+            before: split.before.rect,
+            after: split.after.rect,
+            before_block: split.before.first_block()?.to_owned(),
+            after_block: split.after.first_block()?.to_owned(),
+            ratio: split.ratio,
+            front,
+        })
+    }
+}
+
+/// A floating layer as drawn: whose panes are which, and where it sits.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Float {
+    pub layer_id: String,
+    pub bounds: Rect,
+    /// Which of [`Window::panes`] belong to it.
+    pub panes: std::ops::Range<usize>,
+}
+
+/// The least of a split either half may be given, as a fraction. The server
+/// refuses 0 and 1, and a pane that thin is no use to anyone.
+pub const MIN_RATIO: f32 = 0.05;
+
+impl Node {
+    /// The first block under this node, in reading order.
+    pub fn first_block(&self) -> Option<&str> {
+        match &self.kind {
+            NodeKind::Block(block_id) => Some(block_id),
+            NodeKind::Split(split) => {
+                split.before.first_block().or_else(|| split.after.first_block())
+            }
+            NodeKind::Empty => None,
+        }
+    }
+
+    /// Every split above a block, outermost first, each with its node.
+    fn splits_above<'a>(&'a self, block_id: &str, out: &mut Vec<(&'a Node, &'a Split)>) -> bool {
+        match &self.kind {
+            NodeKind::Block(id) => id == block_id,
+            NodeKind::Split(split) => {
+                out.push((self, split));
+                if split.before.splits_above(block_id, out)
+                    || split.after.splits_above(block_id, out)
+                {
+                    return true;
+                }
+                out.pop();
+                false
+            }
+            NodeKind::Empty => false,
+        }
+    }
+
+    fn borders(&self, front: usize, out: &mut Vec<Border>) {
+        if let NodeKind::Split(split) = &self.kind {
+            out.extend(Border::of(self, split, front));
+            split.before.borders(front, out);
+            split.after.borders(front, out);
+        }
+    }
+}
+
 impl Window {
+    /// The borders between panes and the floating layers, in the order
+    /// [`Window::panes`] draws them. The same layers are skipped, so an index
+    /// into one is an index into the other.
+    ///
+    /// A zoomed tiled layer is one pane and has no borders.
+    pub fn arrangement(&self) -> (Vec<Border>, Vec<Float>) {
+        let (mut borders, mut floats) = (Vec::new(), Vec::new());
+        let mut count = 0;
+        for layer in &self.layers {
+            if layer.is_minimized() {
+                continue;
+            }
+            let tiled = layer.kind == LayerKind::Tiled;
+            if tiled && self.tiled_zoomed_block_id.is_some() {
+                count += 1;
+                continue;
+            }
+            let Some(layout) = &layer.layout else { continue };
+            let first = count;
+            count += layout.leaves().len();
+            // Whatever is drawn after this layer's panes is in front of it.
+            layout.borders(count, &mut borders);
+            if !tiled {
+                floats.push(Float {
+                    layer_id: layer.layer_id.clone(),
+                    bounds: layer.bounds,
+                    panes: first..count,
+                });
+            }
+        }
+        (borders, floats)
+    }
+
+    /// The border next to a block moved one `step` of its split to `sign`
+    /// (-1 for left or up, 1 for right or down): which split to name, and its
+    /// new ratio. The innermost split along that axis above the block,
+    /// whichever side the block is on, since it is the border that moves and
+    /// not the pane.
+    pub fn nudge(&self, block_id: &str, axis: Direction, sign: f32, step: f32) -> Option<(Border, f32)> {
+        for layer in &self.layers {
+            if layer.is_minimized() {
+                continue;
+            }
+            let Some(layout) = &layer.layout else { continue };
+            let mut above = Vec::new();
+            if !layout.splits_above(block_id, &mut above) {
+                continue;
+            }
+            let (node, split) = above.into_iter().rev().find(|(_, split)| split.direction == axis)?;
+            let border = Border::of(node, split, 0)?;
+            let ratio = (split.ratio + sign * step).clamp(MIN_RATIO, 1.0 - MIN_RATIO);
+            return Some((border, ratio));
+        }
+        None
+    }
+
     /// The panes to draw, back to front.
     ///
     /// Zoom follows the two fields the server sends. `tiled_zoomed_block_id`
@@ -397,6 +542,96 @@ mod tests {
             .expect("the captured session.view")
     }
 
+
+    fn nested() -> Window {
+        serde_json::from_value(serde_json::json!({
+            "window_id": "window:1",
+            "layers": [
+                {
+                    "layer_id": "layer:tiled", "kind": "tiled", "bounds": [0, 0, 1, 1],
+                    "layout": {"rect": [0, 0, 1, 1], "split": {
+                        "split_id": "s1", "direction": "horizontal", "ratio": 0.5,
+                        "before": {"rect": [0, 0, 0.5, 1], "block_id": "a"},
+                        "after": {"rect": [0.5, 0, 0.5, 1], "split": {
+                            "split_id": "s2", "direction": "vertical", "ratio": 0.25,
+                            "before": {"rect": [0.5, 0, 0.5, 0.25], "block_id": "b"},
+                            "after": {"rect": [0.5, 0.25, 0.5, 0.75], "block_id": "c"}
+                        }}
+                    }}
+                },
+                {
+                    "layer_id": "layer:float", "kind": "floating", "bounds": [0.2, 0.3, 0.4, 0.3],
+                    "layout": {"rect": [0.2, 0.3, 0.4, 0.3], "block_id": "d"}
+                }
+            ]
+        }))
+        .expect("a window")
+    }
+
+    #[test]
+    fn every_split_has_a_border_naming_a_block_each_side() {
+        let (borders, floats) = nested().arrangement();
+        let named: Vec<_> = borders
+            .iter()
+            .map(|b| (b.direction, b.before_block.as_str(), b.after_block.as_str(), b.ratio))
+            .collect();
+        assert_eq!(
+            named,
+            vec![
+                (Direction::Horizontal, "a", "b", 0.5),
+                (Direction::Vertical, "b", "c", 0.25),
+            ]
+        );
+        // The split's own rectangle, not its halves'.
+        assert_eq!(borders[1].rect, Rect { x: 0.5, y: 0.0, w: 0.5, h: 1.0 });
+        // Three tiled panes are drawn before anything in front of them.
+        assert!(borders.iter().all(|border| border.front == 3));
+        assert_eq!(floats.len(), 1);
+        assert_eq!(floats[0].layer_id, "layer:float");
+        assert_eq!(floats[0].panes, 3..4);
+    }
+
+    #[test]
+    fn the_indices_agree_with_the_panes_drawn() {
+        let window = nested();
+        let (_, floats) = window.arrangement();
+        let panes = window.panes();
+        for index in floats[0].panes.clone() {
+            assert_eq!(panes[index].layer_id, "layer:float");
+        }
+        assert_eq!(panes[2].layer_id, "layer:tiled");
+    }
+
+    #[test]
+    fn a_zoomed_tiled_layer_has_no_borders() {
+        let mut window = nested();
+        window.tiled_zoomed_block_id = Some("a".into());
+        let (borders, floats) = window.arrangement();
+        assert!(borders.is_empty());
+        assert_eq!(floats[0].panes, 1..2);
+        assert_eq!(window.panes()[1].layer_id, "layer:float");
+    }
+
+    #[test]
+    fn a_step_moves_the_innermost_border_that_way() {
+        let window = nested();
+        // `c` is under the vertical split, so up and down move that one,
+        // whichever side `c` is on; left and right go outwards to the other.
+        let (border, ratio) = window.nudge("c", Direction::Vertical, 1.0, 0.05).unwrap();
+        assert_eq!((border.before_block.as_str(), border.after_block.as_str()), ("b", "c"));
+        assert!((ratio - 0.30).abs() < 1e-6);
+        let (border, ratio) = window.nudge("c", Direction::Horizontal, -1.0, 0.05).unwrap();
+        assert_eq!((border.before_block.as_str(), border.after_block.as_str()), ("a", "b"));
+        assert!((ratio - 0.45).abs() < 1e-6);
+        // `a` has no vertical split above it, and an unknown block none at all.
+        assert!(window.nudge("a", Direction::Vertical, 1.0, 0.05).is_none());
+        assert!(window.nudge("zzz", Direction::Vertical, 1.0, 0.05).is_none());
+        // Never to 0 or 1.
+        let (_, ratio) = window.nudge("b", Direction::Vertical, -1.0, 0.5).unwrap();
+        assert_eq!(ratio, MIN_RATIO);
+        let (_, ratio) = window.nudge("b", Direction::Vertical, 1.0, 5.0).unwrap();
+        assert_eq!(ratio, 1.0 - MIN_RATIO);
+    }
     #[test]
     fn the_captured_view_parses() {
         let view = fixture();

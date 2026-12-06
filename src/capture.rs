@@ -14,6 +14,9 @@ pub struct Capture {
     pub path: PathBuf,
     /// How long to wait after start before capturing.
     pub after: Duration,
+    /// A panel to open before the shot, so the palette or a prompt can be
+    /// looked at in the real window with no key pressed (`--open`).
+    pub open: Option<String>,
 }
 
 impl Capture {
@@ -21,7 +24,7 @@ impl Capture {
     ///
     /// Yields no messages of its own, so it can be batched into any app.
     pub fn task<M: Send + 'static>(self) -> Task<M> {
-        let Capture { path, after } = self;
+        let Capture { path, after, .. } = self;
         Task::future(tokio::time::sleep(after))
             .then(|()| iced::window::latest())
             .and_then(iced::window::screenshot)

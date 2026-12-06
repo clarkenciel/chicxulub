@@ -8,18 +8,20 @@
 //! meshes, in untranslated coordinates. The renderer's own
 //! `with_layer` does clip, text included, and only a widget can reach it.
 
-use crate::terminal::{Cell, Rgb, Screen};
+use crate::terminal::{Cell, Link, MARK_CURRENT, MARK_MATCH, Rgb, Screen, SelectKind};
 use crate::theme::{self, TERMINAL};
 use crate::ui::Message;
 use iced::advanced::graphics::geometry::Renderer as _;
 use iced::advanced::renderer::Renderer as _;
-use iced::advanced::widget::{Tree, Widget};
+use iced::advanced::widget::{Tree, Widget, tree};
 use iced::advanced::{Clipboard, Layout, Shell, layout, renderer};
+use iced::keyboard;
 use iced::mouse::{self, Cursor};
 use iced::widget::canvas::{Frame, Text};
 use iced::{Color, Element, Event, Length, Pixels, Point, Rectangle, Renderer, Size, Theme, Vector};
 use rio_vt::ansi::CursorShape;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 /// Hack's advance, from its own `hmtx` table: 1233 units of a 2048-unit em.
 /// Only the fallback, for when the font cannot be measured.
@@ -72,6 +74,36 @@ pub fn cell_size_at(scale: f32) -> (f32, f32) {
     (snap(font_advance()), snap(TERMINAL.line_height))
 }
 
+/// What the pointer did to a block's selection.
+///
+/// Cells are in view coordinates: `row` is `-1` for the row above the view,
+/// and `right` is which half of the cell the pointer was in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SelectOp {
+    /// A press: a drag, a double click or a triple click begins.
+    Start { kind: SelectKind, col: usize, row: i32, right: bool },
+    /// A Shift-press: the selection there is, taken on to this cell.
+    Extend { col: usize, row: i32, right: bool },
+    /// The pointer moved with the button down. `overshoot` is how many rows it
+    /// is past the top (positive) or bottom (negative) of the pane, which is
+    /// how fast the view should scroll to follow it.
+    Drag { col: usize, row: i32, right: bool, overshoot: i32 },
+    /// The button came up.
+    End,
+}
+
+/// Two presses this close together, on the same cell, are one multi-click.
+const MULTI_CLICK: Duration = Duration::from_millis(400);
+
+/// What the widget remembers between events: the modifiers last seen, whether
+/// a drag is under way, and the last press, to count clicks.
+#[derive(Default)]
+struct State {
+    modifiers: keyboard::Modifiers,
+    dragging: bool,
+    last_press: Option<(Instant, usize, i32, u8)>,
+}
+
 /// Draws one block's grid, and turns a click or the wheel over it into
 /// messages for its block.
 pub(crate) struct GridBody<'a> {
@@ -82,6 +114,10 @@ pub(crate) struct GridBody<'a> {
     pub cell: (f32, f32),
     /// Whether the block already has focus, so a click need not say so again.
     pub focused: bool,
+    /// Draw the first link on screen as hovered, with no pointer over it, for
+    /// `--open link:hover`: a screenshot has to see the state, and no input
+    /// may be injected into the desktop to make it.
+    pub staged_hover: bool,
 }
 
 impl<'a> From<GridBody<'a>> for Element<'a, Message> {
@@ -91,6 +127,14 @@ impl<'a> From<GridBody<'a>> for Element<'a, Message> {
 }
 
 impl Widget<Message, Theme, Renderer> for GridBody<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<State>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(State::default())
+    }
+
     fn size(&self) -> Size<Length> {
         Size::new(Length::Fill, Length::Fill)
     }
@@ -106,7 +150,7 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
         _theme: &Theme,
         _style: &renderer::Style,
         layout: Layout<'_>,
-        _cursor: Cursor,
+        cursor: Cursor,
         _viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
@@ -115,14 +159,18 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
             return;
         }
         let offset = self.offset.clamp(0.0, self.cell.1);
+        // Worked out from the pointer as it is now rather than kept from the
+        // last move, so a wheel turn under a still pointer, or output that
+        // scrolls a link away, is right on the very next frame.
+        let hovered = self.hovered_link(cursor, bounds).map_or(0, |(number, _)| number);
         draw_in(renderer, bounds, |frame| {
-            draw_screen(frame, screen, self.cell, bounds.width, bounds.height, offset);
+            draw_screen(frame, screen, self.cell, bounds.width, bounds.height, offset, hovered);
         });
     }
 
     fn update(
         &mut self,
-        _tree: &mut Tree,
+        tree: &mut Tree,
         event: &Event,
         layout: Layout<'_>,
         cursor: Cursor,
@@ -131,14 +179,93 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
         shell: &mut Shell<'_, Message>,
         _viewport: &Rectangle,
     ) {
-        if !cursor.is_over(layout.bounds()) {
+        let state = tree.state.downcast_mut::<State>();
+        // The pointer events carry no modifiers, so they are kept from the
+        // keyboard's, which every widget is sent whatever the pointer is over.
+        if let Event::Keyboard(
+            keyboard::Event::ModifiersChanged(modifiers)
+            | keyboard::Event::KeyPressed { modifiers, .. }
+            | keyboard::Event::KeyReleased { modifiers, .. },
+        ) = event
+        {
+            state.modifiers = *modifiers;
+        }
+
+        let bounds = layout.bounds();
+        // A drag goes on past the pane's edge: the pointer is followed
+        // wherever it is, until the button comes up.
+        if state.dragging {
+            match event {
+                Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                    let (col, row, right, overshoot) = self.locate(*position, bounds);
+                    shell.publish(Message::Select {
+                        block_id: self.block_id.clone(),
+                        op: SelectOp::Drag { col, row, right, overshoot },
+                    });
+                    shell.capture_event();
+                    return;
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                    state.dragging = false;
+                    shell.publish(Message::Select {
+                        block_id: self.block_id.clone(),
+                        op: SelectOp::End,
+                    });
+                    shell.capture_event();
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        if !cursor.is_over(bounds) {
             return;
         }
         match event {
-            // Clicking a pane focuses it, which the server then tells every
-            // client.
-            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) if !self.focused => {
-                shell.publish(Message::FocusBlock(self.block_id.clone()));
+            // A right-click says which link, if any, is under it, ahead of
+            // the pane's menu being asked for, so the menu can offer it. The
+            // press goes on to that menu: this does not take it.
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                let uri = self.hovered_link(cursor, bounds).map(|(_, link)| link.uri.clone());
+                shell.publish(Message::LinkUnder { block_id: self.block_id.clone(), uri });
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                // Clicking a pane focuses it, which the server then tells
+                // every client.
+                if !self.focused {
+                    shell.publish(Message::FocusBlock(self.block_id.clone()));
+                    shell.capture_event();
+                }
+                // A program that asked for the mouse has it; Shift takes it
+                // back for a selection of ours. This client sends no clicks on
+                // to the program yet, so they end here.
+                let Some(screen) = self.screen else { return };
+                if screen.mouse_reporting && !state.modifiers.shift() {
+                    return;
+                }
+                let Some(position) = cursor.position() else { return };
+                let (col, row, right, _) = self.locate(position, bounds);
+
+                let now = Instant::now();
+                let count = match state.last_press {
+                    Some((at, last_col, last_row, count))
+                        if now.duration_since(at) < MULTI_CLICK
+                            && (last_col, last_row) == (col, row) =>
+                    {
+                        count % 3 + 1
+                    }
+                    _ => 1,
+                };
+                state.last_press = Some((now, col, row, count));
+
+                let op = match count {
+                    1 if state.modifiers.shift() => SelectOp::Extend { col, row, right },
+                    1 => SelectOp::Start { kind: SelectKind::Simple, col, row, right },
+                    2 => SelectOp::Start { kind: SelectKind::Word, col, row, right },
+                    _ => SelectOp::Start { kind: SelectKind::Line, col, row, right },
+                };
+                state.dragging = true;
+                shell.publish(Message::Select { block_id: self.block_id.clone(), op });
                 shell.capture_event();
             }
             // The wheel goes to the pane under the pointer, focused or not,
@@ -156,17 +283,86 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
 
     fn mouse_interaction(
         &self,
-        _tree: &Tree,
+        tree: &Tree,
         layout: Layout<'_>,
         cursor: Cursor,
         _viewport: &Rectangle,
         _renderer: &Renderer,
     ) -> mouse::Interaction {
-        if cursor.is_over(layout.bounds()) {
-            mouse::Interaction::Text
-        } else {
-            mouse::Interaction::None
+        if !cursor.is_over(layout.bounds()) {
+            return mouse::Interaction::None;
         }
+        // A link is under the pointer: the hand. Clicking it does nothing,
+        // since opening is the menu's and the person's to ask for.
+        if self.hovered_link(cursor, layout.bounds()).is_some() {
+            return mouse::Interaction::Pointer;
+        }
+        let state = tree.state.downcast_ref::<State>();
+        let program_has_it = self.screen.is_some_and(|screen| screen.mouse_reporting)
+            && !state.modifiers.shift();
+        if program_has_it {
+            mouse::Interaction::Idle
+        } else {
+            mouse::Interaction::Text
+        }
+    }
+}
+
+impl GridBody<'_> {
+    /// The link under the pointer, as its number in [`Cell::link`] and the
+    /// link itself. Every cell of a link shares the number, so lighting that
+    /// number lights the whole link.
+    fn hovered_link(&self, cursor: Cursor, bounds: Rectangle) -> Option<(u16, &Link)> {
+        let screen = self.screen?;
+        if self.staged_hover {
+            return (0..screen.rows as i32)
+                .flat_map(|row| (0..screen.cols).map(move |col| (col, row)))
+                .find_map(|(col, row)| screen.link_at(col, row));
+        }
+        let position = cursor.position_over(bounds)?;
+        let (cell_w, cell_h) = self.cell;
+        let x = position.x - bounds.x;
+        let y = position.y - bounds.y - self.offset.clamp(0.0, cell_h);
+        // `locate` clamps to the grid; a hit has to be inside a cell.
+        if x < 0.0 || x >= screen.cols as f32 * cell_w {
+            return None;
+        }
+        let (col, row, _, _) = self.locate(position, bounds);
+        if y < -cell_h || y >= screen.rows as f32 * cell_h {
+            return None;
+        }
+        screen.link_at(col, row)
+    }
+
+    /// The cell a pointer position is over, as `(col, row, right half, rows
+    /// past the pane's edge)`.
+    ///
+    /// The row is clamped to the view when the pointer is outside it, and the
+    /// last number says by how much, so a drag can scroll.
+    fn locate(&self, position: Point, bounds: Rectangle) -> (usize, i32, bool, i32) {
+        let (cell_w, cell_h) = self.cell;
+        let (cols, rows, has_lead) = self
+            .screen
+            .map_or((1, 1, false), |screen| (screen.cols.max(1), screen.rows.max(1), !screen.lead.is_empty()));
+        let offset = self.offset.clamp(0.0, cell_h);
+
+        let x = position.x - bounds.x;
+        let col_f = (x / cell_w).max(0.0);
+        let col = (col_f as usize).min(cols - 1);
+        let right = col_f.fract() >= 0.5 && (col_f as usize) < cols;
+
+        let y = position.y - bounds.y - offset;
+        let first = if has_lead && offset > 0.0 { -1 } else { 0 };
+        let row = ((y / cell_h).floor() as i32).clamp(first, rows as i32 - 1);
+
+        let overshoot = if position.y < bounds.y {
+            ((bounds.y - position.y) / cell_h).ceil() as i32
+        } else if position.y > bounds.y + bounds.height {
+            -(((position.y - bounds.y - bounds.height) / cell_h).ceil() as i32)
+        } else {
+            0
+        };
+        (col, row, right, overshoot)
     }
 }
 
@@ -223,6 +419,7 @@ fn draw_screen(
     width: f32,
     height: f32,
     offset: f32,
+    hovered: u16,
 ) {
     frame.fill_rectangle(Point::ORIGIN, Size::new(width, height), color(screen.background));
     if screen.cols == 0 || screen.rows == 0 {
@@ -230,20 +427,43 @@ fn draw_screen(
     }
     let cols = screen.cols.min((width / cell_w).ceil().max(0.0) as usize);
 
+    // A selected cell is `selection-bg` with the terminal's `fg`, whatever
+    // colours it had: the design lets neither the cell's own background nor
+    // its own foreground through.
+    //
+    // Search matches are the same kind of override, and selection wins over
+    // them: a selection is something the person did and is about to copy, a
+    // match is something found for them. A selected match reads as selected;
+    // the current match's ring is the one thing drawn through a selection, so
+    // the place the search is at is never lost under one.
+    let tokens = theme::Theme::dark();
+    let selected_bg = tokens.selection_bg;
+    let bg_of = |cells: &[Cell], col: usize, row: i32| -> Option<Rgb> {
+        let cell = cells.get(col)?;
+        Some(if screen.is_selected(col, row) {
+            selected_bg
+        } else {
+            match screen.search_mark(col, row) {
+                MARK_CURRENT => tokens.search_current,
+                MARK_MATCH => tokens.search_match,
+                _ => cell.bg,
+            }
+        })
+    };
+
     // Backgrounds first, as runs of equal colour, so a filled line is one
     // rectangle instead of eighty.
     for (row, y) in drawn_rows(screen, height, cell_h, offset) {
         let cells = row_cells(screen, row);
         let mut col = 0;
         while col < cols {
-            let Some(cell) = cells.get(col) else { break };
-            if cell.bg == screen.background {
+            let Some(bg) = bg_of(cells, col, row) else { break };
+            if bg == screen.background {
                 col += 1;
                 continue;
             }
             let start = col;
-            let bg = cell.bg;
-            while col < cols && cells.get(col).map(|cell| cell.bg) == Some(bg) {
+            while col < cols && bg_of(cells, col, row) == Some(bg) {
                 col += 1;
             }
             frame.fill_rectangle(
@@ -254,27 +474,92 @@ fn draw_screen(
         }
     }
 
+    // The current match's ring: 1px of `fg`, inside the cells, round the match
+    // as a whole rather than each cell of it, so a word reads as one box.
+    if screen.search.is_some() {
+        let ring = color(screen.foreground);
+        let current = |col: i64, row: i32| col >= 0 && screen.search_mark(col as usize, row) == MARK_CURRENT;
+        for (row, y) in drawn_rows(screen, height, cell_h, offset) {
+            for col in 0..cols {
+                if !current(col as i64, row) {
+                    continue;
+                }
+                let x = col as f32 * cell_w;
+                let mut edge = |at: Point, size: Size| frame.fill_rectangle(at, size, ring);
+                if !current(col as i64, row - 1) {
+                    edge(Point::new(x, y), Size::new(cell_w, 1.0));
+                }
+                if !current(col as i64, row + 1) {
+                    edge(Point::new(x, y + cell_h - 1.0), Size::new(cell_w, 1.0));
+                }
+                if !current(col as i64 - 1, row) {
+                    edge(Point::new(x, y), Size::new(1.0, cell_h));
+                }
+                if !current(col as i64 + 1, row) {
+                    edge(Point::new(x + cell_w - 1.0, y), Size::new(1.0, cell_h));
+                }
+            }
+        }
+    }
+
     // Then one glyph per cell, each at its own cell origin.
     for (row, y) in drawn_rows(screen, height, cell_h, offset) {
         let cells = row_cells(screen, row);
         for col in 0..cols {
             let Some(cell) = cells.get(col) else { continue };
             let x = col as f32 * cell_w;
-            if cell.underline {
+            // A hovered link's text is `accent`. That is the weakest of the
+            // overrides: selection and search take the text colour (and the
+            // fill) whatever links are under them, so `accent` is never put
+            // on `selection-bg` or a match, where it would not read. What
+            // stays of a link there is its underline, in the colour the
+            // text is drawn in.
+            let lit = cell.link != 0 && cell.link == hovered;
+            let fg = if screen.is_selected(col, row) {
+                screen.foreground
+            } else {
+                match screen.search_mark(col, row) {
+                    MARK_CURRENT => tokens.pop_ink,
+                    MARK_MATCH => screen.foreground,
+                    _ if lit => tokens.accent,
+                    _ => cell.fg,
+                }
+            };
+            if cell.link != 0 && !lit && !cell.underline {
+                // At rest: dotted, one pixel on and one off, from the cell's
+                // own left edge so the dots run unbroken along the link. On
+                // a whole pixel row, so a dot is a dot and not two faint ones.
+                let mut dot = 0.0;
+                while dot < cell_w {
+                    frame.fill_rectangle(
+                        Point::new(x + dot, y + cell_h - 2.0),
+                        Size::new(1.0, 1.0),
+                        color(fg),
+                    );
+                    dot += 2.0;
+                }
+            } else if cell.link != 0 {
+                // Hovered, or underlined by the program as well: solid.
+                frame.fill_rectangle(
+                    Point::new(x, y + cell_h - 2.0),
+                    Size::new(cell_w, 1.0),
+                    color(fg),
+                );
+            } else if cell.underline {
                 frame.fill_rectangle(
                     Point::new(x, y + cell_h - 1.5),
                     Size::new(cell_w, 1.0),
-                    color(cell.fg),
+                    color(fg),
                 );
             }
             if cell.strikeout {
                 frame.fill_rectangle(
                     Point::new(x, y + cell_h / 2.0),
                     Size::new(cell_w, 1.0),
-                    color(cell.fg),
+                    color(fg),
                 );
             }
-            draw_glyph(frame, cell.ch, x, y, cell_h, color(cell.fg));
+            draw_glyph(frame, cell.ch, x, y, cell_h, color(fg));
         }
     }
 

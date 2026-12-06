@@ -21,6 +21,9 @@ use std::f32::consts::{FRAC_PI_2, TAU};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Glyph {
     ChevronDown,
+    /// `ChevronDown` turned 180 degrees about the middle of its box: what a
+    /// disclosure shows while it is open.
+    ChevronUp,
     ChevronRight,
     Minimize,
     Maximize,
@@ -379,6 +382,7 @@ pub fn glyph<'a, M: 'a>(kind: Glyph, size: f32, color: Color) -> Element<'a, M> 
 
     let layers = match kind {
         Glyph::ChevronDown => vec![line(&[(4.0, 5.5), (7.0, 8.5), (10.0, 5.5)], false)],
+        Glyph::ChevronUp => vec![line(&[(4.0, 8.5), (7.0, 5.5), (10.0, 8.5)], false)],
         Glyph::ChevronRight => vec![line(&[(5.5, 4.0), (8.5, 7.0), (5.5, 10.0)], false)],
         Glyph::Minimize => vec![line(&[(4.0, 5.75), (7.0, 8.75), (10.0, 5.75)], false)],
         Glyph::Maximize => {
@@ -452,10 +456,12 @@ fn prompt_chevron(p: &mut Pen) {
 
 const BELL_PX: f32 = 18.0;
 
-/// The notification bell, 18px, `pop_yellow`.
-pub fn bell<'a, M: 'a>(theme: &Theme) -> Element<'a, M> {
+/// The notification bell, 18px, in `color`.
+///
+/// The caller picks the colour because the bell is always on screen: yellow
+/// says the tray holds a notice, and a quiet control colour says it is empty.
+pub fn bell<'a, M: 'a>(color: Color) -> Element<'a, M> {
     let tx = Tx::new(BELL_PX / 14.0).rotated(-14.0, 7.0, 7.0);
-    let color = theme::color(theme.pop_yellow);
     let width = tx.px(1.0);
     let dome = path(tx, |p| {
         p.move_to(7.0, 2.2);

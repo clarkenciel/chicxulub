@@ -118,6 +118,13 @@ impl Scene {
         self
     }
 
+    /// The structure of a session that is not shown, as the backend sends it
+    /// once it has read it.
+    pub fn outline(mut self, view: SessionView) -> Self {
+        self.send(backend::Event::Outline(Arc::new(view)));
+        self
+    }
+
     /// The window size the UI thinks it has. Only the sizes it reports to the
     /// server depend on this; the drawing follows the simulator's own layout.
     pub fn resized(mut self, size: Size) -> Self {
@@ -229,14 +236,19 @@ impl Grid {
 // Where things land on screen
 // ---------------------------------------------------------------------------
 
-/// The pane area: below the session strip and the window tabs, and set back
-/// from the window by its own padding (none above, a gap on the other sides).
+/// The pane area with the sidebar expanded: right of it and below the control
+/// strip, and set back from the window by 8px on the right and the bottom.
 pub fn canvas_bounds(window: Size) -> Rectangle {
+    canvas_bounds_beside(window, ui::SIDEBAR_WIDTH)
+}
+
+/// The same, beside a sidebar (or rail) of `side` px.
+pub fn canvas_bounds_beside(window: Size, side: f32) -> Rectangle {
     let pad = theme::space::S2;
     Rectangle {
-        x: pad,
+        x: side,
         y: ui::PANES_TOP,
-        width: (window.width - 2.0 * pad).max(0.0),
+        width: (window.width - side - pad).max(0.0),
         height: (window.height - ui::PANES_TOP - pad).max(0.0),
     }
 }
@@ -252,10 +264,10 @@ pub fn pane_bounds(pane: &Pane, window: Size) -> Rectangle {
 /// the inset.
 pub fn grid_offset(pane: &Pane) -> (f32, f32) {
     let frame = if pane.zoomed { 3.0 } else { 2.0 };
-    (
-        frame + theme::metrics::PANE_INSET,
-        frame + theme::metrics::PANE_HEADER_HEIGHT + theme::metrics::PANE_INSET,
-    )
+    // The body's own padding is asked for rather than repeated here, so a
+    // change to it cannot leave this origin behind.
+    let body = panes::body_padding();
+    (frame + body.left, frame + theme::metrics::PANE_HEADER_HEIGHT + body.top)
 }
 
 /// Where a pane's grid is drawn.
@@ -776,6 +788,19 @@ pub fn render_widget(
     pad: f32,
     widget: iced::Element<'_, ()>,
 ) -> Render {
+    render_widget_with(name, ground, pad, widget, |_| {})
+}
+
+/// The same, after `act` has had its way with the widget: moved the pointer
+/// to it, held a button down on it.
+#[allow(dead_code)]
+pub fn render_widget_with(
+    name: &str,
+    ground: Rgb,
+    pad: f32,
+    widget: iced::Element<'_, ()>,
+    act: impl FnOnce(&mut Simulator<'_, ()>),
+) -> Render {
     let ground = iced::Color::from_rgb8(ground[0], ground[1], ground[2]);
     let view: iced::Element<'_, ()> = iced::widget::container(widget)
         .padding(pad)
@@ -787,6 +812,111 @@ pub fn render_widget(
         })
         .into();
     let mut ui = Simulator::with_size(iced::Settings::default(), WINDOW, view);
+    act(&mut ui);
     let snapshot = ui.snapshot(&Theme::Dark).expect("drawing the widget");
     Render::capture(&snapshot, name)
+}
+
+// ---------------------------------------------------------------------------
+// The translucent window ground
+// ---------------------------------------------------------------------------
+
+/// What `window_ground` looks like in a render.
+///
+/// The real window ground is translucent (RGB plus alpha 0.85), so in a
+/// headless render it is composited over whatever the renderer clears to,
+/// and no pixel is the token's plain RGB any more. This is that pixel: the
+/// ground drawn alone over the same backdrop, read back once. A test of "the
+/// ground shows here" compares against it. (In a real window the backdrop is
+/// the compositor's blur, which a test cannot see.)
+#[allow(dead_code)]
+pub fn window_ground() -> Rgb {
+    static GROUND: std::sync::OnceLock<Rgb> = std::sync::OnceLock::new();
+    *GROUND.get_or_init(|| {
+        let color = chicxulub::theme::Theme::dark().window_ground_color();
+        let view: iced::Element<'_, ()> = iced::widget::container(iced::widget::Space::new())
+            .width(iced::Length::Fill)
+            .height(iced::Length::Fill)
+            .style(move |_| iced::widget::container::Style {
+                background: Some(iced::Background::Color(color)),
+                ..Default::default()
+            })
+            .into();
+        let mut ui = Simulator::with_size(iced::Settings::default(), WINDOW, view);
+        let snapshot = ui.snapshot(&Theme::Dark).expect("drawing the ground");
+        Render::capture(&snapshot, "window-ground").at(Point::new(WINDOW.width / 2.0, WINDOW.height / 2.0))
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The pointer
+// ---------------------------------------------------------------------------
+
+/// The UI held open with a pointer in it, to ask what the pointer looks like
+/// and to feed it a drag, event by event.
+///
+/// `Simulator` hides the one thing a cursor test needs, which is the
+/// interaction the widgets report, so this builds the same interface itself.
+pub struct Pointer<'a> {
+    ui: iced_test::runtime::UserInterface<'a, Message, Theme, iced::Renderer>,
+    renderer: iced::Renderer,
+    cursor: iced::mouse::Cursor,
+    pub messages: Vec<Message>,
+}
+
+impl<'a> Pointer<'a> {
+    pub fn new(scene: &'a Scene) -> Self {
+        use iced::advanced::renderer::Headless;
+        let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            std::env::var("ICED_TEST_BACKEND").ok().as_deref(),
+        ))
+        .expect("a headless renderer");
+        let ui = iced_test::runtime::UserInterface::build(
+            scene.app().view(),
+            WINDOW,
+            iced_test::runtime::user_interface::Cache::default(),
+            &mut renderer,
+        );
+        Self { ui, renderer, cursor: iced::mouse::Cursor::Unavailable, messages: Vec::new() }
+    }
+
+    /// Moves the pointer, as the windowing system does: the position and the
+    /// event, together.
+    pub fn move_to(&mut self, point: Point) -> iced::mouse::Interaction {
+        self.cursor = iced::mouse::Cursor::Available(point);
+        self.send(iced::mouse::Event::CursorMoved { position: point })
+    }
+
+    pub fn press(&mut self) -> iced::mouse::Interaction {
+        self.send(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left))
+    }
+
+    pub fn press_right(&mut self) -> iced::mouse::Interaction {
+        self.send(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Right))
+    }
+
+    pub fn release(&mut self) -> iced::mouse::Interaction {
+        self.send(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left))
+    }
+
+    fn send(&mut self, event: iced::mouse::Event) -> iced::mouse::Interaction {
+        let (state, _) = self.ui.update(
+            &[iced::Event::Mouse(event)],
+            self.cursor,
+            &mut self.renderer,
+            &mut iced::advanced::clipboard::Null,
+            &mut self.messages,
+        );
+        match state {
+            iced_test::runtime::user_interface::State::Updated { mouse_interaction, .. } => mouse_interaction,
+            iced_test::runtime::user_interface::State::Outdated => iced::mouse::Interaction::None,
+        }
+    }
+
+    /// What the messages so far are, taken.
+    pub fn take(&mut self) -> Vec<Message> {
+        std::mem::take(&mut self.messages)
+    }
 }

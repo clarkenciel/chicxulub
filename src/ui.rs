@@ -1,51 +1,69 @@
-//! The iced UI: one session, its windows as tabs, and its panes.
+//! The iced UI: the sidebar, the control strip, and the shown session's panes.
 
 use crate::backend::{self, Command, Origin, Shared};
 use crate::blockinfo::{BlockInfo, State};
-use crate::actions::{Action, Scroll};
+use crate::actions::{Action, Direction, Scroll};
+use crate::{components, theme};
 use crate::keymap::{self, Dispatch, Dispatcher, KeyAction, Pressed};
+use crate::menu::{self, Menu, Target};
+use crate::notices::{self, Cause, Notices};
 use crate::palette::{self, Run};
 use crate::panes::{self, Panes, color, state_color};
 use crate::prompt::{Answer, Kind, Prompt};
 use crate::proto::DeltaMode;
 use crate::session::{SessionSummary, SessionView};
-use crate::terminal::{Screen, Terminal};
+use crate::grid::SelectOp;
+use crate::terminal::{self, Screen, SelectKind, Terminal};
 use iced::keyboard::key::{Named, Physical};
 use iced::keyboard::{Key, Modifiers};
 use iced::mouse::ScrollDelta;
-use iced::widget::{button, column, row, scrollable, text};
+use iced::widget::{column, row};
+use crate::sidebar::{self, Side};
+use std::collections::HashSet;
 use serde_json::Value;
-use iced::{Element, Length, Size, Subscription, Task};
+use iced::{Element, Length, Point, Size, Subscription, Task};
 use rio_vt::ansi::CursorShape;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
-/// Height of the tab strip, which the panes sit below.
-pub const TAB_BAR_HEIGHT: f32 = 32.0;
-/// Height of the session strip above the window tabs.
-pub const SESSION_BAR_HEIGHT: f32 = 28.0;
-/// The top of the pane area, below both strips.
-pub const PANES_TOP: f32 = SESSION_BAR_HEIGHT + TAB_BAR_HEIGHT;
+/// The top of the pane area, below the control strip.
+pub const PANES_TOP: f32 = crate::sidebar::CONTROL_HEIGHT;
+/// The expanded sidebar's width, and the collapsed rail's.
+pub use crate::sidebar::{RAIL_WIDTH, WIDTH as SIDEBAR_WIDTH};
 /// The text field of an open prompt, so it can be given the keyboard.
 const PROMPT_FIELD: &str = "prompt";
 /// The command palette's search field, which takes the keyboard with it.
 const PALETTE_FIELD: &str = "palette";
+/// The search bar's field, for the same reason.
+const FIND_FIELD: &str = "find";
 /// The rename field, for the same reason.
 const RENAME_FIELD: &str = "rename";
 /// The palette's list of matches, so the highlight can be kept in view.
 const PALETTE_LIST: &str = "palette-list";
+/// The same for a pick prompt's choices.
+const PROMPT_LIST: &str = "prompt-list";
+/// How wide the search bar is, when its pane is wide enough.
+const FIND_WIDTH: f32 = 480.0;
+/// How tall the settings table is, under its header.
+const SETTINGS_HEIGHT: f32 = 460.0;
 /// How tall that list is. Everything that matches is in it; this is how much
 /// of it can be seen without scrolling.
 const PALETTE_HEIGHT: f32 = 420.0;
 
 pub fn run(endpoint: String) -> iced::Result {
-    run_with(endpoint, None)
+    run_with(endpoint, None, None, false)
 }
 
-/// [`run`], optionally screenshotting the window and exiting; see
-/// [`crate::capture`].
-pub fn run_with(endpoint: String, capture: Option<crate::capture::Capture>) -> iced::Result {
+/// [`run`], optionally showing a particular session (an id already resolved
+/// by [`backend::resolve_session`]) and optionally screenshotting the window
+/// and exiting; see [`crate::capture`].
+pub fn run_with(
+    endpoint: String,
+    session: Option<String>,
+    capture: Option<crate::capture::Capture>,
+    system_chrome: bool,
+) -> iced::Result {
     // The window's scale factor decides how a cell rounds to device pixels,
     // and iced only hands it over as a task, so ask as the app starts.
     iced::application(
@@ -53,11 +71,21 @@ pub fn run_with(endpoint: String, capture: Option<crate::capture::Capture>) -> i
             let scale = iced::window::latest()
                 .and_then(iced::window::scale_factor)
                 .map(Message::Rescaled);
+            let open = capture.as_ref().and_then(|capture| capture.open.as_deref()).map(open_panel);
+            let scale = match open {
+                Some(open) => Task::batch([scale, open]),
+                None => scale,
+            };
             let scale = match &capture {
                 Some(capture) => Task::batch([scale, capture.clone().task()]),
                 None => scale,
             };
-            (App::new(endpoint.clone()), scale)
+            (
+                App::new(endpoint.clone())
+                    .requesting(session.clone())
+                    .with_system_chrome(system_chrome),
+                scale,
+            )
         },
         App::update,
         App::view,
@@ -67,7 +95,131 @@ pub fn run_with(endpoint: String, capture: Option<crate::capture::Capture>) -> i
         .title(App::title)
         .theme(|_: &App| iced::Theme::Dark)
         .antialiasing(true)
+        .window(window_settings(system_chrome))
+        .style(move |_: &App, theme: &iced::Theme| {
+            let mut style = iced::theme::Base::base(theme);
+            // The window ground is painted by the view, translucent; the
+            // surface behind it must start clear.
+            if !system_chrome {
+                style.background_color = iced::Color::TRANSPARENT;
+            }
+            style
+        })
         .run()
+}
+
+/// Whether this key asks for the menu of what has the focus: the menu key, or
+/// Shift+F10, which is the same on a keyboard without one.
+fn is_menu_key(key: &Key, modifiers: Modifiers) -> bool {
+    match key {
+        Key::Named(Named::ContextMenu) => true,
+        Key::Named(Named::F10) => modifiers.shift() && !modifiers.control() && !modifiers.alt(),
+        _ => false,
+    }
+}
+
+/// Opens a panel as the app starts, for `--open`: a way to put the real
+/// window in a state and take its screenshot without a key being pressed.
+fn open_panel(what: &str) -> Task<Message> {
+    let (name, rest) = what.split_once(':').unwrap_or((what, ""));
+    let prompt = |payload: Value| {
+        let event = crate::proto::Event { name: "client_prompt_requested".to_owned(), payload: Some(payload) };
+        Prompt::from_event(&event)
+            .map(|prompt| Task::done(Message::Backend(backend::Event::Prompt(Arc::new(prompt)))))
+            .unwrap_or_else(Task::none)
+    };
+    match name {
+        "palette" => Task::done(Message::Perform(Action::TogglePalette))
+            .chain(Task::done(Message::PaletteTyped(rest.to_owned()))),
+        "settings" => Task::done(Message::OpenSettings),
+        "rename" => Task::done(Message::Perform(Action::RenameSession)),
+        "pick" => prompt(serde_json::json!({
+            "call_id": "demo", "timeout_ms": 600000,
+            "prompt": {"kind": "pick", "title": "Open project", "items": [
+                {"id": "1", "title": "rex-term", "subtitle": "~/src"},
+                {"id": "2", "title": "rex-server", "subtitle": "~/src"},
+                {"id": "3", "title": "chicxulub", "subtitle": "~/dev"}]},
+        })),
+        // Notices, shown as the real causes raise them, a moment after the
+        // window is up so the connection coming online does not clear them.
+        // `notice`: a restart. `danger`: the connection lost. `notices`: both.
+        // `tray`: both, the restart dismissed, and the tray open.
+        "notice" | "danger" | "notices" | "tray" => demo_notices(name),
+        // The bell pressed, with whatever the window really has raised: an
+        // empty tray when nothing is.
+        "bell" => Task::done(Message::Notice(notices::Msg::TrayToggle)),
+        // A right-click menu, once the window has something to click on:
+        // `menu:pane`, `menu:pane-edge` (bottom right, to see it flip),
+        // `menu:header`, `menu:session`, `menu:rail`, `menu:window`, and
+        // `menu:notice` (after `--open` has raised one, so use it with a
+        // server that is down).
+        "menu" if rest == "notice" => {
+            demo_notices("danger").chain(Task::done(Message::OpenDemoMenu(rest.to_owned())))
+        }
+        "menu" => Task::future(tokio::time::sleep(std::time::Duration::from_millis(1500)))
+            .discard()
+            .chain(Task::done(Message::OpenDemoMenu(rest.to_owned()))),
+        // A selection in the focused pane: `select:drag`, `select:word`,
+        // `select:line`, `select:all`, or `select:menu`, a drag with the pane's
+        // menu open over it.
+        "select" => Task::future(tokio::time::sleep(std::time::Duration::from_millis(1500)))
+            .discard()
+            .chain(Task::done(Message::OpenDemoSelect(rest.to_owned()))),
+        // A search in the focused pane: `find:QUERY`, then `find:QUERY:next`
+        // or `find:QUERY:next:next` to step on.
+        "find" => Task::future(tokio::time::sleep(std::time::Duration::from_millis(1500)))
+            .discard()
+            .chain(Task::done(Message::OpenDemoFind(rest.to_owned()))),
+        // A drag's result, asked for without the pointer: `drag:pane`,
+        // `drag:pane:0.7`, `drag:layer` or `drag:key`.
+        "drag" => Task::future(tokio::time::sleep(std::time::Duration::from_millis(1500)))
+            .discard()
+            .chain(Task::done(Message::OpenDemoDrag(rest.to_owned()))),
+        // A link in the focused pane (the fixture prints it): `link:hover`
+        // draws its first link as if the pointer were on it, and `link:menu`
+        // does too with the pane's menu open as a right-click on it would.
+        "link" => Task::future(tokio::time::sleep(std::time::Duration::from_millis(1500)))
+            .discard()
+            .chain(Task::done(Message::OpenDemoLink(rest.to_owned()))),
+        "input" => prompt(serde_json::json!({
+            "call_id": "demo", "timeout_ms": 600000,
+            "prompt": {"kind": "input", "title": "Name this layout", "value": "rex-term"},
+        })),
+        _ => Task::none(),
+    }
+}
+
+/// The causes `--open notice|danger|notices|tray` raises, through the same
+/// events the backend sends.
+fn demo_notices(what: &str) -> Task<Message> {
+    let restart = || {
+        let keymap: crate::keymap::Keymap = serde_json::from_value(serde_json::json!({
+            "config": {"instance_id": "demo-restarted-server"},
+        }))
+        .expect("a keymap that names only its server");
+        Task::done(Message::Backend(backend::Event::Keymap(Arc::new(keymap))))
+    };
+    let lost = || {
+        Task::done(Message::Backend(backend::Event::Status(backend::Status::Reconnecting {
+            attempt: 3,
+            reason: "the control connection closed".to_owned(),
+            retry_in: std::time::Duration::from_secs(5),
+        })))
+    };
+    let dismiss_restart = || {
+        Task::done(Message::Notice(notices::Msg::Dismiss(Cause::Restart(
+            "demo-restarted-server".to_owned(),
+        ))))
+    };
+    let tasks = match what {
+        "notice" => vec![restart()],
+        "danger" => vec![lost()],
+        "notices" => vec![restart(), lost()],
+        _ => vec![restart(), lost(), dismiss_restart(), Task::done(Message::Notice(notices::Msg::TrayToggle))],
+    };
+    Task::future(tokio::time::sleep(std::time::Duration::from_millis(1500)))
+        .discard()
+        .chain(tasks.into_iter().reduce(|first, next| first.chain(next)).unwrap_or_else(Task::none))
 }
 
 /// One block's grid, and the last copy the UI drew.
@@ -113,8 +265,33 @@ pub struct App {
     /// The command palette, the settings or the rename field, over the panes.
     /// One at a time, because whichever is open has the keyboard.
     panel: Option<Panel>,
-    /// The area the panes are drawn in, in pixels.
-    canvas: Size,
+    /// The link under the last right-click on a grid, with its block, taken
+    /// by the menu that click opens. Never kept for a menu a key opens.
+    link_under: Option<(String, String)>,
+    /// `--open link:…`: draw the focused pane's first link hovered.
+    staged_link_hover: bool,
+    /// The window's size, in pixels. The pane area is what the sidebar and the
+    /// control strip leave of it.
+    window: Size,
+    /// Whether the sidebar is the tree (true) or the rail. Kept per client.
+    sidebar_open: bool,
+    /// Sessions whose windows are folded away in the tree.
+    folded: HashSet<String>,
+    /// The latest view of every session, so the tree can list the windows of
+    /// the ones this client is not showing. The backend keeps them current.
+    views: HashMap<String, Arc<SessionView>>,
+    /// The session whose rail item the pointer is over, and the one whose
+    /// fly-out it is over. Two, because the pointer leaves one as it enters
+    /// the other, and either keeps the fly-out open.
+    rail_hover: Option<String>,
+    fly_hover: Option<String>,
+    /// What to call the machine, for the sidebar's head.
+    host: String,
+    /// The session `--session` chose, as an id, if one was chosen. Handed to
+    /// the backend, which attaches to it at the start and at every reconnect.
+    requested: Option<String>,
+    /// Keep KWin's own frame (`--system-chrome`) instead of drawing ours.
+    system_chrome: bool,
     /// The last size reported per block, so we don't repeat ourselves.
     reported: HashMap<String, (u16, u16)>,
     /// The pane the pointer is over, which is the one whose controls show.
@@ -124,6 +301,51 @@ pub struct App {
     client_labels: HashMap<String, String>,
     /// The window's scale factor. 1.0 until iced says otherwise.
     scale: f32,
+    /// Every notice whose cause is active, in the corner or only in the tray.
+    notices: Notices,
+    /// Whether the tray panel is open under the bell.
+    tray_open: bool,
+    /// Blocks this client has seen *not* blocked at least once. See
+    /// [`App::sync_pane_notices`] for what it is for.
+    seen_calm: HashSet<String>,
+    /// The server process this client last saw, to tell a restart from a
+    /// reconnect to the same one.
+    instance: Option<String>,
+    /// Whether the connection has ever been up, which decides whether losing
+    /// it is "lost" or "never reached".
+    ever_online: bool,
+    /// The open right-click menu.
+    menu: Option<Menu>,
+    /// Keys whose press something here took by closing, opening or running
+    /// (Escape on the tray or a menu, Return on a menu item), so that the
+    /// release and any repeats of that press are not the terminal's, nor the
+    /// next thing's: a held Return would otherwise go on to submit the field
+    /// that its first press opened.
+    taken: Vec<Key>,
+    /// The selection being dragged, if one is.
+    drag: Option<Drag>,
+    /// The search bar, and the one pane it is searching.
+    find: Option<Finding>,
+}
+
+/// A search of one pane. The pane is named here rather than read from the
+/// focus each time: clicking another pane leaves the bar where it was, still
+/// searching the pane its title says.
+#[derive(Debug, Clone)]
+struct Finding {
+    block_id: String,
+    typed: String,
+    case_sensitive: bool,
+}
+
+/// A selection being dragged: where the pointer is, so a held-still pointer
+/// past the edge can go on scrolling.
+#[derive(Debug, Clone)]
+struct Drag {
+    block_id: String,
+    col: usize,
+    right: bool,
+    overshoot: i32,
 }
 
 /// Everything that can happen to the UI. Public for the same reason as
@@ -153,6 +375,15 @@ pub enum Message {
     /// when the new one is drawn first, and an exit that cleared whatever was
     /// hovered would then undo the entry.
     UnhoverPane(String),
+    /// A drag on the gap between two panes asked for a new ratio.
+    ResizePane {
+        direction: crate::session::Direction,
+        before: String,
+        after: String,
+        ratio: f32,
+    },
+    /// A floating layer was let go of, at these bounds.
+    ResizeLayer { layer_id: String, bounds: [f64; 4] },
     /// One of a pane's own controls: an action on that pane, whether or not
     /// it has focus.
     PaneAction { block_id: String, action: Action },
@@ -164,6 +395,20 @@ pub enum Message {
         block_id: String,
         delta: ScrollDelta,
     },
+    /// The pointer did something to a block's selection.
+    Select { block_id: String, op: SelectOp },
+    /// A moment passed with a drag held past the pane's edge: scroll on.
+    DragTick,
+    /// Copy this pane's selection, from its menu.
+    CopyFrom(String),
+    /// Select all of this pane, from its menu.
+    SelectAllIn(String),
+    /// Open the search bar on this pane, from its menu.
+    FindIn(String),
+    /// The search bar's text changed.
+    FindTyped(String),
+    /// Ask for a search, for `--open find:…`.
+    OpenDemoFind(String),
     FocusBlock(String),
     FocusWindow(String),
     SelectSession(String),
@@ -185,6 +430,57 @@ pub enum Message {
     OpenSettings,
     /// Close whichever panel is open.
     PanelClosed,
+    /// Switch the sidebar between the tree and the rail.
+    ToggleSidebar,
+    /// Fold a session's windows away in the tree, or show them again.
+    ToggleFold(String),
+    /// A new window in this session, which is shown first if it is not.
+    NewTabIn(String),
+    /// One of this client's own actions, from a control rather than a key.
+    Perform(Action),
+    /// Show a window, in whichever session it is.
+    FocusWindowIn { session_id: String, window_id: String },
+    /// The pointer entered or left a rail item. Separate messages, and a
+    /// leave only counts for the item it names, as with panes.
+    HoverRail(String),
+    UnhoverRail(String),
+    /// The same for the fly-out panel itself.
+    HoverFly(String),
+    UnhoverFly(String),
+    /// The window controls and our own window frame.
+    WindowMinimize,
+    WindowMaximize,
+    WindowClose,
+    /// A press on a title-bar-like empty space: start moving the window.
+    WindowDrag,
+    /// A right-click there: the compositor's window menu.
+    WindowMenu,
+    /// A press on an invisible resize edge or corner.
+    WindowResize(iced::window::Direction),
+    /// A notice, the bell or the tray.
+    Notice(notices::Msg),
+    /// The right-click menu: asked for, run, or closed.
+    Menu(menu::Msg),
+    /// Put this text on the clipboard.
+    CopyText(String),
+    /// Rename this session, which is shown first if it is not.
+    RenameSessionOf(String),
+    /// Open a menu of this kind where the real window can be looked at, for
+    /// `--open menu:…`.
+    OpenDemoMenu(String),
+    /// Select something in the focused pane where the real window can be
+    /// looked at, for `--open select:…`.
+    OpenDemoSelect(String),
+    /// Ask for a drag's result, for `--open drag:…`.
+    OpenDemoDrag(String),
+    /// A right-click landed on a pane's grid, over this link or over none:
+    /// what the menu that follows is about.
+    LinkUnder { block_id: String, uri: Option<String> },
+    /// Open a link, from its menu item and from nowhere else.
+    OpenLink(String),
+    /// Stage a link's states where the real window can be looked at, for
+    /// `--open link:…`.
+    OpenDemoLink(String),
 }
 
 /// What is open over the panes.
@@ -222,7 +518,10 @@ struct Section {
 
 /// One line of it: the key, what it does, and where it was bound.
 struct Shortcut {
+    /// As a person reads it, which is what the table sorts by.
     keys: String,
+    /// One lowercase label per key, for the chips.
+    chips: Vec<String>,
     title: String,
     source: String,
 }
@@ -235,6 +534,8 @@ struct Asking {
     typed: String,
     /// The items chosen so far, for a `pick`.
     picked: Vec<String>,
+    /// The row of the filtered list the highlight is on.
+    cursor: usize,
 }
 
 impl App {
@@ -250,16 +551,64 @@ impl App {
             status: "connecting…".to_owned(),
             connected: false,
             scroll: HashMap::new(),
+            link_under: None,
+            staged_link_hover: false,
             keys: Dispatcher::default(),
             prompt: None,
             panel: None,
-            canvas: Size::new(0.0, 0.0),
+            window: Size::new(0.0, 0.0),
+            sidebar_open: true,
+            folded: HashSet::new(),
+            views: HashMap::new(),
+            rail_hover: None,
+            fly_hover: None,
+            host: hostname(),
+            requested: None,
+            system_chrome: false,
             reported: HashMap::new(),
             hover: None,
             client_id: None,
             client_labels: HashMap::new(),
             scale: 1.0,
+            notices: Notices::default(),
+            tray_open: false,
+            seen_calm: HashSet::new(),
+            instance: None,
+            ever_online: false,
+            menu: None,
+            taken: Vec::new(),
+            drag: None,
+            find: None,
         }
+    }
+
+    /// Which session to show at the start, as an id already resolved against
+    /// the server's sessions.
+    pub fn requesting(mut self, session: Option<String>) -> Self {
+        self.requested = session;
+        self
+    }
+
+    /// Keep the compositor's own window frame: no window controls of ours, no
+    /// drag or resize handling, an opaque ground.
+    pub fn with_system_chrome(mut self, system_chrome: bool) -> Self {
+        self.system_chrome = system_chrome;
+        self
+    }
+
+    /// What every key is bound to, as the palette reads it.
+    pub fn keymap(&self) -> &keymap::Keymap {
+        self.keys.keymap()
+    }
+
+    /// The right-click menu, if one is open.
+    /// What the UI last copied out of a block's grid, for a test to read.
+    pub fn screen(&self, block_id: &str) -> Option<&Screen> {
+        self.blocks.get(block_id).map(|block| &block.screen)
+    }
+
+    pub fn menu(&self) -> Option<&Menu> {
+        self.menu.as_ref()
     }
 
     pub fn title(&self) -> String {
@@ -293,7 +642,101 @@ impl App {
         (!label.is_empty()).then_some(label)
     }
 
+    /// Forgets what a block was doing once no session holds it any more.
+    fn prune_info(&mut self) {
+        let held: HashSet<&str> =
+            self.views.values().flat_map(|view| view.terminals()).collect();
+        self.info.retain(|block_id, _| held.contains(block_id.as_str()));
+    }
+
+    /// The session and window that hold a terminal, from the views of every
+    /// session this client has heard of.
+    fn locate(&self, block_id: &str) -> Option<(String, String)> {
+        self.views.values().find_map(|view| {
+            view.windows
+                .iter()
+                .find(|window| {
+                    window.layers.iter().flat_map(|layer| layer.blocks.iter()).any(|block| block.block_id == block_id)
+                })
+                .map(|window| (view.session_id.clone(), window.window_id.clone()))
+        })
+    }
+
+    /// Lets the notices follow which panes are blocked. Only what changes the
+    /// answer calls it: a status, a view (focus moves with it), the sessions.
+    ///
+    /// A pane gets a toast only if this client watched it become blocked, that
+    /// is, saw it not blocked first. One that was already blocked the first
+    /// time it was seen was blocked before the client started, so it goes to
+    /// the tray and the bell without announcing itself. This is deliberately
+    /// not a persisted dismissal: a toast means "this just happened", nothing
+    /// that was already true at startup did, and so there is no state file, no
+    /// key to invalidate and no question of a reused block id. It is decided
+    /// per block, not "at startup", because background sessions arrive lazily
+    /// and a pane can first be seen long after the window opened.
+    fn sync_pane_notices(&mut self) {
+        let focused = self.focused_block().map(str::to_owned);
+        let mut panes = Vec::new();
+        // Gone blocks must not be remembered: the set would only grow.
+        self.seen_calm.retain(|id| self.info.contains_key(id));
+        for (block_id, info) in &self.info {
+            let Some((State::Blocked, status)) = crate::panes::rolled_up(info) else {
+                // Recorded on the pass where it is calm, so that the pass
+                // where it blocks can tell it was watched.
+                self.seen_calm.insert(block_id.clone());
+                continue;
+            };
+            let located = self.locate(block_id);
+            let on_screen = located.as_ref().is_some_and(|(session, _)| *session == self.current_session);
+            let session = located
+                .as_ref()
+                .filter(|_| !on_screen)
+                .and_then(|(session, _)| self.views.get(session))
+                .map(|view| view.label.clone())
+                .filter(|label| !label.is_empty());
+            panes.push(notices::PaneState {
+                block_id: block_id.clone(),
+                name: self.block_label(block_id).unwrap_or_else(|| "Terminal".to_owned()),
+                session,
+                blocked: true,
+                status,
+                focused: focused.as_deref() == Some(block_id.as_str()),
+                news: self.seen_calm.contains(block_id),
+                reachable: located.is_some(),
+            });
+        }
+        self.notices.sync_panes(&panes);
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        let changes_panes = matches!(
+            message,
+            Message::Backend(
+                backend::Event::Info { .. }
+                    | backend::Event::View(_)
+                    | backend::Event::Outline(_)
+                    | backend::Event::Sessions { .. }
+            )
+        );
+        let task = self.step(message);
+        if changes_panes {
+            self.sync_pane_notices();
+        }
+        // The tray is a popover for the bare window. A panel or a question
+        // has the keyboard, so it is not left open behind one.
+        // An empty tray stays open: the bell is always there, and a click on
+        // it that did nothing would look broken.
+        if self.panel.is_some() || self.prompt.is_some() {
+            self.tray_open = false;
+        }
+        // A question or a panel is above the menu and has the keyboard.
+        if self.panel.is_some() || self.prompt.is_some() {
+            self.menu = None;
+        }
+        task
+    }
+
+    fn step(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Backend(backend::Event::Ready { commands }) => {
                 self.commands = Some(commands);
@@ -303,6 +746,10 @@ impl App {
                 self.client_labels = labels;
             }
             Message::Backend(backend::Event::Sessions { sessions, current }) => {
+                // A session that is gone takes what we remember of it along.
+                self.views.retain(|id, _| sessions.iter().any(|s| s.session_id == *id));
+                self.prune_info();
+                self.folded.retain(|id| sessions.iter().any(|s| s.session_id == *id));
                 self.sessions = sessions;
                 self.current_session = current;
             }
@@ -311,10 +758,16 @@ impl App {
                 // A block the session no longer has is one nothing will ask
                 // about again. Its grid goes with `BlockGone`, which only
                 // means "no longer drawn", so the two are pruned apart.
-                let terminals = view.terminals();
-                self.info.retain(|block_id, _| terminals.contains(&block_id.as_str()));
+                self.views.insert(view.session_id.clone(), view.clone());
                 self.view = Some(view);
+                self.prune_info();
                 self.push_sizes();
+            }
+            Message::Backend(backend::Event::Outline(view)) => {
+                // A session this client is not showing: its structure only,
+                // with no grid and no stream behind it.
+                self.views.insert(view.session_id.clone(), view);
+                self.prune_info();
             }
             Message::Backend(backend::Event::Block { block_id, shared }) => {
                 let screen = shared
@@ -330,6 +783,9 @@ impl App {
                 // naming it, and still reports what it is doing.
                 self.blocks.remove(&block_id);
                 self.reported.remove(&block_id);
+                if self.find.as_ref().is_some_and(|find| find.block_id == block_id) {
+                    self.find = None;
+                }
             }
             Message::Backend(backend::Event::Redraw { block_id }) => {
                 if let Some(block) = self.blocks.get_mut(&block_id) {
@@ -358,12 +814,42 @@ impl App {
                 // were live.
                 self.status = status.message().unwrap_or_default();
                 self.connected = status == backend::Status::Online;
+                match &status {
+                    // The cause is over: the notice leaves the corner and the
+                    // tray together.
+                    backend::Status::Online => {
+                        self.ever_online = true;
+                        self.notices.clear(&Cause::Connection);
+                    }
+                    // Every attempt edits the one notice; none adds another.
+                    backend::Status::Reconnecting { attempt, reason, retry_in } => {
+                        self.notices.post(
+                            Cause::Connection,
+                            notices::connection_lost(&self.host, self.ever_online, *attempt, *retry_in, reason),
+                        );
+                    }
+                    backend::Status::Connecting => {}
+                }
             }
             Message::Backend(backend::Event::Failed(error)) => {
                 self.status = error;
             }
 
             Message::KeyPressed { physical, key, modifiers, text, repeat } => {
+                // A key whose press was taken is taken for as long as it is
+                // held: the repeats go nowhere, whatever has opened since. A
+                // new press is a new key.
+                if self.taken.contains(&key) {
+                    if repeat {
+                        return Task::none();
+                    }
+                    self.taken.retain(|held| *held != key);
+                }
+                // A menu takes the keyboard while it is open, and every key
+                // is its: none reaches the keymap or the terminal.
+                if self.menu.is_some() && self.prompt.is_none() && self.panel.is_none() {
+                    return self.menu_key(&key, modifiers);
+                }
                 // A prompt takes the keyboard while it is open: the question
                 // is what the keys are for.
                 if self.prompt.is_some() {
@@ -375,8 +861,47 @@ impl App {
                     let pressed = Pressed::new(physical, &key, modifiers);
                     return self.panel_key(&key, &pressed);
                 }
+                // The search bar takes the rest of them while it is open, for
+                // the same reason: it is what the keys are for, and Escape in
+                // it closes it rather than reaching the program.
+                if self.find.is_some() {
+                    let pressed = Pressed::new(physical, &key, modifiers);
+                    return self.find_key(&key, modifiers, &pressed);
+                }
+
+                // The tray takes Escape. The listener hears every key whether
+                // or not a widget took it, so this is the only place Escape is
+                // read: it is answered here and goes no further, not to the
+                // keymap and not to the terminal.
+                if matches!(key, Key::Named(Named::Escape)) && self.tray_open {
+                    self.tray_open = false;
+                    self.taken.push(key);
+                    return Task::none();
+                }
+
+                // Escape ends a selection, and is that selection's alone: a
+                // program is not told to escape what it never saw. Without
+                // one it is the program's, as ever. A binding of the person's
+                // on it comes first, as with the menu key.
+                if matches!(key, Key::Named(Named::Escape))
+                    && self.keys.keymap().lookup(&Pressed::new(physical, &key, modifiers)).is_none()
+                    && self.clear_focused_selection()
+                {
+                    self.taken.push(key);
+                    return Task::none();
+                }
 
                 let pressed = Pressed::new(physical, &key, modifiers);
+                // The menu key and Shift+F10 open the menu of what has the
+                // focus, unless a binding of the person's has them.
+                if is_menu_key(&key, modifiers) && self.keys.keymap().lookup(&pressed).is_none() {
+                    self.taken.push(key);
+                    if let Some(focused) = self.focused_block().map(str::to_owned) {
+                        let at = self.pane_corner(&focused);
+                        self.open_menu(Target::Pane(focused), at, true);
+                    }
+                    return Task::none();
+                }
                 match self.keys.dispatch(&pressed) {
                     // Nothing is bound: the key is the program's.
                     Dispatch::Send { prefix } => {
@@ -410,7 +935,13 @@ impl App {
                 }
             }
             Message::KeyReleased { physical, key, modifiers } => {
-                if self.prompt.is_some() || self.panel.is_some() {
+                // The press that closed the tray or the menu was not the
+                // terminal's, so neither is its release.
+                if let Some(at) = self.taken.iter().position(|held| *held == key) {
+                    self.taken.remove(at);
+                    return Task::none();
+                }
+                if self.prompt.is_some() || self.panel.is_some() || self.menu.is_some() || self.find.is_some() {
                     return Task::none();
                 }
                 // A release belongs to the program, whatever the press did:
@@ -421,10 +952,7 @@ impl App {
                 self.send(Command::Key { event, prefix: Vec::new() });
             }
             Message::WindowResized(size) => {
-                self.canvas = Size::new(
-                    size.width,
-                    (size.height - TAB_BAR_HEIGHT - SESSION_BAR_HEIGHT).max(0.0),
-                );
+                self.window = size;
                 self.push_sizes();
             }
             Message::Rescaled(scale) => {
@@ -446,10 +974,75 @@ impl App {
                 // pane, so only what the server does is sent on to one.
                 self.send(Command::ActOn { block_id, action });
             }
+            Message::ResizePane { direction, before, after, ratio } => {
+                self.send(Command::ResizePane { direction, before, after, ratio });
+            }
+            Message::ResizeLayer { layer_id, bounds } => {
+                self.send(Command::ResizeLayer { layer_id, bounds });
+            }
             Message::OwnBlock(block_id) => self.send(Command::Own(block_id)),
             Message::Wheel { block_id, delta } => self.wheel(&block_id, delta),
-            Message::FocusBlock(block_id) => self.send(Command::FocusBlock(block_id)),
+            Message::FocusBlock(block_id) => {
+                // A click on another pane (or its header) ends a selection.
+                self.clear_selections_except(Some(&block_id));
+                self.send(Command::FocusBlock(block_id));
+            }
             Message::FocusWindow(window_id) => self.send(Command::FocusWindow(window_id)),
+            Message::FocusWindowIn { session_id, window_id } => {
+                // The backend takes commands in order, so the window is
+                // looked for in the session once it is shown.
+                if session_id != self.current_session {
+                    self.send(Command::SelectSession(session_id));
+                }
+                self.send(Command::FocusWindow(window_id));
+                self.rail_hover = None;
+                self.fly_hover = None;
+            }
+            Message::ToggleSidebar => return self.act(Action::ToggleSidebar),
+            Message::ToggleFold(session_id) => {
+                if !self.folded.remove(&session_id) {
+                    self.folded.insert(session_id);
+                }
+            }
+            Message::NewTabIn(session_id) => {
+                // Another session's tab is made where it is, without going
+                // there.
+                if session_id == self.current_session {
+                    self.send(Command::Act(Action::NewTab));
+                } else {
+                    self.send(Command::NewTabIn(session_id));
+                }
+                self.rail_hover = None;
+                self.fly_hover = None;
+            }
+            Message::Perform(action) => return self.act(action),
+            Message::HoverRail(session_id) => self.rail_hover = Some(session_id),
+            Message::UnhoverRail(session_id) => {
+                if self.rail_hover.as_deref() == Some(session_id.as_str()) {
+                    self.rail_hover = None;
+                }
+            }
+            Message::HoverFly(session_id) => self.fly_hover = Some(session_id),
+            Message::UnhoverFly(session_id) => {
+                if self.fly_hover.as_deref() == Some(session_id.as_str()) {
+                    self.fly_hover = None;
+                }
+            }
+            Message::WindowMinimize => {
+                return iced::window::latest().and_then(|id| iced::window::minimize(id, true));
+            }
+            Message::WindowMaximize => {
+                return iced::window::latest().and_then(iced::window::toggle_maximize);
+            }
+            Message::WindowClose => return iced::window::latest().and_then(iced::window::close),
+            Message::WindowDrag => return iced::window::latest().and_then(iced::window::drag),
+            Message::WindowMenu => {
+                return iced::window::latest().and_then(iced::window::show_system_menu);
+            }
+            Message::WindowResize(direction) => {
+                return iced::window::latest()
+                    .and_then(move |id| iced::window::drag_resize(id, direction));
+            }
             Message::SelectSession(session_id) => {
                 self.send(Command::SelectSession(session_id));
             }
@@ -459,6 +1052,16 @@ impl App {
             Message::Pasted(_) => {}
 
             Message::Backend(backend::Event::Keymap(keymap)) => {
+                // Every attach reads the keymap again, and it names the server
+                // process. A different one than last time is a restart; the
+                // same one is only a reconnect.
+                let id = keymap.config.instance_id.clone();
+                if !id.is_empty() {
+                    let before = self.instance.replace(id.clone());
+                    if before.is_some_and(|before| before != id) {
+                        self.notices.post(Cause::Restart(id.clone()), notices::server_restarted(&id));
+                    }
+                }
                 self.keys.set_keymap(keymap);
             }
             Message::Backend(backend::Event::Prompt(prompt)) => {
@@ -468,7 +1071,6 @@ impl App {
                 // A question is waiting on an answer and a panel is not, so
                 // the question gets the screen and the keyboard.
                 self.panel = None;
-                let wants_text = prompt.kind == Kind::Input || prompt.allow_other;
                 self.prompt = Some(Asking {
                     typed: prompt.value.clone(),
                     picked: prompt
@@ -477,12 +1079,12 @@ impl App {
                         .filter(|item| item.selected)
                         .map(|item| item.id.clone())
                         .collect(),
+                    cursor: 0,
                     prompt,
                 });
-                // A field nobody typed in is a question nobody can answer.
-                if wants_text {
-                    return iced::widget::operation::focus(PROMPT_FIELD);
-                }
+                // Every prompt has a field now (a pick filters with it), and a
+                // field nobody typed in is a question nobody can answer.
+                return iced::widget::operation::focus(PROMPT_FIELD);
             }
             Message::Backend(backend::Event::PromptEnded { call_id }) => {
                 // Someone else answered it, or it timed out. Close it without
@@ -495,6 +1097,8 @@ impl App {
             Message::PromptTyped(text) => {
                 if let Some(open) = &mut self.prompt {
                     open.typed = text;
+                    // A different list, so the highlight goes back to the top.
+                    open.cursor = 0;
                 }
             }
             Message::PromptPicked(id) => {
@@ -544,6 +1148,41 @@ impl App {
             }
             Message::OpenSettings => self.panel = Some(Panel::Settings { probe: None }),
             Message::PanelClosed => self.panel = None,
+            Message::Notice(message) => self.notice(message),
+            Message::Menu(message) => return self.menu_msg(message),
+            Message::CopyText(text) => return iced::clipboard::write(text),
+            Message::OpenDemoMenu(kind) => self.open_demo_menu(&kind),
+            Message::OpenDemoSelect(kind) => self.open_demo_select(&kind),
+            Message::OpenDemoDrag(what) => self.open_demo_drag(&what),
+            Message::OpenDemoLink(what) => self.open_demo_link(&what),
+            Message::LinkUnder { block_id, uri } => self.link_under = uri.map(|uri| (block_id, uri)),
+            Message::OpenLink(url) => {
+                if let Err(refused) = crate::link::open(&url) {
+                    eprintln!("not opening {}: {refused}", crate::link::display(&url, 120));
+                }
+            }
+            Message::Select { block_id, op } => self.select(&block_id, op),
+            Message::DragTick => self.drag_tick(),
+            Message::CopyFrom(block_id) => return self.copy_selection(&block_id),
+            Message::SelectAllIn(block_id) => self.select_all(&block_id),
+            Message::FindIn(block_id) => return self.open_find(&block_id, None),
+            Message::FindTyped(text) => self.find_typed(text),
+            Message::OpenDemoFind(what) => return self.open_demo_find(&what),
+            Message::RenameSessionOf(session_id) => {
+                // Shown first if it is not, which the backend does in order
+                // before it hears the new name.
+                let name = self
+                    .sessions
+                    .iter()
+                    .find(|session| session.session_id == session_id)
+                    .map(|session| session.label.clone())
+                    .unwrap_or_default();
+                if session_id != self.current_session {
+                    self.send(Command::SelectSession(session_id));
+                }
+                self.panel = Some(Panel::Rename { typed: name });
+                return iced::widget::operation::focus(RENAME_FIELD);
+            }
         }
         Task::none()
     }
@@ -556,6 +1195,7 @@ impl App {
     fn panel_key(&mut self, key: &Key, pressed: &Pressed) -> Task<Message> {
         if matches!(key, Key::Named(Named::Escape)) {
             self.panel = None;
+            self.taken.push(key.clone());
             return Task::none();
         }
         match &self.panel {
@@ -675,9 +1315,14 @@ impl App {
     /// how an action ends up looking as though the client doesn't have it.
     /// So the list scrolls, and the arrow keys have to take it with them.
     fn show_selected(&self, selected: usize, count: usize) -> Task<Message> {
+        self.show_in(PALETTE_LIST, selected, count)
+    }
+
+    /// The same for any scrollable list of rows.
+    fn show_in(&self, list: &'static str, selected: usize, count: usize) -> Task<Message> {
         let last = count.saturating_sub(1).max(1) as f32;
         iced::widget::operation::snap_to(
-            PALETTE_LIST,
+            list,
             iced::widget::scrollable::RelativeOffset {
                 x: 0.0,
                 y: (selected as f32 / last).clamp(0.0, 1.0),
@@ -735,21 +1380,74 @@ impl App {
     }
 
     /// The keys a prompt answers to itself. Everything else types into it.
+    ///
+    /// Return reaches here and nowhere else: the field has no `on_submit`,
+    /// because the key listener hears the same keystroke and the two would
+    /// answer twice. (Answering takes the prompt, so a second answer would
+    /// find nothing open and stop, but a prompt that needs that guard to be
+    /// right is one edit from being wrong.)
     fn prompt_key(&mut self, key: &Key) -> Task<Message> {
         let Some(open) = &self.prompt else { return Task::none() };
+        let count = if open.prompt.kind == Kind::Pick {
+            open.prompt.visible(&open.typed).len()
+        } else {
+            0
+        };
         match key {
-            Key::Named(Named::Escape) => self.answer(Answer::Cancelled),
+            Key::Named(Named::Escape) => {
+                self.taken.push(key.clone());
+                self.answer(Answer::Cancelled)
+            }
+            Key::Named(Named::ArrowDown) | Key::Named(Named::ArrowUp) if count > 0 => {
+                let down = matches!(key, Key::Named(Named::ArrowDown));
+                if let Some(open) = &mut self.prompt {
+                    open.cursor = if down {
+                        (open.cursor + 1).min(count - 1)
+                    } else {
+                        open.cursor.saturating_sub(1)
+                    };
+                    let cursor = open.cursor;
+                    return self.show_in(PROMPT_LIST, cursor, count);
+                }
+                Task::none()
+            }
+            // Choosing the highlighted row, in a pick that takes several.
+            Key::Named(Named::Tab) if open.prompt.multiple && count > 0 => {
+                let id = open.prompt.visible(&open.typed).get(open.cursor).map(|item| item.id.clone());
+                match id {
+                    Some(id) => self.update(Message::PromptPicked(id)),
+                    None => Task::none(),
+                }
+            }
             Key::Named(Named::Enter) => {
+                let highlighted = open
+                    .prompt
+                    .visible(&open.typed)
+                    .get(open.cursor)
+                    .map(|item| item.id.clone());
                 let answer = match (open.prompt.kind, open.prompt.multiple) {
-                    (Kind::Pick, true) => Answer::Ids(open.picked.clone()),
-                    // A pick that takes typed text answers with it when
-                    // nothing is chosen; otherwise the first choice stands.
-                    (Kind::Pick, false) if open.prompt.allow_other => {
-                        Answer::Text(open.typed.clone())
+                    // What was chosen, in the order the prompt listed it; with
+                    // nothing chosen yet, the highlighted row.
+                    (Kind::Pick, true) => {
+                        let mut ids: Vec<String> = open
+                            .prompt
+                            .items
+                            .iter()
+                            .filter(|item| open.picked.contains(&item.id))
+                            .map(|item| item.id.clone())
+                            .collect();
+                        if ids.is_empty() {
+                            ids.extend(highlighted);
+                        }
+                        Answer::Ids(ids)
                     }
-                    (Kind::Pick, false) => match open.picked.first() {
-                        Some(id) => Answer::Ids(vec![id.clone()]),
-                        None => Answer::Cancelled,
+                    // The highlighted row; when the filter leaves none, typed
+                    // text is the answer if the prompt takes it.
+                    (Kind::Pick, false) => match highlighted {
+                        Some(id) => Answer::Ids(vec![id]),
+                        None if open.prompt.allow_other => Answer::Text(open.typed.clone()),
+                        // Nothing to answer with. Esc cancels.
+                        None => return Task::none(),
                     },
                     _ => Answer::Text(open.typed.clone()),
                 };
@@ -768,6 +1466,30 @@ impl App {
     fn act(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Paste => return iced::clipboard::read().map(Message::Pasted),
+            Action::Copy => {
+                if let Some(block_id) = self.focused_block().map(str::to_owned) {
+                    return self.copy_selection(&block_id);
+                }
+            }
+            Action::SelectAll => {
+                if let Some(block_id) = self.focused_block().map(str::to_owned) {
+                    self.select_all(&block_id);
+                }
+            }
+            Action::Find => {
+                if let Some(block_id) = self.focused_block().map(str::to_owned) {
+                    return self.open_find(&block_id, None);
+                }
+            }
+            // With the bar open these walk its matches; with it closed there
+            // is nothing to walk, so they open it.
+            Action::FindNext | Action::FindPrevious => {
+                if self.find.is_some() {
+                    self.find_step(matches!(action, Action::FindNext));
+                } else if let Some(block_id) = self.focused_block().map(str::to_owned) {
+                    return self.open_find(&block_id, None);
+                }
+            }
             // Scrolling needs a pane to scroll; a session with none is
             // nothing to do here, while opening a tab still is.
             Action::Scroll(scroll) => {
@@ -793,6 +1515,19 @@ impl App {
                 };
             }
             Action::Settings => self.panel = Some(Panel::Settings { probe: None }),
+            Action::ToggleSidebar => {
+                self.sidebar_open = !self.sidebar_open;
+                self.rail_hover = None;
+                self.fly_hover = None;
+                // The pane area is a different width now.
+                self.push_sizes();
+            }
+            Action::FoldSession => {
+                let current = self.current_session.clone();
+                if !self.folded.remove(&current) {
+                    self.folded.insert(current);
+                }
+            }
             Action::RenameSession => {
                 // The name it has now, so a small change is a small edit.
                 let current = self
@@ -811,6 +1546,711 @@ impl App {
             other => self.send(Command::Act(other)),
         }
         Task::none()
+    }
+
+    // --- search ------------------------------------------------------------
+
+    /// Opens the search bar on a pane, which becomes the one pane it searches.
+    /// `typed` is what to start with; without it the pane's single-line
+    /// selection is, so a word selected and then searched for is one step.
+    fn open_find(&mut self, block_id: &str, typed: Option<String>) -> Task<Message> {
+        if !self.blocks.contains_key(block_id) || self.prompt.is_some() || self.panel.is_some() {
+            return Task::none();
+        }
+        // One search at a time: the pane it left stops showing matches.
+        if let Some(open) = self.find.take()
+            && open.block_id != block_id
+        {
+            self.with_terminal(&open.block_id, Terminal::search_clear);
+        }
+        let typed = typed
+            .or_else(|| {
+                self.with_terminal(block_id, |terminal| terminal.selection_text())
+                    .flatten()
+                    .filter(|text| !text.contains('\n') && text.chars().count() <= 100)
+            })
+            .unwrap_or_default();
+        self.menu = None;
+        self.find = Some(Finding { block_id: block_id.to_owned(), typed: typed.clone(), case_sensitive: false });
+        self.find_search(&typed);
+        iced::widget::operation::focus(FIND_FIELD)
+    }
+
+    /// Runs the open search again over what is typed, and shows the result.
+    fn find_search(&mut self, typed: &str) {
+        let Some(Finding { block_id, case_sensitive, .. }) = self.find.clone() else { return };
+        self.with_terminal(&block_id, |terminal| terminal.search_set(typed, case_sensitive));
+        // A match lands on a whole line, so the sub-row offset goes.
+        self.scroll.remove(&block_id);
+    }
+
+    fn find_typed(&mut self, text: String) {
+        let Some(open) = &mut self.find else { return };
+        open.typed = text.clone();
+        self.find_search(&text);
+    }
+
+    /// The next match of the open search, or the previous.
+    fn find_step(&mut self, forward: bool) {
+        let Some(open) = &self.find else { return };
+        let block_id = open.block_id.clone();
+        self.with_terminal(&block_id, |terminal| terminal.search_step(forward));
+        self.scroll.remove(&block_id);
+    }
+
+    /// Ends the search: the bar goes, and so does every highlight.
+    fn close_find(&mut self) {
+        if let Some(open) = self.find.take() {
+            self.with_terminal(&open.block_id, Terminal::search_clear);
+        }
+    }
+
+    /// The keys the search bar answers to itself. The rest type into its field.
+    ///
+    /// Return is read here and nowhere else: the field has no `on_submit`,
+    /// because the key listener hears the same press and the two would step
+    /// twice.
+    fn find_key(&mut self, key: &Key, modifiers: Modifiers, pressed: &Pressed) -> Task<Message> {
+        match key {
+            Key::Named(Named::Escape) => {
+                // Closing is the end of it: the release and repeats of this
+                // Escape are not the program's either.
+                self.close_find();
+                self.taken.push(key.clone());
+            }
+            Key::Named(Named::Enter) => self.find_step(!modifiers.shift()),
+            Key::Named(Named::ArrowDown) => self.find_step(true),
+            Key::Named(Named::ArrowUp) => self.find_step(false),
+            // Case is a toggle on the bar; it re-runs the search.
+            Key::Character(typed) if modifiers.alt() && typed.eq_ignore_ascii_case("c") => {
+                if let Some(open) = &mut self.find {
+                    open.case_sensitive = !open.case_sensitive;
+                    let typed = open.typed.clone();
+                    self.find_search(&typed);
+                }
+            }
+            // The keys the keymap gives next and previous work here too, and
+            // Find again brings the field back to the keyboard.
+            _ => match self.keys.keymap().lookup(pressed).map(|binding| binding.action.as_str()) {
+                Some("pane.find_next") => self.find_step(true),
+                Some("pane.find_previous") => self.find_step(false),
+                Some("pane.find") => return iced::widget::operation::focus(FIND_FIELD),
+                _ => {}
+            },
+        }
+        Task::none()
+    }
+
+    /// `--open find:QUERY[:next|:previous]`: a search made without the
+    /// keyboard, in the focused pane, stepped on once or twice if asked.
+    fn open_demo_find(&mut self, what: &str) -> Task<Message> {
+        let mut parts = what.split(':');
+        let query = parts.next().unwrap_or_default().to_owned();
+        let Some(block_id) = self.focused_block().map(str::to_owned) else { return Task::none() };
+        let task = self.open_find(&block_id, Some(query));
+        for step in parts {
+            self.find_step(step != "previous");
+        }
+        task
+    }
+
+    /// The search bar over the panes: the prompt's shape, with the panel's
+    /// shadow because nothing is waiting on an answer.
+    fn find_view(&self) -> Option<Element<'_, Message>> {
+        let open = self.find.as_ref()?;
+        let tokens = components::tokens();
+        let marks = self.blocks.get(&open.block_id).and_then(|block| block.screen.search.as_ref());
+        let (at, total) = marks.map_or((0, 0), |marks| (marks.current, marks.total));
+
+        let readout = if open.typed.is_empty() {
+            String::new()
+        } else if total == 0 {
+            "no matches".to_owned()
+        } else {
+            format!("{at} of {total}")
+        };
+        let field = components::bare_input("Search", &open.typed).on_input(Message::FindTyped).id(FIND_FIELD);
+        // Hack's figures all share one width, so the count does not jiggle as
+        // it changes; iced cannot ask a proportional face for tabular ones.
+        let count = iced::widget::container(components::styled(readout, theme::KBD, theme::color(tokens.muted)))
+            .width(Length::Fixed(80.0))
+            .align_x(iced::alignment::Horizontal::Right);
+
+        let mut name = self.block_label(&open.block_id).unwrap_or_else(|| "pane".to_owned());
+        if name.chars().count() > 18 {
+            name = format!("{}\u{2026}", name.chars().take(17).collect::<String>());
+        }
+        let row = iced::widget::row![field.width(Length::Fill), count]
+            .spacing(theme::space::S2)
+            .align_y(iced::Alignment::Center);
+        let hints = [
+            ("enter", "next".to_owned()),
+            ("shift+enter", "prev".to_owned()),
+            ("alt+c", if open.case_sensitive { "case on" } else { "case" }.to_owned()),
+            ("esc", "close".to_owned()),
+        ];
+        let card = column![
+            components::question_row(&format!("Find in {name}"), row.into()),
+            components::footer(&hints),
+        ];
+        // Over the top right of the pane it searches, so what it is about is
+        // plain, and the pane's left (where lines begin) stays in the clear.
+        // Where the pane is not to be found it floats as the palette does.
+        let width = FIND_WIDTH;
+        let Some(rect) = self.pane_rect(&open.block_id) else {
+            return Some(components::floating(components::dialog_sized(card, tokens.panel_shadow, width)));
+        };
+        let side = if self.sidebar_open { sidebar::WIDTH } else { sidebar::RAIL_WIDTH };
+        let width = width.min((rect.width - 2.0 * theme::space::S2).max(0.0));
+        let left = rect.width - width - theme::space::S2;
+        let height = components::SEARCH_HEIGHT + components::FOOTER_HEIGHT;
+        // The bar must not sit on what it is showing: with the current match
+        // under the top corner, it goes to the bottom one instead.
+        let below = marks.is_some_and(|marks| self.covers_current(marks, left, height));
+        let y = if below {
+            rect.y + rect.height - height - 2.0 * theme::space::S2
+        } else {
+            rect.y + theme::metrics::PANE_HEADER_HEIGHT + theme::space::S2
+        };
+        let at = Point::new(side + rect.x + left, sidebar::CONTROL_HEIGHT + y);
+        Some(
+            iced::widget::container(components::dialog_sized(card, tokens.panel_shadow, width))
+                .padding(iced::Padding { top: at.y, left: at.x.max(0.0), ..iced::Padding::ZERO })
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+        )
+    }
+
+    /// Whether the bar, at the top of a pane with its left edge `left` from the
+    /// pane's and `height` tall, would sit on the current match.
+    fn covers_current(&self, marks: &terminal::SearchMarks, left: f32, height: f32) -> bool {
+        let (cell_w, cell_h) = self.cell();
+        let cols = marks.cols.max(1);
+        let Some(first) = marks.cells.iter().position(|mark| *mark == terminal::MARK_CURRENT) else {
+            return false;
+        };
+        // Cells run from the row above the view, so the first row is 1 down.
+        let start = first / cols * cols;
+        let last = (start..start + cols).rev().find(|at| marks.cells[*at] == terminal::MARK_CURRENT).unwrap_or(first) - start;
+        let top = (first / cols) as f32 * cell_h - cell_h;
+        let reaches = (last as f32 + 1.0) * cell_w > left - theme::space::S2;
+        reaches && top < theme::space::S2 + height && top + cell_h > theme::space::S2
+    }
+
+    /// Where a pane is, in the pane area's own coordinates.
+    fn pane_rect(&self, block_id: &str) -> Option<iced::Rectangle> {
+        self.view
+            .as_deref()?
+            .active_window()?
+            .panes()
+            .into_iter()
+            .find(|pane| pane.block_id == block_id)
+            .map(|pane| panes::pane_rect(pane.rect, self.pane_area(), self.scale))
+    }
+
+    // --- selection ---------------------------------------------------------
+
+    /// Runs `with` on a block's terminal and redraws what it shows.
+    fn with_terminal<T>(&mut self, block_id: &str, with: impl FnOnce(&mut Terminal) -> T) -> Option<T> {
+        let block = self.blocks.get_mut(block_id)?;
+        let mut terminal = block.shared.terminal.lock().ok()?;
+        let result = with(&mut terminal);
+        let screen = terminal.screen();
+        drop(terminal);
+        block.screen = screen;
+        Some(result)
+    }
+
+    /// Whether a block has something selected, which is what a Copy is for.
+    fn has_selection(&self, block_id: &str) -> bool {
+        self.blocks.get(block_id).is_some_and(|block| {
+            block.shared.terminal.lock().is_ok_and(|terminal| terminal.has_selection())
+        })
+    }
+
+    /// Whether a block is one of the shown session's own. Only the session
+    /// being shown may touch the clipboard, as with a program's own copy.
+    fn is_shown(&self, block_id: &str) -> bool {
+        self.blocks.contains_key(block_id)
+            && self.view.as_deref().is_some_and(|view| view.terminals().contains(&block_id))
+    }
+
+    /// Clears the selection of every block but this one: a click somewhere
+    /// else is the end of a selection.
+    fn clear_selections_except(&mut self, keep: Option<&str>) {
+        let ids: Vec<String> = self.blocks.keys().filter(|id| Some(id.as_str()) != keep).cloned().collect();
+        for id in ids {
+            self.with_terminal(&id, |terminal| {
+                if terminal.has_selection() {
+                    terminal.clear_selection();
+                }
+            });
+        }
+    }
+
+    /// What the pointer did to a block's selection.
+    fn select(&mut self, block_id: &str, op: SelectOp) {
+        match op {
+            SelectOp::Start { kind, col, row, right } => {
+                self.clear_selections_except(Some(block_id));
+                self.with_terminal(block_id, |terminal| terminal.select_start(kind, col, row, right));
+                self.drag = Some(Drag { block_id: block_id.to_owned(), col, right, overshoot: 0 });
+            }
+            SelectOp::Extend { col, row, right } => {
+                self.clear_selections_except(Some(block_id));
+                self.with_terminal(block_id, |terminal| terminal.select_to(col, row, right));
+                self.drag = Some(Drag { block_id: block_id.to_owned(), col, right, overshoot: 0 });
+            }
+            SelectOp::Drag { col, row, right, overshoot } => {
+                self.with_terminal(block_id, |terminal| terminal.select_to(col, row, right));
+                self.drag = Some(Drag { block_id: block_id.to_owned(), col, right, overshoot });
+            }
+            SelectOp::End => {
+                self.drag = None;
+                // A press with no drag leaves nothing selected, and nothing
+                // for a later write to compare against.
+                self.with_terminal(block_id, |terminal| {
+                    if !terminal.has_selection() {
+                        terminal.clear_selection();
+                    }
+                });
+            }
+        }
+    }
+
+    /// While a drag is held past the top or bottom of the pane, the view
+    /// scrolls toward the pointer, faster the further out it is.
+    fn drag_tick(&mut self) {
+        let Some(drag) = self.drag.clone().filter(|drag| drag.overshoot != 0) else { return };
+        let lines = drag.overshoot.clamp(-5, 5);
+        self.with_terminal(&drag.block_id, |terminal| {
+            let offset = (terminal.display_offset() as i32 + lines).max(0) as usize;
+            terminal.scroll_to(offset);
+            // The pointer is past the edge, so the moving end is the cell
+            // at that edge of what now shows.
+            let row = if lines > 0 { 0 } else { terminal.size().1 as i32 - 1 };
+            terminal.select_to(drag.col, row, drag.right);
+        });
+        self.scroll.remove(&drag.block_id);
+    }
+
+    /// Puts a pane's selection on the clipboard. With none it does nothing, so
+    /// a copy key never costs the person what they had copied before.
+    fn copy_selection(&mut self, block_id: &str) -> Task<Message> {
+        if !self.is_shown(block_id) {
+            return Task::none();
+        }
+        match self.with_terminal(block_id, |terminal| terminal.selection_text()).flatten() {
+            Some(text) => iced::clipboard::write(text),
+            None => Task::none(),
+        }
+    }
+
+    fn select_all(&mut self, block_id: &str) {
+        if self.is_shown(block_id) {
+            self.clear_selections_except(Some(block_id));
+            self.with_terminal(block_id, Terminal::select_all);
+        }
+    }
+
+    /// Clears the focused pane's selection, if it has one. Whether it did is
+    /// whether Escape was for this.
+    fn clear_focused_selection(&mut self) -> bool {
+        let Some(block_id) = self.focused_block().map(str::to_owned) else { return false };
+        self.with_terminal(&block_id, |terminal| {
+            let had = terminal.has_selection();
+            terminal.clear_selection();
+            had
+        })
+        .unwrap_or(false)
+    }
+
+    /// `--open drag:…`: what a drag would ask of the server, asked without the
+    /// pointer, so the real window can be looked at once the view comes back.
+    /// `drag:pane` (also the default) moves the first border to 30%,
+    /// `drag:pane:0.7` to 70%, `drag:layer` moves the first floating layer
+    /// 15% of the window to the right, and `drag:key` is one press of the
+    /// keyboard step, to the right.
+    fn open_demo_drag(&mut self, what: &str) {
+        let (kind, argument) = what.split_once(':').unwrap_or((what, ""));
+        let Some(window) = self.view.as_deref().and_then(|view| view.active_window()) else { return };
+        let (borders, floats) = window.arrangement();
+        let message = match kind {
+            "layer" => floats.first().map(|float| Message::ResizeLayer {
+                layer_id: float.layer_id.clone(),
+                bounds: panes::moved_bounds(float.bounds, iced::Vector::new(0.15, 0.0), Size::new(1.0, 1.0)),
+            }),
+            "key" => Some(Message::Perform(Action::ResizePane(crate::actions::Direction::Right))),
+            _ => borders.first().map(|border| Message::ResizePane {
+                direction: border.direction,
+                before: border.before_block.clone(),
+                after: border.after_block.clone(),
+                ratio: argument.parse().unwrap_or(0.3),
+            }),
+        };
+        if let Some(message) = message {
+            let _ = self.update(message);
+        }
+    }
+
+    /// `--open select:…`: a selection made without the pointer, in the focused
+    /// pane. `drag` (also the default), `word`, `line`, `all`, or `menu`,
+    /// which is a drag with the pane's menu opened over it.
+    fn open_demo_select(&mut self, kind: &str) {
+        let Some(block_id) = self.focused_block().map(str::to_owned) else { return };
+        self.with_terminal(&block_id, |terminal| match kind {
+            "word" => terminal.select_start(SelectKind::Word, 6, 1, false),
+            "line" => terminal.select_start(SelectKind::Line, 6, 1, false),
+            "all" => terminal.select_all(),
+            _ => {
+                terminal.select_start(SelectKind::Simple, 4, 0, false);
+                terminal.select_to(20, 2, true);
+            }
+        });
+        if kind == "menu" {
+            self.open_demo_menu("pane");
+        }
+    }
+
+    /// `--open link:…`: the focused pane's first link, hovered (`hover`) and
+    /// with the menu a right-click on it opens (`menu`). Nothing is clicked.
+    fn open_demo_link(&mut self, kind: &str) {
+        let Some(block_id) = self.focused_block().map(str::to_owned) else { return };
+        self.staged_link_hover = matches!(kind, "hover" | "menu");
+        if kind == "menu" {
+            let uri = self.blocks.get(&block_id).and_then(|block| {
+                let screen = &block.screen;
+                (0..screen.rows as i32)
+                    .flat_map(|row| (0..screen.cols).map(move |col| (col, row)))
+                    .find_map(|(col, row)| screen.link_at(col, row))
+                    .map(|(_, link)| link.uri.clone())
+            });
+            self.link_under = uri.map(|uri| (block_id, uri));
+            self.open_demo_menu("pane");
+        }
+    }
+
+    // --- the right-click menu ---------------------------------------------
+
+    /// What the menu says and does, and what a click on its scrim does.
+    fn menu_msg(&mut self, message: menu::Msg) -> Task<Message> {
+        match message {
+            menu::Msg::Open { target, at } => self.open_menu(target, at, false),
+            menu::Msg::Run(index) => return self.run_menu_item(index),
+            menu::Msg::Close => self.menu = None,
+            menu::Msg::Keep => {}
+        }
+        Task::none()
+    }
+
+    /// Opens the menu of `target` at `at`, replacing any open. `keyboard` puts
+    /// the ring on its first item, as a key that opened it would have.
+    fn open_menu(&mut self, target: Target, at: Point, keyboard: bool) {
+        // Taken either way, so a link is never carried over to a later menu.
+        // One a key opens has no pointer, so no link either.
+        let under = self.link_under.take();
+        // A question or a panel has the keyboard, and is above the menu.
+        if self.prompt.is_some() || self.panel.is_some() {
+            return;
+        }
+        let link = match (&target, &under) {
+            (Target::Pane(id), Some((block, uri))) if !keyboard && block == id => Some(uri.as_str()),
+            _ => None,
+        };
+        let Some(mut menu) = self.menu_for(target.clone(), at, link).filter(|menu| !menu.is_empty()) else {
+            self.menu = None;
+            return;
+        };
+        if keyboard {
+            menu.step(true);
+        }
+        // What is clicked on is what the menu is about, and its paste and its
+        // keys go to the focused pane.
+        if let Target::Pane(id) | Target::PaneHeader(id) = &target
+            && self.focused_block() != Some(id.as_str())
+        {
+            self.send(Command::FocusBlock(id.clone()));
+        }
+        self.menu = Some(menu);
+    }
+
+    /// Runs the item at this row and closes the menu. A disabled item does
+    /// neither.
+    fn run_menu_item(&mut self, index: usize) -> Task<Message> {
+        let Some(item) = self.menu.as_ref().and_then(|menu| menu.item(index)).filter(|item| item.enabled)
+        else {
+            return Task::none();
+        };
+        let run = item.run.clone();
+        self.menu = None;
+        self.update(run)
+    }
+
+    /// The keys a menu answers to itself, which is all of them.
+    fn menu_key(&mut self, key: &Key, modifiers: Modifiers) -> Task<Message> {
+        let Some(menu) = &mut self.menu else { return Task::none() };
+        match key {
+            Key::Named(Named::Escape) => {
+                self.menu = None;
+                self.taken.push(key.clone());
+            }
+            Key::Named(Named::ArrowDown) => menu.step(true),
+            Key::Named(Named::ArrowUp) => menu.step(false),
+            Key::Named(Named::Home) => {
+                menu.selected = None;
+                menu.step(true);
+            }
+            Key::Named(Named::End) => {
+                menu.selected = None;
+                menu.step(false);
+            }
+            Key::Named(Named::Enter) => {
+                if let Some(item) = menu.selected_item() {
+                    let run = item.run.clone();
+                    self.menu = None;
+                    // The release is not the terminal's, and a held Return
+                    // is not the field this opens.
+                    self.taken.push(key.clone());
+                    return self.update(run);
+                }
+            }
+            Key::Character(typed) if !modifiers.control() && !modifiers.alt() && !modifiers.logo() => {
+                menu.jump(typed.as_str());
+            }
+            _ => {}
+        }
+        Task::none()
+    }
+
+    /// Where a pane's own menu goes when a key asked for it: just inside the
+    /// pane's grid.
+    fn pane_corner(&self, block_id: &str) -> Point {
+        let side = if self.sidebar_open { sidebar::WIDTH } else { sidebar::RAIL_WIDTH };
+        let rect = self
+            .view
+            .as_deref()
+            .and_then(|view| view.active_window())
+            .and_then(|window| window.panes().into_iter().find(|pane| pane.block_id == block_id))
+            .map(|pane| panes::pane_rect(pane.rect, self.pane_area(), self.scale));
+        let rect = rect.unwrap_or_default();
+        Point::new(
+            side + rect.x + 3.0 * theme::space::S2,
+            sidebar::CONTROL_HEIGHT + rect.y + theme::metrics::PANE_HEADER_HEIGHT + theme::space::S2,
+        )
+    }
+
+    /// What a menu on `target` offers right now.
+    ///
+    /// Every item is an action the client has, with the keys the keymap gives
+    /// it. The rest of the design's items need things that do not exist yet
+    /// (paths, reordering, closing another session) and
+    /// are left out rather than drawn dead.
+    ///
+    /// `link` is the OSC 8 target under the pointer when a pane's menu was
+    /// asked for by it. It adds its own group above the pane's, and a caption
+    /// that spells out where the link really goes.
+    fn menu_for(&self, target: Target, at: Point, link: Option<&str>) -> Option<Menu> {
+        let keymap = self.keys.keymap();
+        let item = |label: &str, action: &str, run: Message| {
+            let keys = keymap.chips_for(action, None).into_iter().next().unwrap_or_default();
+            menu::Item::new(label, run).keys(keys)
+        };
+        let groups = match &target {
+            Target::Pane(id) | Target::PaneHeader(id) => {
+                self.view.as_deref()?.active_window()?.panes().iter().find(|pane| pane.block_id == *id)?;
+                let on = |action: Action| Message::PaneAction { block_id: id.clone(), action };
+                let layout = vec![
+                    item("Split right", "pane.split.right", on(Action::Split(Direction::Right))),
+                    item("Split down", "pane.split.down", on(Action::Split(Direction::Down))),
+                    item("Zoom pane", "pane.zoom", on(Action::ZoomPane)),
+                ];
+                let find = vec![item("Find\u{2026}", "pane.find", Message::FindIn(id.clone()))];
+                let close = vec![item("Close pane", "pane.close", on(Action::ClosePane)).danger()];
+                match target {
+                    Target::Pane(_) => vec![
+                        // The link under the pointer, above the pane's own.
+                        // Open is there but dead for a target that is not
+                        // safe to hand to the desktop; Copy always works.
+                        link.map_or_else(Vec::new, |url| {
+                            let open = menu::Item::new("Open link", Message::OpenLink(url.to_owned()));
+                            vec![
+                                if crate::link::check(url).is_ok() { open } else { open.disabled() },
+                                menu::Item::new("Copy link", Message::CopyText(url.to_owned())),
+                            ]
+                        }),
+                        // Copy has something to copy only while something is
+                        // selected. Select all is always there.
+                        {
+                            let mut first = Vec::new();
+                            if self.has_selection(id) {
+                                first.push(item("Copy", "pane.copy", Message::CopyFrom(id.clone())));
+                            }
+                            first.push(item("Paste", "pane.paste", Message::Perform(Action::Paste)));
+                            first.push(item("Select all", "pane.select_all", Message::SelectAllIn(id.clone())));
+                            first
+                        },
+                        layout,
+                        find,
+                        close,
+                    ],
+                    _ => vec![layout, find, close],
+                }
+            }
+            Target::Session(id) => {
+                self.sessions.iter().find(|session| session.session_id == *id)?;
+                vec![vec![
+                    item("New tab", "client.tab.new", Message::NewTabIn(id.clone())),
+                    item("Rename\u{2026}", "session.rename", Message::RenameSessionOf(id.clone())),
+                ]]
+            }
+            Target::Window { session_id, window_id } => {
+                let shown = *session_id == self.current_session
+                    && self.views.get(session_id)?.active_window_id.as_deref() == Some(window_id.as_str());
+                let focus = if shown {
+                    Vec::new()
+                } else {
+                    vec![item(
+                        "Focus",
+                        "",
+                        Message::FocusWindowIn {
+                            session_id: session_id.clone(),
+                            window_id: window_id.clone(),
+                        },
+                    )]
+                };
+                // Closing acts on the window being shown, so another window's
+                // row has no Close until it is the one shown.
+                let close = if shown {
+                    vec![item("Close", "client.tab.close", Message::Perform(Action::CloseTab)).danger()]
+                } else {
+                    Vec::new()
+                };
+                vec![focus, close]
+            }
+            Target::Notice(cause) => {
+                let notice = self.notices.get(cause)?;
+                let first: Vec<menu::Item> = notice
+                    .content
+                    .action
+                    .iter()
+                    .map(|(label, _)| {
+                        menu::Item::new(label.clone(), Message::Notice(notices::Msg::Act(cause.clone())))
+                    })
+                    .collect();
+                let mut rest = Vec::new();
+                if notice.shown {
+                    rest.push(menu::Item::new("Dismiss", Message::Notice(notices::Msg::Dismiss(cause.clone()))));
+                }
+                let said = [notice.title(), notice.content.detail.clone()];
+                let said: Vec<&str> = said.iter().map(String::as_str).filter(|part| !part.is_empty()).collect();
+                rest.push(menu::Item::new("Copy message", Message::CopyText(said.join("\n"))));
+                vec![first, rest]
+            }
+        };
+        let menu = Menu::new(target, at, groups);
+        Some(match link {
+            // What the text says need not be where it goes: this is where.
+            Some(url) => menu.caption(match crate::link::check(url) {
+                Ok(()) => crate::link::display(url, 300),
+                Err(refused) => format!("{} ({refused})", crate::link::display(url, 300)),
+            }),
+            None => menu,
+        })
+    }
+
+    /// `--open menu:…`: a menu on the real window, where a screenshot can see
+    /// it. The kinds are `pane`, `pane-edge` (at the bottom right, to see it
+    /// flip), `header`, `session`, `rail` (the sidebar collapsed first),
+    /// `window` and `notice`.
+    fn open_demo_menu(&mut self, kind: &str) {
+        let focused = self.focused_block().map(str::to_owned);
+        let session = self.current_session.clone();
+        let window = self
+            .views
+            .get(&session)
+            .and_then(|view| view.active_window_id.clone())
+            .unwrap_or_default();
+        let (target, at) = match kind {
+            "pane" => match focused {
+                Some(id) => {
+                    let at = self.pane_corner(&id);
+                    (Target::Pane(id), at)
+                }
+                None => return,
+            },
+            "pane-edge" => match focused {
+                Some(id) => (Target::Pane(id), Point::new(self.window.width - 24.0, self.window.height - 24.0)),
+                None => return,
+            },
+            "header" => match focused {
+                Some(id) => {
+                    let at = self.pane_corner(&id);
+                    (Target::PaneHeader(id), Point::new(at.x, at.y - 24.0))
+                }
+                None => return,
+            },
+            "session" => (Target::Session(session), Point::new(96.0, 76.0)),
+            "rail" => {
+                if self.sidebar_open {
+                    let _ = self.act(Action::ToggleSidebar);
+                }
+                (Target::Session(session), Point::new(sidebar::RAIL_WIDTH - 8.0, 76.0))
+            }
+            "window" => (
+                Target::Window { session_id: session, window_id: window },
+                Point::new(96.0, 110.0),
+            ),
+            "notice" => match self.notices.corner().last() {
+                Some(notice) => (
+                    Target::Notice(notice.cause.clone()),
+                    Point::new(self.window.width - 120.0, self.window.height - 200.0),
+                ),
+                None => return,
+            },
+            _ => return,
+        };
+        self.open_menu(target, at, false);
+    }
+
+    /// What a notice, the bell or the tray asked for.
+    fn notice(&mut self, message: notices::Msg) {
+        use notices::Msg;
+        match message {
+            Msg::Toggle(cause) => self.notices.toggle(&cause),
+            Msg::Dismiss(cause) => self.notices.dismiss(&cause),
+            Msg::Restore(cause) => self.notices.restore(&cause),
+            Msg::Act(cause) => {
+                let action = self.notices.get(&cause).and_then(|notice| notice.content.action.clone());
+                match action {
+                    Some((_, notices::Do::RetryNow)) => self.send(Command::RetryNow),
+                    // Seen: as far as this client goes, the cause is over.
+                    Some((_, notices::Do::Acknowledge)) => {
+                        self.notices.clear(&cause);
+                    }
+                    // The notice is not cleared here: focus has not moved yet,
+                    // and a sync before it does would post it again. It clears
+                    // when the view says the pane has focus.
+                    Some((_, notices::Do::GoToPane(block_id))) => {
+                        if let Some((session_id, window_id)) = self.locate(&block_id) {
+                            if session_id != self.current_session {
+                                self.send(Command::SelectSession(session_id));
+                            }
+                            self.send(Command::FocusWindow(window_id));
+                            self.send(Command::FocusBlock(block_id));
+                        }
+                    }
+                    None => {}
+                }
+            }
+            Msg::TrayToggle => {
+                // A panel is closed rather than left open under the tray.
+                self.panel = None;
+                self.tray_open = !self.tray_open;
+            }
+            Msg::TrayClose => self.tray_open = false,
+            Msg::TrayKeep => {}
+        }
     }
 
     /// Moves a block's view of its scrollback.
@@ -848,58 +2288,6 @@ impl App {
     }
 
     pub fn view(&self) -> Element<'_, Message> {
-        let tabs: Element<_> = match self.view.as_deref() {
-            Some(view) if !view.windows.is_empty() => {
-                let mut strip = row![].spacing(4).padding(4);
-                for window in &view.windows {
-                    let active = view.active_window_id.as_deref() == Some(&window.window_id);
-                    strip = strip.push(
-                        button(self.tab_label(window))
-                            .style(if active { button::primary } else { button::secondary })
-                            .on_press(Message::FocusWindow(window.window_id.clone())),
-                    );
-                }
-                scrollable(strip)
-                    .direction(scrollable::Direction::Horizontal(
-                        scrollable::Scrollbar::new().width(0).scroller_width(0),
-                    ))
-                    .into()
-            }
-            _ => text(self.status.clone()).size(13).into(),
-        };
-
-        // The session strip: which session is shown, and the others to switch
-        // to. Without it an empty session looks like a broken client.
-        let mut strip: iced::widget::Row<'_, Message> = row![].spacing(4).padding(4);
-        for session in &self.sessions {
-            let active = session.session_id == self.current_session;
-            strip = strip.push(
-                button(text(session.name()).size(12))
-                    .style(if active { button::primary } else { button::text })
-                    .on_press(Message::SelectSession(session.session_id.clone())),
-            );
-        }
-        let sessions = scrollable(strip).direction(scrollable::Direction::Horizontal(
-            scrollable::Scrollbar::new().width(0).scroller_width(0),
-        ));
-        // While the client isn't following the server, everything below is as
-        // stale as the moment the connection dropped. A pane can't say that
-        // about itself, so the strip does.
-        let sessions: Element<_> = if self.connected || self.status.is_empty() {
-            sessions.into()
-        } else {
-            row![
-                sessions,
-                text(self.status.clone())
-                    .size(12)
-                    .color(color(state_color(State::Blocked)))
-            ]
-            .spacing(8)
-            .padding([0, 6])
-            .align_y(iced::Alignment::Center)
-            .into()
-        };
-
         let panes = Panes {
             view: self.view.as_deref(),
             blocks: &self.blocks,
@@ -911,47 +2299,96 @@ impl App {
             status: &self.status,
             scale: self.scale,
             cell: self.cell(),
+            staged_link_hover: self.staged_link_hover,
         };
-        // The panes sit on the window ground, set back by the window's own
-        // padding: that, and the gap between panes, is all the ground that
-        // shows. (`chrome`, the opaque stand-in, because this window is not
-        // translucent.)
-        let ground = crate::theme::Theme::dark().chrome_color();
-        let panes = iced::widget::container(panes.view())
-            .padding(iced::Padding {
-                top: 0.0,
-                right: crate::theme::space::S2,
-                bottom: crate::theme::space::S2,
-                left: crate::theme::space::S2,
-            })
+        // The window ground shows through the 8px round the panes (right and
+        // bottom; the sidebar's own padding is the left) and between them.
+        // It is the translucent `window_ground` over the compositor's blur;
+        // with the system frame the window is opaque, so `chrome`, the
+        // stand-in, takes its place. Panes stay opaque either way.
+        let integrated = !self.system_chrome;
+        let theme = crate::theme::Theme::dark();
+        let ground = if integrated { theme.window_ground_color() } else { theme.chrome_color() };
+        let corner = if integrated { crate::theme::metrics::RADIUS_PANE } else { 0.0 };
+        let gap = crate::theme::space::S2;
+        let main = column![
+            sidebar::control_strip(self.palette_key().as_deref(), integrated, !self.notices.is_empty()),
+            Element::from(panes.view()),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .padding(iced::Padding { top: 0.0, right: gap, bottom: gap, left: 0.0 });
+
+        let side = Side {
+            sessions: &self.sessions,
+            current: &self.current_session,
+            views: &self.views,
+            info: &self.info,
+            folded: &self.folded,
+            host: &self.host,
+            clients: self.client_labels.len(),
+            connected: self.connected,
+            status: &self.status,
+            fly: if self.sidebar_open {
+                None
+            } else {
+                self.rail_hover.as_deref().or(self.fly_hover.as_deref())
+            },
+            draggable: integrated,
+        };
+        let sidebar = if self.sidebar_open { side.expanded() } else { side.rail() };
+
+        let window = iced::widget::container(row![sidebar, main])
             .width(Length::Fill)
             .height(Length::Fill)
             .style(move |_| iced::widget::container::Style {
                 background: Some(iced::Background::Color(ground)),
+                border: iced::Border {
+                    radius: corner.into(),
+                    ..Default::default()
+                },
                 ..Default::default()
             });
+        // Collapsed, hovering a session floats its windows over the panes
+        // without moving them.
+        let screen: Element<'_, Message> = match side.fly() {
+            Some(fly) => iced::widget::stack![window, fly].into(),
+            None => window.into(),
+        };
+        // Frameless means the resize edges are ours too.
+        let screen: Element<'_, Message> = if integrated {
+            iced::widget::stack![screen, resize_edges()].into()
+        } else {
+            screen
+        };
 
-        // A way into the settings without knowing the key for it, which is
-        // the one thing the settings panel is there to tell you.
-        let bar = row![
-            iced::widget::container(sessions).width(Length::Fill),
-            button(text("settings").size(11))
-                .style(button::text)
-                .on_press(Message::OpenSettings),
-        ]
-        .spacing(6)
-        .align_y(iced::Alignment::Center);
+        // Notices float in the corner over the panes, and the tray drops from
+        // the bell over those. Both lie under a question or a panel.
+        let screen: Element<'_, Message> = match notices::corner(&self.notices) {
+            Some(corner) => iced::widget::stack![screen, corner].into(),
+            None => screen,
+        };
+        let screen: Element<'_, Message> = if self.tray_open {
+            iced::widget::stack![screen, notices::tray(&self.notices)].into()
+        } else {
+            screen
+        };
 
-        let screen = column![
-            iced::widget::container(bar).height(Length::Fixed(SESSION_BAR_HEIGHT)),
-            iced::widget::container(tabs).height(Length::Fixed(TAB_BAR_HEIGHT)),
-            Element::from(panes)
-        ];
+        // The menu is over the notices and the tray, and under a question or
+        // a panel, which have the keyboard.
+        let screen: Element<'_, Message> = match &self.menu {
+            Some(open) => iced::widget::stack![screen, menu::view(open)].into(),
+            None => screen,
+        };
 
         // A question from a Lua action sits over the panes until it is
         // answered: the keyboard is already its while it is open, so it had
         // better be the thing on screen. A panel sits there the same way, and
         // a question beats a panel, because something is waiting on it.
+        let screen: Element<'_, Message> = match self.find_view() {
+            Some(bar) => iced::widget::stack![screen, bar].into(),
+            None => screen,
+        };
         if let Some(asking) = self.prompt_view() {
             return iced::widget::stack![screen, asking].into();
         }
@@ -976,60 +2413,61 @@ impl App {
 
     /// The command palette: what has been typed, and the actions it matches.
     fn palette_card(&self, query: &str, selected: usize) -> Element<'_, Message> {
+        let tokens = components::tokens();
         let matches = self.palette_matches();
         let chosen = matches.get(selected).map(|entry| entry.name.clone());
 
-        let mut field = iced::widget::text_input("Run an action\u{2026}", query)
+        let mut field = components::bare_input("Run an action\u{2026}", query)
             .on_input(Message::PaletteTyped)
-            .padding(8)
             .id(PALETTE_FIELD);
         if let Some(name) = chosen {
             field = field.on_submit(Message::PaletteRan(name));
         }
 
-        let mut rows = column![].spacing(2);
+        let mut rows = column![];
         if matches.is_empty() {
-            rows = rows.push(dim(text("no action matches").size(12)));
+            rows = rows.push(
+                iced::widget::container(components::muted("no action matches"))
+                    .padding(iced::Padding::from([theme::space::S2, theme::space::S3])),
+            );
         }
         for (index, entry) in matches.iter().enumerate() {
-            let mut label = column![text(entry.title.clone()).size(13)].spacing(2);
-            if !entry.subtitle().is_empty() {
-                label = label.push(dim(text(entry.subtitle().to_owned()).size(11)));
-            }
-            let mut line = row![label]
-                .spacing(10)
-                .align_y(iced::Alignment::Center)
-                .push(iced::widget::Space::new().width(Length::Fill));
-            // The key that runs it, which is the other half of what a palette
-            // is for: it teaches the shortcut while you use the list.
-            if let Some(keys) = entry.keys.first() {
-                line = line.push(dim(text(keys.clone()).size(11)));
-            }
             rows = rows.push(
-                button(line)
-                    .width(Length::Fill)
-                    .style(if index == selected { button::primary } else { button::text })
-                    .on_press(Message::PaletteRan(entry.name.clone())),
+                components::ListRow {
+                    kind: components::Rows::Palette,
+                    title: palette::highlight(&entry.title, query),
+                    label: entry.label(),
+                    detail: String::new(),
+                    // The key that runs it, which is the other half of what a
+                    // palette is for: it teaches the shortcut while you use
+                    // the list.
+                    keys: entry.chips.first().cloned().unwrap_or_default(),
+                    selected: index == selected,
+                    on_press: Message::PaletteRan(entry.name.clone()),
+                    _lifetime: std::marker::PhantomData,
+                }
+                .view(),
             );
         }
 
-        column![
-            field,
-            scrollable(rows)
-                .id(PALETTE_LIST)
-                .height(Length::Fixed(PALETTE_HEIGHT)),
-        ]
-        .spacing(6)
-        .padding(16)
-        .width(Length::Fixed(620.0))
-        .into()
+        components::dialog(
+            column![
+                components::bottom_bordered(field.into()),
+                iced::widget::container(components::scroll(components::list(rows)).id(PALETTE_LIST))
+                    .max_height(PALETTE_HEIGHT),
+            ],
+            // The palette shares the prompt's blue offset: both are asked of
+            // the person, not panels they opened to look at.
+            tokens.accent_shadow,
+        )
     }
 
     /// The settings panel: what this client is attached to, and what every key
     /// does.
     fn settings_card(&self, probe: Option<&Probed>) -> Element<'_, Message> {
+        let tokens = components::tokens();
         let keymap = self.keys.keymap();
-        let mut body = column![].spacing(6);
+        let mut body = column![].spacing(theme::space::S2);
 
         body = body.push(heading("Connection"));
         let session = self
@@ -1062,82 +2500,120 @@ impl App {
             body = body.push(field(name, value));
         }
 
-        body = body.push(iced::widget::Space::new().height(Length::Fixed(6.0)));
+        body = body.push(iced::widget::Space::new().height(Length::Fixed(theme::space::S2)));
         body = body.push(heading("Keyboard"));
-        body = body.push(dim(text(
-            "Shortcuts are on Super, which the server spells cmd and Rex for \
-             Mac puts on Command. A desktop binds Super chords itself and \
-             takes them before this client sees them; the keys below that \
-             don't use Super are the ones it can't take.",
-        )
-        .size(11)));
+        body = body.push(
+            components::muted(
+                "Shortcuts are on Super, which the server spells cmd and Rex for \
+                 Mac puts on Command. A desktop binds Super chords itself and \
+                 takes them before this client sees them; the keys below that \
+                 don't use Super are the ones it can't take.",
+            )
+            .wrapping(iced::widget::text::Wrapping::Word),
+        );
 
         // The probe: what the last key arrived as, and what the keymap says
         // about it. A chord that never appears here is one the desktop ate.
-        let probed = match probe {
-            Some(probed) => column![
-                text(probed.spelling.clone()).size(13),
-                dim(text(probed.outcome.clone()).size(11)),
-            ]
-            .spacing(2),
-            None => column![dim(text(
+        let probed: Element<'_, Message> = match probe {
+            Some(probed) => {
+                // "Super+D \u{b7} cmd+d": the reading, then the spelling a
+                // configuration file would use, as a chip.
+                let mut seen = row![].spacing(theme::space::S2).align_y(iced::Alignment::Center);
+                match probed.spelling.split_once(" \u{00b7} ") {
+                    Some((read, written)) => {
+                        seen = seen
+                            .push(components::styled(read.to_owned(), theme::BODY, color(tokens.fg)))
+                            .push(components::muted("\u{00b7}"))
+                            .push(components::kbd(written.to_owned()));
+                    }
+                    None => {
+                        seen = seen.push(components::styled(
+                            probed.spelling.clone(),
+                            theme::BODY,
+                            color(tokens.fg),
+                        ));
+                    }
+                }
+                column![
+                    seen,
+                    components::muted(probed.outcome.clone())
+                        .wrapping(iced::widget::text::Wrapping::Word),
+                ]
+                .spacing(theme::space::S1)
+                .into()
+            }
+            None => components::muted(
                 "Press any key to see what this client receives. Esc closes \
                  this panel.",
             )
-            .size(11))],
+            .wrapping(iced::widget::text::Wrapping::Word)
+            .into(),
         };
         body = body.push(
             iced::widget::container(probed)
-                .padding(8)
+                .padding(theme::space::S2)
                 .width(Length::Fill)
-                .style(iced::widget::container::bordered_box),
+                .style(move |_| iced::widget::container::Style {
+                    border: iced::Border {
+                        color: color(tokens.line),
+                        width: 1.0,
+                        radius: theme::metrics::RADIUS_POP.into(),
+                    },
+                    ..Default::default()
+                }),
         );
 
         for problem in &keymap.diagnostics {
-            let color = if problem.severity == "error" { State::Error } else { State::Blocked };
+            let state = if problem.severity == "error" { State::Error } else { State::Blocked };
             let mut line = format!("{}: {}", problem.severity, problem.message);
             if let Some(source) = &problem.source {
                 line.push_str(&format!(" ({source})"));
             }
-            body = body.push(text(line).size(11).color(color_of(color)));
+            body = body.push(
+                components::styled(line, theme::SMALL, color_of(state))
+                    .wrapping(iced::widget::text::Wrapping::Word),
+            );
         }
 
         for section in self.shortcut_sections() {
-            body = body.push(iced::widget::Space::new().height(Length::Fixed(6.0)));
+            body = body.push(iced::widget::Space::new().height(Length::Fixed(theme::space::S2)));
             body = body.push(heading(&section.category));
-            for Shortcut { keys, title, source } in section.shortcuts {
+            for Shortcut { chips, title, source, .. } in section.shortcuts {
                 let mut line = row![
-                    iced::widget::container(text(keys).size(12))
+                    iced::widget::container(components::kbd_keys(&chips))
                         .width(Length::Fixed(170.0)),
-                    text(title).size(12),
+                    components::styled(title, theme::BODY, color(tokens.fg)),
                 ]
-                .spacing(8)
+                .spacing(theme::space::S2)
                 .align_y(iced::Alignment::Center);
                 if !source.is_empty() {
                     line = line
                         .push(iced::widget::Space::new().width(Length::Fill))
-                        .push(dim(text(source).size(10)));
+                        .push(components::muted(source));
                 }
                 body = body.push(line);
             }
         }
 
-        let card = column![
+        let header = components::bottom_bordered(
             row![
-                text("Settings").size(16),
+                components::styled("Settings", theme::HEADING, color(tokens.fg)),
                 iced::widget::Space::new().width(Length::Fill),
-                button(text("Close").size(12))
-                    .style(button::secondary)
+                components::Button::secondary("Close")
+                    .small()
                     .on_press(Message::PanelClosed),
             ]
-            .align_y(iced::Alignment::Center),
-            scrollable(body).height(Length::Fill),
-        ]
-        .spacing(10)
-        .padding(16)
-        .width(Length::Fixed(760.0))
-        .height(Length::Fixed(560.0));
-        card.into()
+            .align_y(iced::Alignment::Center)
+            .into(),
+        );
+        components::dialog(
+            column![
+                header,
+                components::scroll(iced::widget::container(body).padding(theme::space::S4).width(Length::Fill))
+                    .height(Length::Fixed(SETTINGS_HEIGHT)),
+            ],
+            tokens.panel_shadow,
+        )
     }
 
     /// Every binding the keymap resolved, grouped the way the palette groups
@@ -1154,6 +2630,7 @@ impl App {
             }
             let shortcut = Shortcut {
                 keys: keymap::describe_keys(&binding.keys),
+                chips: keymap::chip_keys(&binding.keys),
                 title: self.action_title(&binding.action, binding.args.as_ref()),
                 source: binding.source.clone().unwrap_or_default(),
             };
@@ -1201,134 +2678,85 @@ impl App {
     }
 
     /// The question a Lua action asked, over the panes.
+    ///
+    /// The palette's shape with the prompt's shadow: one 44px row holding the
+    /// question and the field, for a pick the choices below it, and a footer
+    /// of key hints. There are no buttons: Enter answers and Esc cancels, and
+    /// both are the key handler's, so the field has no `on_submit` to race it.
     fn prompt_view(&self) -> Option<Element<'_, Message>> {
         let open = self.prompt.as_ref()?;
         let prompt = &open.prompt;
+        let tokens = components::tokens();
 
-        let mut card = column![].spacing(10).padding(16).max_width(520);
-        card = card.push(text(prompt.title.clone()).size(16));
-        if !prompt.action.is_empty() {
-            card = card.push(
-                text(prompt.action.clone())
-                    .size(11)
-                    .color(color(state_color(State::Idle))),
-            );
-        }
+        let placeholder = if prompt.placeholder.is_empty() && prompt.kind == Kind::Pick {
+            "Filter"
+        } else {
+            prompt.placeholder.as_str()
+        };
+        let field = components::bare_input(placeholder, &open.typed)
+            .on_input(Message::PromptTyped)
+            .id(PROMPT_FIELD);
 
-        // A field for a prompt that takes text: an `input`, or a `pick` that
-        // accepts something not on its list.
-        if prompt.kind == Kind::Input || prompt.allow_other {
-            let mut field = iced::widget::text_input(&prompt.placeholder, &open.typed)
-                .on_input(Message::PromptTyped)
-                .on_submit(Message::PromptAnswered(Answer::Text(open.typed.clone())))
-                .padding(8);
-            // The field holds the keyboard, so it takes focus by itself.
-            field = field.id(PROMPT_FIELD);
-            card = card.push(field);
-        }
+        let mut card = column![components::question_row(&prompt.title, field.into())];
 
-        for item in &prompt.items {
-            let chosen = open.picked.contains(&item.id);
-            let mut row = row![].spacing(8).align_y(iced::Alignment::Center);
-            if prompt.multiple {
-                row = row.push(text(if chosen { "\u{2611}" } else { "\u{2610}" }).size(14));
-            }
-            let mut label = column![text(item.label().to_owned()).size(13)].spacing(2);
-            if !item.subtitle.is_empty() {
-                label = label.push(
-                    text(item.subtitle.clone())
-                        .size(11)
-                        .color(color(state_color(State::Idle))),
+        if prompt.kind == Kind::Pick {
+            let visible = prompt.visible(&open.typed);
+            let mut rows = column![];
+            if visible.is_empty() {
+                rows = rows.push(
+                    iced::widget::container(components::muted("nothing matches"))
+                        .padding(iced::Padding::from([theme::space::S2, theme::space::S3])),
                 );
             }
-            row = row.push(label);
-            if !item.detail.is_empty() {
-                row = row.push(iced::widget::Space::new().width(Length::Fill));
-                row = row.push(text(item.detail.clone()).size(11));
+            for (index, item) in visible.iter().enumerate() {
+                rows = rows.push(
+                    components::ListRow {
+                        kind: components::Rows::Pick { marked: open.picked.contains(&item.id) },
+                        title: palette::highlight(item.label(), &open.typed),
+                        label: item.subtitle.clone(),
+                        detail: item.detail.clone(),
+                        keys: Vec::new(),
+                        selected: index == open.cursor,
+                        on_press: Message::PromptPicked(item.id.clone()),
+                        _lifetime: std::marker::PhantomData,
+                    }
+                    .view(),
+                );
             }
             card = card.push(
-                button(row)
-                    .style(if chosen { button::primary } else { button::secondary })
-                    .width(Length::Fill)
-                    .on_press(Message::PromptPicked(item.id.clone())),
+                iced::widget::container(
+                    components::scroll(components::list(rows)).id(PROMPT_LIST),
+                )
+                .max_height(PALETTE_HEIGHT),
             );
         }
 
-        let answer = match (prompt.kind, prompt.multiple) {
-            (Kind::Pick, true) => Answer::Ids(open.picked.clone()),
-            (Kind::Pick, false) if prompt.allow_other => Answer::Text(open.typed.clone()),
-            (Kind::Pick, false) => match open.picked.first() {
-                Some(id) => Answer::Ids(vec![id.clone()]),
-                None => Answer::Cancelled,
-            },
-            _ => Answer::Text(open.typed.clone()),
-        };
-        card = card.push(
-            row![
-                button(text("Cancel").size(13))
-                    .style(button::secondary)
-                    .on_press(Message::PromptAnswered(Answer::Cancelled)),
-                button(text(prompt.confirm_label()).size(13))
-                    .style(button::primary)
-                    .on_press(Message::PromptAnswered(answer)),
-            ]
-            .spacing(8),
-        );
-
-        Some(
-            iced::widget::container(
-                iced::widget::container(card).style(iced::widget::container::rounded_box),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_x(iced::Alignment::Center)
-            .align_y(iced::Alignment::Center)
-            .into(),
-        )
-    }
-
-    /// A window tab: a dot for the loudest thing happening in it, then what
-    /// to call it.
-    ///
-    /// A name a person gave the window wins, because that is what a label is
-    /// for. Rex labels a *new* window after its own ID — "Window b80f9ead"
-    /// names nothing a person would recognise — so in that case the focused
-    /// terminal speaks for the window instead.
-    fn tab_label(&self, window: &crate::session::Window) -> Element<'_, Message> {
-        let chosen =
-            (!window.label.is_empty() && !window.has_generated_label()).then(|| window.label.clone());
-        let name = chosen
-            .or_else(|| {
-                window
-                    .focused_block_id
-                    .as_deref()
-                    .and_then(|block_id| self.block_label(block_id))
-            })
-            .or_else(|| (!window.label.is_empty()).then(|| window.label.clone()))
-            .unwrap_or_else(|| "window".to_owned());
-
-        let mut label = row![].spacing(5).align_y(iced::Alignment::Center);
-        if let Some(state) = self.window_state(window) {
-            label = label.push(text("\u{25cf}").size(11).color(color(state_color(state))));
+        let mut hints = vec![("enter", prompt.confirm_label().to_lowercase())];
+        if prompt.multiple {
+            hints.insert(0, ("tab", "toggle".to_owned()));
         }
-        label.push(text(name).size(13)).into()
+        hints.push(("esc", "cancel".to_owned()));
+        card = card.push(components::footer(&hints));
+
+        Some(components::floating(components::dialog(card, tokens.accent_shadow)))
     }
 
-    /// The loudest Program Status state among a window's blocks.
-    fn window_state(&self, window: &crate::session::Window) -> Option<State> {
-        window
-            .layers
+    /// What the palette button's tooltip says its key is: the first binding
+    /// the keymap has for the palette, spelled as the settings panel spells
+    /// one.
+    pub fn palette_key(&self) -> Option<String> {
+        self.keys
+            .keymap()
+            .bindings
             .iter()
-            .flat_map(|layer| &layer.blocks)
-            .filter_map(|block| self.info.get(&block.block_id))
-            .filter_map(|info| info.headline())
-            .map(|record| record.state)
-            .max_by_key(|state| state.urgency())
+            .find(|binding| binding.mode.is_none() && binding.action == "client.palette.toggle")
+            .map(|binding| keymap::describe_keys(&binding.keys))
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
         let backend =
-            Subscription::run_with(self.endpoint.clone(), backend_stream).map(Message::Backend);
+            Subscription::run_with((self.endpoint.clone(), self.requested.clone()), backend_stream)
+                .map(Message::Backend);
 
         // Keys are listened for globally: the canvas has no focus of its own,
         // and every key belongs to the focused terminal.
@@ -1362,7 +2790,16 @@ impl App {
             _ => None,
         });
 
-        Subscription::batch([backend, events])
+        // A drag held past the pane's edge keeps scrolling while the pointer
+        // is still, so it needs a clock; nothing else does.
+        let dragging = self.drag.as_ref().is_some_and(|drag| drag.overshoot != 0);
+        let tick = if dragging {
+            iced::time::every(std::time::Duration::from_millis(50)).map(|_| Message::DragTick)
+        } else {
+            Subscription::none()
+        };
+
+        Subscription::batch([backend, events, tick])
     }
 
     fn send(&self, command: Command) {
@@ -1455,14 +2892,18 @@ impl App {
     /// padding.
     fn pane_area(&self) -> Size {
         let pad = crate::theme::space::S2;
-        Size::new((self.canvas.width - 2.0 * pad).max(0.0), (self.canvas.height - pad).max(0.0))
+        let side = if self.sidebar_open { sidebar::WIDTH } else { sidebar::RAIL_WIDTH };
+        Size::new(
+            (self.window.width - side - pad).max(0.0),
+            (self.window.height - sidebar::CONTROL_HEIGHT - pad).max(0.0),
+        )
     }
 
     /// Tells the server how big each visible pane is, as the blocks' owner.
     fn push_sizes(&mut self) {
         let Some(view) = self.view.clone() else { return };
         let Some(window) = view.active_window() else { return };
-        if self.canvas.width <= 0.0 || self.canvas.height <= 0.0 {
+        if self.window.width <= 0.0 || self.window.height <= 0.0 {
             return;
         }
         let (cell_w, cell_h) = self.cell();
@@ -1506,55 +2947,45 @@ impl App {
 /// The hint is always on screen rather than a placeholder, because the field
 /// starts out holding the current name and a placeholder would never show.
 fn rename_card(typed: &str) -> Element<'_, Message> {
-    let field = iced::widget::text_input("Session name", typed)
+    let tokens = components::tokens();
+    // No `on_submit`: Return reaches this field and the key listener both,
+    // and the key handler is the one that answers.
+    let field = components::bare_input("Session name", typed)
         .on_input(Message::RenameTyped)
-        .padding(8)
         .id(RENAME_FIELD);
-    column![
-        text("Rename Session").size(16),
-        field,
-        dim(text(
-            "Enter renames, Esc cancels. Leave it empty to go back to the name \
-             the server chose.",
-        )
-        .size(11)),
-    ]
-    .spacing(8)
-    .padding(16)
-    .width(Length::Fixed(420.0))
-    .into()
-}
-
-/// A panel, centred over the panes, as a prompt is.
-fn over_panes(card: Element<'_, Message>) -> Element<'_, Message> {
-    iced::widget::container(
-        iced::widget::container(card).style(iced::widget::container::rounded_box),
+    components::dialog(
+        column![
+            components::question_row("Rename Session", field.into()),
+            iced::widget::container(
+                components::muted("Leave it empty to go back to the name the server chose.")
+                    .wrapping(iced::widget::text::Wrapping::Word),
+            )
+            .padding(iced::Padding::from([theme::space::S2, theme::space::S4])),
+            components::footer(&[("enter", "rename".to_owned()), ("esc", "cancel".to_owned())]),
+        ],
+        tokens.panel_shadow,
     )
-    .width(Length::Fill)
-    .height(Length::Fill)
-    .align_x(iced::Alignment::Center)
-    .align_y(iced::Alignment::Center)
-    .into()
 }
 
-/// Text the eye skips until it needs it: a subtitle, a source, a hint.
-fn dim<'a>(text: iced::widget::Text<'a>) -> Element<'a, Message> {
-    text.color(color_of(State::Idle)).into()
+/// A panel, floating near the top of the window as the palette does.
+fn over_panes(card: Element<'_, Message>) -> Element<'_, Message> {
+    components::floating(card)
 }
 
 /// The name of a group of settings or shortcuts.
 fn heading(name: &str) -> Element<'static, Message> {
-    text(name.to_owned()).size(13).into()
+    components::styled(name.to_owned(), theme::PANE_TITLE, color(components::tokens().fg)).into()
 }
 
 /// One named thing and its value, in the settings panel's left column.
 fn field(name: &str, value: String) -> Element<'static, Message> {
+    let tokens = components::tokens();
     row![
-        iced::widget::container(dim(text(name.to_owned()).size(12)))
-            .width(Length::Fixed(170.0)),
-        text(value).size(12),
+        iced::widget::container(components::muted(name.to_owned())).width(Length::Fixed(170.0)),
+        components::styled(value, theme::BODY, color(tokens.fg))
+            .wrapping(iced::widget::text::Wrapping::Word),
     ]
-    .spacing(8)
+    .spacing(theme::space::S2)
     .align_y(iced::Alignment::Center)
     .into()
 }
@@ -1610,20 +3041,23 @@ fn blank_screen() -> Screen {
         display_offset: 0,
         history: 0,
         lead: Vec::new(),
+        links: Vec::new(),
         alt_screen: false,
+        mouse_reporting: false,
+        selection: None,
+        search: None,
     }
 }
 
 
-// `&String` rather than `&str` is forced: `run_with` takes `fn(&D) -> S` and
-// `D` is the `String` endpoint.
-#[allow(clippy::ptr_arg)]
+// A reference to a pair is forced: `run_with` takes `fn(&D) -> S`, and `D` is
+// the endpoint with the session that was asked for.
 fn backend_stream(
-    endpoint: &String,
+    (endpoint, session): &(String, Option<String>),
 ) -> std::pin::Pin<Box<dyn iced::futures::Stream<Item = backend::Event> + Send>> {
-    let endpoint = endpoint.clone();
+    let (endpoint, session) = (endpoint.clone(), session.clone());
     Box::pin(iced::stream::channel(64, move |output| {
-        backend::run(endpoint, output)
+        backend::run(endpoint, session, output)
     }))
 }
 
@@ -1652,4 +3086,243 @@ fn trace_screen(block_id: &str, screen: &Screen) {
         screen.background,
         first.trim_end(),
     );
+}
+
+/// What to call this machine: its own hostname, which is as much of a label
+/// as a client of a unix socket has.
+fn hostname() -> String {
+    std::fs::read_to_string("/proc/sys/kernel/hostname")
+        .ok()
+        .map(|name| name.trim().to_owned())
+        .filter(|name| !name.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_else(|| "localhost".to_owned())
+}
+
+/// How thick the invisible resize edges are, and how far a corner reaches.
+const EDGE: f32 = 6.0;
+const CORNER: f32 = 12.0;
+
+/// The window's settings. Integrated chrome (the default) asks for no
+/// server-side decoration, a transparent surface, and blur behind it
+/// (`org_kde_kwin_blur` through winit on KDE). `system_chrome` keeps KWin's
+/// own frame on an opaque window.
+///
+/// No drop shadow: KWin draws none for an undecorated window. The future
+/// option is `org_kde_kwin_shadow`, which would need raw wayland-client.
+fn window_settings(system_chrome: bool) -> iced::window::Settings {
+    iced::window::Settings {
+        decorations: system_chrome,
+        transparent: !system_chrome,
+        blur: !system_chrome,
+        ..Default::default()
+    }
+}
+
+/// Invisible strips round the window that start an interactive resize: four
+/// edges and four corners, the corners reaching further than the edges are
+/// thick so they are easy to hit.
+fn resize_edges<'a>() -> Element<'a, Message> {
+    use iced::mouse::Interaction as I;
+    use iced::widget::{Space, mouse_area};
+    use iced::window::Direction as D;
+    let zone = |direction: D, width: Length, height: Length, cursor: I| -> Element<'a, Message> {
+        mouse_area(Space::new().width(width).height(height))
+            .on_press(Message::WindowResize(direction))
+            .interaction(cursor)
+            .into()
+    };
+    let (fill, e, c) = (Length::Fill, Length::Fixed(EDGE), Length::Fixed(CORNER));
+    let top = iced::widget::row![
+        zone(D::NorthWest, c, e, I::ResizingDiagonallyDown),
+        zone(D::North, fill, e, I::ResizingVertically),
+        zone(D::NorthEast, c, e, I::ResizingDiagonallyUp),
+    ];
+    let bottom = iced::widget::row![
+        zone(D::SouthWest, c, e, I::ResizingDiagonallyUp),
+        zone(D::South, fill, e, I::ResizingVertically),
+        zone(D::SouthEast, c, e, I::ResizingDiagonallyDown),
+    ];
+    let middle = iced::widget::row![
+        zone(D::West, e, fill, I::ResizingHorizontally),
+        Space::new().width(fill).height(fill),
+        zone(D::East, e, fill, I::ResizingHorizontally),
+    ]
+    .height(fill);
+    column![top, middle, bottom].width(fill).height(fill).into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn toggle(app: &mut App) {
+        let _ = app.update(Message::Notice(notices::Msg::TrayToggle));
+    }
+
+    fn asking() -> Asking {
+        Asking {
+            prompt: Arc::new(crate::prompt::Prompt {
+                call_id: "c".to_owned(),
+                action: "a".to_owned(),
+                kind: crate::prompt::Kind::Input,
+                title: "t".to_owned(),
+                placeholder: String::new(),
+                value: String::new(),
+                confirm: String::new(),
+                multiple: false,
+                allow_other: false,
+                items: Vec::new(),
+                timeout_ms: 0,
+            }),
+            typed: String::new(),
+            picked: Vec::new(),
+            cursor: 0,
+        }
+    }
+
+    /// A session that is not the one on screen, holding the given blocks.
+    fn background_session(app: &mut App, blocks: &[&str]) {
+        let layer_blocks: Vec<_> = blocks
+            .iter()
+            .map(|id| serde_json::json!({"block_id": id, "creator_name": "com.superlogical.terminal"}))
+            .collect();
+        let view: SessionView = serde_json::from_value(serde_json::json!({
+            "session_id": "s2", "label": "servers", "revision": 1,
+            "active_window_id": "w1",
+            "windows": [{"window_id": "w1", "layers": [{
+                "layer_id": "l1", "kind": "tiled",
+                "bounds": [0.0, 0.0, 1.0, 1.0],
+                "blocks": layer_blocks,
+            }]}],
+        }))
+        .unwrap();
+        app.views.insert("s2".to_owned(), Arc::new(view));
+    }
+
+    fn report(app: &mut App, block_id: &str, state: State) {
+        let info = BlockInfo {
+            status: vec![serde_json::from_value(serde_json::json!({"id": "", "state": state_name(state)})).unwrap()],
+            ..BlockInfo::default()
+        };
+        let _ = app.update(Message::Backend(backend::Event::Info { block_id: block_id.to_owned(), info: Arc::new(info) }));
+    }
+
+    fn state_name(state: State) -> &'static str {
+        match state {
+            State::Blocked => "blocked",
+            State::Working => "working",
+            _ => "idle",
+        }
+    }
+
+    fn toasts(app: &App) -> usize {
+        app.notices.corner().count()
+    }
+
+    #[test]
+    fn a_pane_already_blocked_when_first_seen_is_in_the_tray_without_a_toast() {
+        let mut app = App::new("unix:///none".to_owned());
+        background_session(&mut app, &["b1"]);
+        report(&mut app, "b1", State::Blocked);
+        assert_eq!(app.notices.len(), 1, "in the tray, so the bell is lit");
+        assert_eq!(toasts(&app), 0);
+    }
+
+    #[test]
+    fn a_pane_seen_calm_and_then_blocked_toasts() {
+        let mut app = App::new("unix:///none".to_owned());
+        background_session(&mut app, &["b1"]);
+        report(&mut app, "b1", State::Working);
+        report(&mut app, "b1", State::Blocked);
+        assert_eq!(toasts(&app), 1);
+    }
+
+    #[test]
+    fn a_dismissed_toast_is_not_announced_again_and_a_pane_that_clears_and_blocks_again_is() {
+        let mut app = App::new("unix:///none".to_owned());
+        background_session(&mut app, &["b1"]);
+        report(&mut app, "b1", State::Working);
+        report(&mut app, "b1", State::Blocked);
+        let _ = app.update(Message::Notice(notices::Msg::Dismiss(Cause::Pane("b1".to_owned()))));
+        report(&mut app, "b1", State::Blocked);
+        let _ = app.update(Message::Backend(backend::Event::View(
+            app.views.get("s2").unwrap().clone(),
+        )));
+        assert_eq!(toasts(&app), 0);
+        assert_eq!(app.notices.len(), 1);
+        report(&mut app, "b1", State::Working);
+        assert!(app.notices.is_empty());
+        report(&mut app, "b1", State::Blocked);
+        assert_eq!(toasts(&app), 1, "it was seen calm in between");
+    }
+
+    #[test]
+    fn a_session_arriving_late_with_a_blocked_pane_does_not_toast() {
+        let mut app = App::new("unix:///none".to_owned());
+        background_session(&mut app, &["b1", "b2"]);
+        report(&mut app, "b1", State::Working);
+        report(&mut app, "b2", State::Working);
+        // Much later, another session's panes are fetched, one already blocked.
+        let view: SessionView = serde_json::from_value(serde_json::json!({
+            "session_id": "s3", "label": "late", "revision": 1,
+            "windows": [{"window_id": "w9", "layers": [{
+                "layer_id": "l9", "kind": "tiled",
+                "bounds": [0.0, 0.0, 1.0, 1.0],
+                "blocks": [{"block_id": "b3", "creator_name": "com.superlogical.terminal"}],
+            }]}],
+        }))
+        .unwrap();
+        let _ = app.update(Message::Backend(backend::Event::Outline(Arc::new(view))));
+        report(&mut app, "b3", State::Blocked);
+        assert_eq!(app.notices.len(), 1);
+        assert_eq!(toasts(&app), 0);
+    }
+
+    #[test]
+    fn a_blocks_calm_record_goes_when_the_block_does() {
+        let mut app = App::new("unix:///none".to_owned());
+        background_session(&mut app, &["b1"]);
+        report(&mut app, "b1", State::Working);
+        assert!(app.seen_calm.contains("b1"));
+        app.info.clear();
+        app.sync_pane_notices();
+        assert!(app.seen_calm.is_empty());
+    }
+
+    #[test]
+    fn an_empty_tray_opens_on_toggle_and_stays_open() {
+        let mut app = App::new("unix:///none".to_owned());
+        assert!(app.notices.is_empty());
+        toggle(&mut app);
+        assert!(app.tray_open, "the bell is always there, so it always answers");
+        // Anything else that updates does not close it.
+        let _ = app.update(Message::Notice(notices::Msg::TrayKeep));
+        assert!(app.tray_open);
+        toggle(&mut app);
+        assert!(!app.tray_open);
+    }
+
+    #[test]
+    fn a_panel_or_a_question_still_closes_the_tray() {
+        let mut app = App::new("unix:///none".to_owned());
+        toggle(&mut app);
+        app.panel = Some(Panel::Settings { probe: None });
+        let _ = app.update(Message::Notice(notices::Msg::TrayKeep));
+        assert!(!app.tray_open);
+
+        let mut app = App::new("unix:///none".to_owned());
+        toggle(&mut app);
+        app.prompt = Some(asking());
+        let _ = app.update(Message::Notice(notices::Msg::TrayKeep));
+        assert!(!app.tray_open);
+    }
+
+    #[test]
+    fn opening_the_tray_closes_a_panel() {
+        let mut app = App::new("unix:///none".to_owned());
+        app.panel = Some(Panel::Settings { probe: None });
+        toggle(&mut app);
+        assert!(app.panel.is_none() && app.tray_open);
+    }
 }

@@ -19,6 +19,216 @@ repeat them.
 
 ---
 
+## 2026-12-06 — In-memory notification state makes every restart an announcement
+
+**What we found.** Dismiss a blocked-pane toast, restart the client, and the toast is back. With
+several blocked panes you get a wall of them on every start. `Notices` lives in memory and
+`post` creates every notice `shown: true`, so a fresh client reconciled against the server's
+blocked panes and announced all of them as though they had just happened. Nothing was wrong with
+the dismiss logic — dismissal is sticky and well tested within a run. The client simply had no
+run to remember.
+
+**Why it matters.** The obvious fix is to persist dismissals, and it is the wrong one. It needs a
+state file, a key that survives block ids being reused, and an answer for what "dismissed" means
+a week later. The question underneath it is better: *what is a toast for?* It is for something
+that just happened. Nothing that was already true when the client started just happened, dismissed
+or not. Framed that way the feature needs no storage at all — only the knowledge of whether this
+client watched the change.
+
+**What changed.** A pane notice is announced only if the client has seen that block in a
+non-blocked state at least once; otherwise it is posted already dismissed, so it reaches the tray
+and lights the bell without floating into the corner. The rule is per block rather than "during
+startup", which matters because background sessions are fetched lazily and one can arrive long
+after launch — any rule phrased around a startup window would have been wrong for it. The
+trade is real and worth stating: start the client cold while an agent is genuinely waiting and
+there is no toast, only the lit bell and the sidebar's status.
+
+## 2026-12-06 — A test helper that recomputes a layout is a second implementation of it
+
+**What we found.** Dropping 8px of padding from the top of the pane body broke 23 snapshot tests at
+once. None of them was about padding. `tests/common/snapshot.rs` worked out where the grid starts
+with its own copy of the arithmetic — `(frame + PANE_INSET, frame + PANE_HEADER_HEIGHT +
+PANE_INSET)` — so every test that probed a cell was reading from a second, now-wrong, idea of where
+the grid is. The cursor, selection, search and hyperlink tests all failed together, and each
+failure pointed at its own feature rather than at the one line they shared.
+
+**Why it matters.** The helper looked like it was using the real constants, which is exactly what
+made it convincing: it imported `PANE_INSET` and `PANE_HEADER_HEIGHT` from the theme and combined
+them the way the layout did *at the time it was written*. Sharing the inputs is not sharing the
+answer. A test that recomputes the thing under test will agree with it right up to the moment the
+production code changes, and then it fails somewhere else entirely — the blast radius lands on
+whatever the tests were nominally about, not on the duplicated line.
+
+**What changed.** The pane's padding is now a single `panes::body_padding()`, and both `grid_area`
+(what we tell the server the pane's size is) and the snapshot helper's origin are derived from it.
+One test asserted a number that was by then arrived at three independent ways; now there is one
+way, and a change to it moves everything that depends on it. The general rule for this codebase:
+a test may assert a layout's output, but it must not recompute the layout to find out where to
+look.
+
+## 2026-12-06 — Six px of nothing is enough to make a hover menu unreachable
+
+**What we found.** The collapsed rail's fly-out appeared on hover and then vanished whenever the
+pointer tried to reach it. The panel sat 4px clear of the rail and a transparent "bridge" of
+exactly that width had been added to carry the pointer across — but the bridge started at the
+rail's outer edge (x=52) while a rail item ends at x=46, because the 40px item is centred in the
+52px rail. Those 6px belonged to neither the item nor the bridge, so crossing them fired the
+un-hover. A second, smaller gap ran the other way: the bridge was the item's height but offset 4px
+above it, so it missed the item's bottom edge too.
+
+**Why it matters.** The bug was invented by the fix. Someone had already noticed the gap between
+the panel and the rail and bridged it; what they bridged was the gap they could see in the layout
+code, measured from the container's edge rather than from the hovered widget's. Every number
+involved was correct in isolation. This is also a failure a headless test cannot reach — a
+screenshot cannot hover — so it survived a suite that was otherwise green, and the user found it by
+using the thing.
+
+**What changed.** The item's and the bridge's rectangles both come from small pure functions
+(`rail_item_rect`, `fly_bridge_rect`) derived from the same constants, and a unit test asserts they
+abut on every relevant edge for several items. That is the only automated check available here, and
+it is worth more than it looks: it tests the invariant ("no gap") rather than the numbers.
+
+## 2026-12-06 — Three features we were about to write were already in rio-vt
+
+**What we found.** Selection, search and OSC 8 hyperlinks were all listed as things this client
+lacked, and all three turned out to exist in `Crosswords` already. Checking first each time saved
+writing a parallel implementation that would have been worse.
+
+- **Selection** is alacritty's, in Simple, Semantic (word) and Lines modes, over grid coordinates
+  that include scrollback. Its scroll and resize code rotates the selection with its lines, so
+  "survives scrolling and new output" is free, and it clears on erase and on an alt-screen swap.
+  `selection_to_string` joins soft-wrapped rows and drops trailing blanks. Two quirks need
+  handling: a word-select that starts on a blank grabs the words on **both** sides, and line mode
+  appends a newline that would execute if pasted.
+- **Search** is `crosswords::search::{RegexSearch, RegexIter}` — but it is **regex-only, with smart
+  case**: a query containing a capital silently becomes case-sensitive. For literal, predictably
+  insensitive search, escape the query and state `(?i)` or `(?-i)` yourself. Otherwise `foo.bar`
+  quietly matches `fooxbar` and a capital changes the rules under the person.
+- **Hyperlinks** are parsed from OSC 8 and interned onto cells. Two links that merely touch stay
+  separate, because rio-vt gives each OSC 8 open without an `id=` its own id; a shared explicit
+  `id=` joins links that are not adjacent, which is what the spec asks for.
+
+**Why it matters.** It is the difference between reusing a tested terminal core and maintaining a
+second one. The general rule for this codebase: before building anything that belongs to a
+terminal, look in `Crosswords` first.
+
+**What changed.** `src/terminal.rs` wraps all three rather than reimplementing them, and
+`src/grid.rs` draws them. Precedence between the three overlapping overrides is settled and tested:
+**selection wins fill and text**, then a search match, then a link — a selection is something the
+person made and is about to copy, a match is something found for them. The current match's `fg`
+ring still draws through a selection so the search never loses its place, and a link's underline
+survives under both in whatever colour the text ended up.
+
+## 2026-12-06 — Opening a link from terminal output is handing an attacker your browser
+
+**What we found.** Any program can print an OSC 8 escape, and nothing makes the text shown match
+the target: `example docs` can point at anything. A terminal that opens links is a program that
+takes untrusted input and hands it to the desktop's URL handler, which will route
+`javascript:`, `data:`, `ssh:`, custom-scheme handlers and more to whatever claims them.
+
+**Why it matters.** It is the one place in this client where remote content reaches outside the
+sandbox of "pixels on a screen", and the failure is silent — a link that looks ordinary.
+
+**What changed.** `src/link.rs` allows only `http`, `https`, `mailto` and `file`, case-insensitively,
+and refuses a target with no scheme, with whitespace or control characters, or a `file:` URL with a
+host that is not empty or `localhost`. A refused link still offers **Copy link** but its **Open
+link** row is disabled. The URL goes to `xdg-open` as a single argument through
+`Command::new`, never a shell — a test passes a URL full of shell metacharacters and asserts it
+arrives whole. Nothing opens without the person choosing the menu item: clicking a link only gives
+it a pointer cursor, and a test asserts a press and release over one sends no open message. The
+real target is shown as a caption above the link group, capped at 300 characters cut from the
+**end** so the scheme and host stay visible, with control characters replaced — so a link whose
+text lies about its destination is apparent before it is opened.
+
+## 2026-12-06 — A menu can't measure itself in iced, and a key you answer keeps arriving
+
+**What we found.** Three things, from building the right-click menu.
+
+**A column cannot shrink-wrap to its widest row.** The menu is as wide as its longest label plus its
+key chips, which in CSS is `min-width` and nothing else. In iced 0.14 a row that stretches its label
+is `Fill`, one `Fill` child makes the whole `Column` report `Fill`, and the column's width is then
+decided only by its *non-fill* siblings. So the obvious construction gives a menu as wide as the
+window. Worse, the obvious fix doesn't work either: `Column::push` **silently skips any child whose
+size hint is `Fixed(0)` in either direction**, so a zero-height measuring row is never laid out and
+contributes nothing, not even its width. What works is a hidden child per item that is `Shrink` in
+both directions and returns a layout node of height 0 — `menu::Ruler`. Nothing warns about any of
+this; the menu is just the wrong width.
+
+**A right-click needs a wrapper, because `mouse_area` doesn't carry the position.**
+`mouse_area::on_right_press` says *that* a right-click happened, not *where*, and a menu has to open
+at the pointer. The shape that works is a widget that runs its child's `update` first and then checks
+`shell.is_event_captured()`, so the innermost wrapper claims the click — which is also what makes a
+pane header's menu win over the pane around it.
+
+**A key you answered keeps arriving, and the earlier entry only covered half of it.** The
+[Return-twice entry](#2026-12-06--return-reaches-a-focused-field-twice-because-the-key-listener-hears-everything)
+dealt with one press producing two messages. The rest of the same hazard is the *other* events of
+that keystroke: the global listener also delivers the release and the repeats, so a key that closed
+a menu sends its release on to the terminal as a release with no press, and a held Return that ran
+"Rename…" can submit the field it just opened. `taken: Vec<Key>` records any press that the menu or
+tray answered, swallows its release, and drops its repeats even after another panel has opened; a
+fresh press clears it. Escape closing a panel or prompt was leaking its release the same way and now
+goes through the same path.
+
+**Why it matters.** The first is the difference between a menu and a full-width bar, and it fails
+silently. The third is a whole class of bug — every surface that answers a key owns that key's other
+events too, not just the press.
+
+**What changed.** `src/menu.rs` holds the menu as data plus `Ruler`, the `Anchored` placement widget
+(whose edge-flipping decision is the pure, unit-tested `menu::place`), and the right-click wrapper.
+`taken` replaced the single-purpose `escape_taken` flag in `src/ui.rs`. Tests cover a keymap binding
+on Escape staying silent while the menu is open, a held Escape, and the Return release and repeat.
+
+## 2026-12-06 — Notices: the backend knows less than the design's example, and a dismissed notice is an update away from reopening
+
+**What we found.** The design's own example, "Attempt 3 of the backoff", has no "of": the reconnect loop in
+`src/backend.rs` never gives up, so there is no total, only the attempt number and the wait it chose
+(`backoff(attempt)`, doubling to 5s). `Status::Reconnecting` now carries that wait as `retry_in`, so the
+notice can say "Attempt 3; next try in 2s" truthfully; it is the wait at the time, not a ticking countdown.
+"Retry now" is real: `Command::RetryNow` cuts that sleep short (`wait_or_retry`). A server restart is not an
+event of its own: it is only visible as a changed `config.instance_id` in the keymap, which every attach
+re-reads, so the UI compares it with the last one it saw.
+
+**The semantics that matter** (`src/notices.rs`): a notice is keyed by cause and an update edits it in place
+without touching whether it is showing or open, so a dismissed one stays dismissed through any number of
+retries. It returns only because its key is new (a new `instance_id`) or because the cause cleared in
+between (reconnect, then a second disconnect). Keying the connection by a counter would also work but needs
+state that clearing already gives for free.
+
+**Escape and the tray.** The listener sees Escape once, so closing the tray there is enough to keep it from
+the keymap; but its release (and key repeats) still arrive afterwards and would reach the terminal as a
+release with no press, so `escape_taken` swallows those. A panel closed by Escape has the same latent
+release leak; it was left alone here.
+
+**Smaller things.** iced has no accessible-name attribute; `components::named` wraps a control so
+`Simulator::find`/`click` can reach it by label. A tray row's hover colour stops while the pointer is over its
+action button (the button sits above the hover layer), where the design's CSS keeps the whole row lit.
+
+## 2026-12-06 — The sidebar's whole point needs `event_scope: "all"`
+
+**What we found.** The new sidebar listed every session, but only the shown one had anything in
+it: the others showed no windows and no status icons. That made the one thing the control exists
+for the one thing it couldn't do — the design system asks a session row for "the most urgent status
+among its panes ... **so a blocked agent is visible without switching sessions**". The cause was
+not missing data but discarded data. `event_scope: "session"`, which the client already sent,
+delivers "every event from every session **except** `block_event`", so `session_view_changed` for
+other sessions had been arriving all along and being thrown away. `"all"` adds `block_event`
+everywhere, plus `client_joined`, `client_left` and `client_changed`.
+
+**Why it matters.** It is the difference between a sidebar that lists sessions and one worth
+looking at. The choice between the two ways of getting there also matters: `session.attach` per
+session would deliver the same block events, but attaching also opens the door to data streams and
+block ownership, and this client must take neither for a session it is not showing.
+
+**What changed.** `src/backend.rs` bootstraps with `event_scope: "all"` and keeps an `Outlines` of
+every non-shown session's view, replaced only on a newer revision, with `Event::Outline` carrying
+it to the UI. Only the shown session opens data streams and grids. Other sessions' blocks are read
+one call chain at a time behind everything else (a `biased` select), so a server with hundreds of
+terminals fills in gradually instead of in a burst. Two consequences are worth remembering:
+`clipboard_written` now arrives from every session, and only the shown session's may reach the
+system clipboard; and the host block's client count is re-read with `client.list` on those three
+client events, so it no longer goes stale.
+
 ## 2026-12-06 — A zero-blur shadow is a hard offset in iced, here, and the test is the tripwire
 
 **What we found.** The design system's elevation is hard offset shadows, never blurs, and
