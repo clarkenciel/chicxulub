@@ -99,6 +99,26 @@ impl BlockInfo {
             .unwrap_or_default()
     }
 
+    /// The whole working directory, where [`BlockInfo::directory`] keeps only
+    /// its last part: what the palette searches and shows after a pane's
+    /// title. The `file://` scheme and the host an OSC 7 URL carries are not
+    /// part of a path, so they go.
+    pub fn path(&self) -> String {
+        let reported = match self.pwd.strip_prefix("file://") {
+            // The host ends where the path starts.
+            Some(rest) => rest.find('/').map_or("", |at| &rest[at..]),
+            None => self.pwd.as_str(),
+        };
+        if !reported.is_empty() {
+            return reported.to_owned();
+        }
+        self.foreground
+            .as_ref()
+            .or(self.child.as_ref())
+            .map(|process| process.cwd.clone())
+            .unwrap_or_default()
+    }
+
     /// Applies the `process` reply, which carries both processes.
     pub fn set_process(&mut self, payload: Option<&Value>) {
         let Some(payload) = payload else { return };
@@ -446,6 +466,15 @@ fn last_path_segment(pwd: &str) -> &str {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn the_whole_directory_loses_the_scheme_and_host_of_an_osc_7_url() {
+        let at = |pwd: &str| BlockInfo { pwd: pwd.to_owned(), ..BlockInfo::default() }.path();
+        assert_eq!(at("file://host/home/dan/dev"), "/home/dan/dev");
+        assert_eq!(at("file:///home/dan"), "/home/dan");
+        assert_eq!(at("/srv/www"), "/srv/www");
+        assert_eq!(at(""), "");
+    }
 
     #[test]
     fn a_status_report_creates_then_replaces_one_record() {

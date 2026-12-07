@@ -5,9 +5,11 @@ use crate::blockinfo::{BlockInfo, State};
 use crate::actions::{Action, Direction, Scroll};
 use crate::{components, theme};
 use crate::keymap::{self, Dispatch, Dispatcher, KeyAction, Pressed};
+use crate::matcher;
 use crate::menu::{self, Menu, Target};
 use crate::notices::{self, Cause, Notices};
 use crate::palette::{self, Run};
+use crate::state;
 use crate::panes::{self, Panes, color, state_color};
 use crate::prompt::{Answer, Kind, Prompt};
 use crate::proto::DeltaMode;
@@ -81,8 +83,15 @@ pub fn run_with(
                 Some(capture) => Task::batch([scale, capture.clone().task()]),
                 None => scale,
             };
+            // Reading it cannot fail: a bad file is one line on stderr and an
+            // empty start.
+            let path = state::default_path();
+            let remembered = path.as_deref().map(state::load).unwrap_or_default();
             (
                 App::new(endpoint.clone())
+                    .with_state(path, remembered)
+                    // Only a real session remembers anything.
+                    .with_state_persistence(capture.is_none())
                     .requesting(session.clone())
                     .with_system_chrome(system_chrome)
                     .with_debug_overlays(debug_overlays),
@@ -97,6 +106,8 @@ pub fn run_with(
         .title(App::title)
         .theme(|_: &App| iced::Theme::Dark)
         .antialiasing(true)
+        // Closing is ours to finish, so that state is written first.
+        .exit_on_close_request(false)
         .window(window_settings(system_chrome))
         .style(move |_: &App, theme: &iced::Theme| {
             let mut style = iced::theme::Base::base(theme);
@@ -331,6 +342,28 @@ pub struct App {
     drag: Option<Drag>,
     /// The search bar, and the one pane it is searching.
     find: Option<Finding>,
+    /// The palette's matcher, which scores on a thread of its own. The UI
+    /// only asks it questions and draws the answers.
+    matcher: matcher::Matcher,
+    /// The sessions, windows and panes the matcher was last given, so that an
+    /// event that changes nothing the palette lists costs no new corpus.
+    sent_targets: Option<Vec<palette::Target>>,
+    /// Return was pressed in the palette before the answer to what was typed
+    /// had come back. It runs the first answer that does.
+    submit_pending: bool,
+    /// What is remembered between runs, as far as this run has changed it.
+    state: state::State,
+    /// Where it is kept. `None` for an app that is not to touch the disk,
+    /// which is every one a test builds.
+    state_path: Option<std::path::PathBuf>,
+    /// Whether this run may write `state` at all. A screenshot run is a test
+    /// harness and not a session, so nothing it does should change what the
+    /// next real launch remembers.
+    persist_state: bool,
+    /// Whether `state` has changed since it was last written.
+    state_dirty: bool,
+    /// The pane last seen with focus, so that moving focus is noticed once.
+    last_focused: Option<String>,
 }
 
 /// A search of one pane. The pane is named here rather than read from the
@@ -428,8 +461,15 @@ pub enum Message {
     PaletteTyped(String),
     /// The highlight moved by this many rows.
     PaletteMoved(i32),
-    /// Run the action of this name and close the palette.
+    /// Run the palette entry with this id (an action's name, for a command)
+    /// and close the palette.
     PaletteRan(String),
+    /// The palette's matcher: ready, or with an answer.
+    Matcher(matcher::Event),
+    /// A coarse timer, running only while there is state to write.
+    SaveState,
+    /// The window was asked to close, by the compositor or its own frame.
+    CloseRequested,
     /// What has been typed into the rename field.
     RenameTyped(String),
     OpenSettings,
@@ -585,7 +625,39 @@ impl App {
             taken: Vec::new(),
             drag: None,
             find: None,
+            matcher: matcher::Matcher::default(),
+            sent_targets: None,
+            submit_pending: false,
+            state: state::State::default(),
+            state_path: None,
+            persist_state: true,
+            state_dirty: false,
+            last_focused: None,
         }
+    }
+
+    /// Start from what was remembered last time, and keep it at `path`. Only
+    /// `run` does this: an app built any other way neither reads nor writes
+    /// the person's state.
+    pub fn with_state(mut self, path: Option<std::path::PathBuf>, state: state::State) -> Self {
+        self.sidebar_open = !state.sidebar_collapsed;
+        self.state = state;
+        self.state_path = path;
+        self
+    }
+
+    /// Says whether this run may write the remembered state. Reading it is
+    /// unaffected, so a run that may not write still opens as the person left
+    /// things.
+    pub fn with_state_persistence(mut self, persist: bool) -> Self {
+        self.persist_state = persist;
+        self
+    }
+
+    /// Where the state may be written: the path, unless this run is not to
+    /// write. Every write goes through here, so no path can forget the rule.
+    fn writable_state_path(&self) -> Option<&std::path::Path> {
+        self.state_path.as_deref().filter(|_| self.persist_state)
     }
 
     /// Which session to show at the start, as an id already resolved against
@@ -734,6 +806,15 @@ impl App {
         let task = self.step(message);
         if changes_panes {
             self.sync_pane_notices();
+            self.sync_targets();
+            self.remember_focus();
+            self.forget_gone_panes();
+        }
+        // However the palette closed (Escape, a row, another panel, a
+        // question), the matcher stops answering for it.
+        if self.matcher.is_open() && !matches!(self.panel, Some(Panel::Palette { .. })) {
+            self.matcher.close();
+            self.submit_pending = false;
         }
         // The tray is a popover for the bare window. A panel or a question
         // has the keyboard, so it is not left open behind one.
@@ -1002,12 +1083,7 @@ impl App {
             }
             Message::FocusWindow(window_id) => self.send(Command::FocusWindow(window_id)),
             Message::FocusWindowIn { session_id, window_id } => {
-                // The backend takes commands in order, so the window is
-                // looked for in the session once it is shown.
-                if session_id != self.current_session {
-                    self.send(Command::SelectSession(session_id));
-                }
-                self.send(Command::FocusWindow(window_id));
+                self.go_to(&palette::Place::Window { session_id, window_id });
                 self.rail_hover = None;
                 self.fly_hover = None;
             }
@@ -1047,7 +1123,10 @@ impl App {
             Message::WindowMaximize => {
                 return iced::window::latest().and_then(iced::window::toggle_maximize);
             }
-            Message::WindowClose => return iced::window::latest().and_then(iced::window::close),
+            Message::WindowClose => {
+                self.save_state_now();
+                return iced::window::latest().and_then(iced::window::close);
+            }
             Message::WindowDrag => return iced::window::latest().and_then(iced::window::drag),
             Message::WindowMenu => {
                 return iced::window::latest().and_then(iced::window::show_system_menu);
@@ -1076,6 +1155,42 @@ impl App {
                     }
                 }
                 self.keys.set_keymap(keymap);
+                self.sync_commands();
+            }
+            Message::Matcher(matcher::Event::Ready { jobs }) => {
+                // A new worker knows nothing: it is given the whole corpus,
+                // and the question the palette is in the middle of asking.
+                self.matcher.ready(jobs);
+                self.sent_targets = None;
+                self.sync_commands();
+                self.sync_targets();
+                if let Some(Panel::Palette { query, .. }) = &self.panel {
+                    self.matcher.ask(query.clone(), self.state.recency());
+                }
+            }
+            Message::Matcher(matcher::Event::Matched(results)) => {
+                // An answer to a question the person has typed past is not
+                // drawn: it would flicker in, and then be replaced.
+                if self.matcher.accept(results) && self.submit_pending {
+                    self.submit_pending = false;
+                    return self.submit_palette();
+                }
+            }
+            Message::SaveState => {
+                self.state_dirty = false;
+                let Some(path) = self.writable_state_path().map(std::path::Path::to_path_buf) else {
+                    return Task::none();
+                };
+                let state = self.state.clone();
+                // Off the UI thread: a slow disk must not hold a frame.
+                return Task::future(async move {
+                    let _ = tokio::task::spawn_blocking(move || state::save_or_say(&path, &state)).await;
+                })
+                .discard();
+            }
+            Message::CloseRequested => {
+                self.save_state_now();
+                return iced::exit();
             }
             Message::Backend(backend::Event::Prompt(prompt)) => {
                 // The server asks another app when this one is already
@@ -1132,15 +1247,18 @@ impl App {
 
             Message::PaletteTyped(text) => {
                 if let Some(Panel::Palette { query, selected }) = &mut self.panel {
-                    *query = text;
+                    *query = text.clone();
                     // The list is a different list now, so the highlight goes
                     // back to the best match, and the view with it.
                     *selected = 0;
+                    // The answer comes back as a message. Until it does the
+                    // old list stays up, which is better than a blank one.
+                    self.matcher.ask(text, self.state.recency());
                     return self.show_selected(0, 1);
                 }
             }
             Message::PaletteMoved(by) => {
-                let count = self.palette_matches().len();
+                let count = self.matcher.rows().len();
                 if let Some(Panel::Palette { selected, .. }) = &mut self.panel
                     && count > 0
                 {
@@ -1153,7 +1271,7 @@ impl App {
                     return self.show_selected(selected, count);
                 }
             }
-            Message::PaletteRan(name) => return self.run_action_named(&name),
+            Message::PaletteRan(id) => return self.run_palette_entry(&id),
             Message::RenameTyped(text) => {
                 if let Some(Panel::Rename { typed }) = &mut self.panel {
                     *typed = text;
@@ -1213,16 +1331,7 @@ impl App {
         }
         match &self.panel {
             Some(Panel::Palette { .. }) => match key {
-                Key::Named(Named::Enter) => {
-                    let name = self
-                        .palette_matches()
-                        .get(self.palette_selected())
-                        .map(|entry| entry.name.clone());
-                    match name {
-                        Some(name) => self.run_action_named(&name),
-                        None => Task::none(),
-                    }
-                }
+                Key::Named(Named::Enter) => self.submit_palette(),
                 Key::Named(Named::ArrowDown) => self.update(Message::PaletteMoved(1)),
                 Key::Named(Named::ArrowUp) => self.update(Message::PaletteMoved(-1)),
                 // The field takes the rest, through iced's own focus.
@@ -1283,8 +1392,8 @@ impl App {
         Probed { spelling, outcome }
     }
 
-    /// Runs the palette entry of this name and closes the palette.
-    fn run_action_named(&mut self, name: &str) -> Task<Message> {
+    /// Runs the palette entry with this id and closes the palette.
+    fn run_palette_entry(&mut self, id: &str) -> Task<Message> {
         // Return arrives here twice: once from the search field's own
         // `on_submit`, and once from the key listener, which hears every key
         // whether or not a widget took it first. Closing the palette is what
@@ -1293,32 +1402,222 @@ impl App {
         if !matches!(self.panel, Some(Panel::Palette { .. })) {
             return Task::none();
         }
-        let found = palette::entries(self.keys.keymap())
-            .into_iter()
-            .find(|entry| entry.name == name);
+        // From what the palette is showing: whatever can be run from a row
+        // the person could see is in it.
+        let found = self.matcher.rows().iter().find(|row| row.entry.id == id).map(|row| Arc::clone(&row.entry));
         self.panel = None;
-        match found.map(|entry| entry.run) {
-            Some(Run::Here(action)) => self.act(action),
-            Some(Run::There(action)) => {
+        let Some(entry) = found else { return Task::none() };
+        match &entry.run {
+            Run::Here(action) => {
+                self.remember_action(&entry.id);
+                self.act(*action)
+            }
+            Run::There(action) => {
+                self.remember_action(&entry.id);
                 // `palette` rather than `key`, which is what a configuration
                 // file action reads as `ctx.origin`.
                 self.send(Command::ServerAction {
-                    action,
+                    action: action.clone(),
                     args: None,
                     origin: Origin::Palette,
                 });
                 Task::none()
             }
-            None => Task::none(),
+            Run::Focus(place) => {
+                // The focus arriving in a view is what usually records a pane
+                // as used, but a pane that already has it sends no view.
+                if let palette::Place::Pane { block_id, .. } = place {
+                    self.remember_pane(block_id);
+                }
+                self.go_to(place);
+                Task::none()
+            }
         }
     }
 
-    /// The palette's matches for what has been typed, or nothing when the
-    /// palette isn't open.
-    fn palette_matches(&self) -> Vec<palette::Entry> {
-        let Some(Panel::Palette { query, .. }) = &self.panel else { return Vec::new() };
-        let all = palette::entries(self.keys.keymap());
-        palette::search(&all, query).into_iter().cloned().collect()
+    /// Shows a session, a window or a pane, and gives it the focus.
+    ///
+    /// The one way this client goes somewhere on the server's behalf: the
+    /// sidebar, the palette and a notice all come here. The backend takes its
+    /// commands in order, so each step finds what the one before it showed.
+    fn go_to(&mut self, place: &palette::Place) {
+        use palette::Place;
+        let (session_id, window_id, block_id) = match place {
+            Place::Session { session_id } => (session_id, None, None),
+            Place::Window { session_id, window_id } => (session_id, Some(window_id), None),
+            Place::Pane { session_id, window_id, block_id } => {
+                (session_id, Some(window_id), Some(block_id))
+            }
+        };
+        if *session_id != self.current_session {
+            self.send(Command::SelectSession(session_id.clone()));
+        }
+        if let Some(window_id) = window_id {
+            self.send(Command::FocusWindow(window_id.clone()));
+        }
+        if let Some(block_id) = block_id {
+            self.send(Command::FocusBlock(block_id.clone()));
+        }
+    }
+
+    /// Where a terminal is, from the views of every session.
+    fn pane_place(&self, block_id: &str) -> Option<palette::Place> {
+        let (session_id, window_id) = self.locate(block_id)?;
+        Some(palette::Place::Pane { session_id, window_id, block_id: block_id.to_owned() })
+    }
+
+    fn remember_action(&mut self, id: &str) {
+        self.state_dirty |= self.state.touch_action(id);
+    }
+
+    fn remember_pane(&mut self, block_id: &str) {
+        self.state_dirty |= self.state.touch_pane(block_id);
+    }
+
+    /// Notes the pane that has focus, when it is not the one noted last.
+    fn remember_focus(&mut self) {
+        let focused = self.focused_block().map(str::to_owned);
+        if focused == self.last_focused {
+            return;
+        }
+        if let Some(block_id) = &focused {
+            self.remember_pane(block_id);
+        }
+        self.last_focused = focused;
+    }
+
+    /// Forgets recent panes that no longer exist, once every session has been
+    /// read so that one that has not arrived yet is not taken for gone.
+    fn forget_gone_panes(&mut self) {
+        if self.sessions.is_empty()
+            || !self.sessions.iter().all(|session| self.views.contains_key(&session.session_id))
+        {
+            return;
+        }
+        let held: HashSet<&str> = self
+            .views
+            .values()
+            .flat_map(|view| &view.windows)
+            .flat_map(|window| &window.layers)
+            .flat_map(|layer| &layer.blocks)
+            .map(|block| block.block_id.as_str())
+            .collect();
+        self.state_dirty |= self.state.forget_panes(|block_id| held.contains(block_id));
+    }
+
+    /// Writes the remembered state, if there is a place for it and anything
+    /// has changed. Blocking, for the moment the window is closing.
+    fn save_state_now(&mut self) {
+        if let (true, Some(path)) = (self.state_dirty, self.writable_state_path()) {
+            state::save_or_say(path, &self.state);
+        }
+        self.state_dirty = false;
+    }
+
+    /// The commands the palette lists, to the matcher.
+    fn sync_commands(&self) {
+        if self.matcher.is_ready() {
+            self.matcher.commands(palette::entries(self.keys.keymap()));
+        }
+    }
+
+    /// The sessions, windows and panes the client holds, to the matcher, when
+    /// they are not the ones it was last given.
+    ///
+    /// Built from the views, whose outlines the backend reads for every
+    /// session, and the info it fetches for every terminal in them one at a
+    /// time. A terminal whose info has not arrived is not listed: until then
+    /// there is nothing to call it.
+    fn sync_targets(&mut self) {
+        if !self.matcher.is_ready() {
+            return;
+        }
+        let targets = self.targets();
+        if self.sent_targets.as_ref() == Some(&targets) {
+            return;
+        }
+        self.matcher.targets(targets.iter().map(palette::Target::entry).collect());
+        self.sent_targets = Some(targets);
+    }
+
+    fn targets(&self) -> Vec<palette::Target> {
+        use palette::{Place, Target};
+        let mut targets = Vec::new();
+        for summary in &self.sessions {
+            let session_id = &summary.session_id;
+            targets.push(Target {
+                place: Place::Session { session_id: session_id.clone() },
+                title: summary.name(),
+                directory: String::new(),
+                program: String::new(),
+            });
+            let Some(view) = self.views.get(session_id) else { continue };
+            for window in &view.windows {
+                targets.push(Target {
+                    place: Place::Window {
+                        session_id: session_id.clone(),
+                        window_id: window.window_id.clone(),
+                    },
+                    title: sidebar::window_name(window, &self.info),
+                    directory: String::new(),
+                    program: String::new(),
+                });
+                let terminals = window
+                    .layers
+                    .iter()
+                    .flat_map(|layer| &layer.blocks)
+                    .filter(|block| block.is_terminal());
+                for block in terminals {
+                    let Some(info) = self.info.get(&block.block_id) else { continue };
+                    // What the program is, then what it says it is doing.
+                    let program = info
+                        .running()
+                        .or(info.foreground.as_ref())
+                        .or(info.child.as_ref())
+                        .map(|process| process.label().to_owned())
+                        .unwrap_or_default();
+                    let title = if !info.title.is_empty() {
+                        info.title.clone()
+                    } else if !program.is_empty() {
+                        program.clone()
+                    } else {
+                        "Terminal".to_owned()
+                    };
+                    targets.push(Target {
+                        place: Place::Pane {
+                            session_id: session_id.clone(),
+                            window_id: window.window_id.clone(),
+                            block_id: block.block_id.clone(),
+                        },
+                        title,
+                        directory: info.path(),
+                        program,
+                    });
+                }
+            }
+        }
+        targets
+    }
+
+    /// Return in the palette: runs the highlighted row.
+    ///
+    /// If what is typed has not been answered yet, the list on screen is the
+    /// list for the text before it, and running its highlighted row would run
+    /// something the person did not choose. So the press waits for the
+    /// answer and runs the row that is highlighted in that.
+    fn submit_palette(&mut self) -> Task<Message> {
+        if !matches!(self.panel, Some(Panel::Palette { .. })) {
+            return Task::none();
+        }
+        if !self.matcher.is_current() {
+            self.submit_pending = true;
+            return Task::none();
+        }
+        let chosen = self.matcher.rows().get(self.palette_selected()).map(|row| row.entry.id.clone());
+        match chosen {
+            Some(id) => self.run_palette_entry(&id),
+            None => Task::none(),
+        }
     }
 
     /// Keeps the highlighted row in view.
@@ -1521,6 +1820,7 @@ impl App {
                     _ => {
                         self.panel =
                             Some(Panel::Palette { query: String::new(), selected: 0 });
+                        self.matcher.open(self.state.recency());
                         // A search field nobody can type in is no search at
                         // all, so it takes the keyboard as it opens.
                         iced::widget::operation::focus(PALETTE_FIELD)
@@ -1530,6 +1830,9 @@ impl App {
             Action::Settings => self.panel = Some(Panel::Settings { probe: None }),
             Action::ToggleSidebar => {
                 self.sidebar_open = !self.sidebar_open;
+                // Remembered per client, as the design system asks.
+                self.state.sidebar_collapsed = !self.sidebar_open;
+                self.state_dirty = true;
                 self.rail_hover = None;
                 self.fly_hover = None;
                 // The pane area is a different width now.
@@ -2245,12 +2548,8 @@ impl App {
                     // and a sync before it does would post it again. It clears
                     // when the view says the pane has focus.
                     Some((_, notices::Do::GoToPane(block_id))) => {
-                        if let Some((session_id, window_id)) = self.locate(&block_id) {
-                            if session_id != self.current_session {
-                                self.send(Command::SelectSession(session_id));
-                            }
-                            self.send(Command::FocusWindow(window_id));
-                            self.send(Command::FocusBlock(block_id));
+                        if let Some(place) = self.pane_place(&block_id) {
+                            self.go_to(&place);
                         }
                     }
                     None => {}
@@ -2425,43 +2724,34 @@ impl App {
         }
     }
 
-    /// The command palette: what has been typed, and the actions it matches.
+    /// The command palette: what has been typed, and what it matches.
     fn palette_card(&self, query: &str, selected: usize) -> Element<'_, Message> {
         let tokens = components::tokens();
-        let matches = self.palette_matches();
-        let chosen = matches.get(selected).map(|entry| entry.name.clone());
+        let matches = self.matcher.rows();
+        // The highlighted row of an answer to the text that is typed. Until
+        // that answer is in, Return waits for it instead (see
+        // `submit_palette`), so the field submits nothing.
+        let chosen =
+            matches.get(selected).filter(|_| self.matcher.is_current()).map(|row| row.entry.id.clone());
 
-        let mut field = components::bare_input("Run an action\u{2026}", query)
+        let mut field = components::bare_input("Search actions, sessions and panes\u{2026}", query)
             .on_input(Message::PaletteTyped)
             .id(PALETTE_FIELD);
-        if let Some(name) = chosen {
-            field = field.on_submit(Message::PaletteRan(name));
+        if let Some(id) = chosen {
+            field = field.on_submit(Message::PaletteRan(id));
         }
 
         let mut rows = column![];
-        if matches.is_empty() {
+        // Only once the answer is in: an empty list before it would flash
+        // "nothing matches" at every keystroke.
+        if matches.is_empty() && self.matcher.is_current() {
             rows = rows.push(
-                iced::widget::container(components::muted("no action matches"))
+                iced::widget::container(components::muted("nothing matches"))
                     .padding(iced::Padding::from([theme::space::S2, theme::space::S3])),
             );
         }
-        for (index, entry) in matches.iter().enumerate() {
-            rows = rows.push(
-                components::ListRow {
-                    kind: components::Rows::Palette,
-                    title: palette::highlight(&entry.title, query),
-                    label: entry.label(),
-                    detail: String::new(),
-                    // The key that runs it, which is the other half of what a
-                    // palette is for: it teaches the shortcut while you use
-                    // the list.
-                    keys: entry.chips.first().cloned().unwrap_or_default(),
-                    selected: index == selected,
-                    on_press: Message::PaletteRan(entry.name.clone()),
-                    _lifetime: std::marker::PhantomData,
-                }
-                .view(),
-            );
+        for (index, row) in matches.iter().enumerate() {
+            rows = rows.push(self.palette_row(row, index == selected));
         }
 
         components::dialog(
@@ -2475,6 +2765,83 @@ impl App {
             // person, not panels they opened to look at.
             tokens.accent_shadow,
         )
+    }
+
+    /// One row of the palette, from what the matcher found and what the
+    /// client knows of the thing now.
+    ///
+    /// The place a session, window or pane is in, and the status it shows,
+    /// are read from the views here rather than frozen into the corpus: a
+    /// window is renamed, a program starts working, and a row that said
+    /// otherwise would be wrong until the next time the corpus was rebuilt.
+    fn palette_row(&self, found: &matcher::Row, selected: bool) -> Element<'_, Message> {
+        use components::RowKind;
+        use palette::{Field, Place};
+        let entry = &found.entry;
+        let mut row = components::ListRow::new(
+            components::Rows::Palette {
+                kind: match entry.kind {
+                    palette::Kind::Command => RowKind::Command,
+                    palette::Kind::Session => RowKind::Session,
+                    palette::Kind::Window => RowKind::Window,
+                    palette::Kind::Pane => RowKind::Pane,
+                },
+            },
+            entry.title.clone(),
+            Message::PaletteRan(entry.id.clone()),
+        );
+        row.emphasis = ranges_of(&found.marks(Field::Title));
+        row.selected = selected;
+        match &entry.run {
+            Run::Here(_) | Run::There(_) => {
+                row.label = entry.label();
+                // The key that runs it, which is the other half of what a
+                // palette is for: it teaches the shortcut while you use the
+                // list.
+                row.keys = entry.chips.first().cloned().unwrap_or_default();
+            }
+            Run::Focus(Place::Session { session_id }) => {
+                row.label = components::place_session(
+                    &self.host,
+                    self.client_labels.len().max(usize::from(self.connected)),
+                );
+                if let Some(view) = self.views.get(session_id) {
+                    row.status = sidebar::session_state(view, &self.info).unwrap_or(State::Idle);
+                }
+            }
+            Run::Focus(Place::Window { session_id, window_id }) => {
+                row.label = components::place_window(&self.session_name(session_id));
+                if let Some(window) = self.views.get(session_id).and_then(|view| view.window(window_id)) {
+                    row.status = sidebar::window_state(window, &self.info).unwrap_or(State::Idle);
+                }
+            }
+            Run::Focus(Place::Pane { session_id, window_id, block_id }) => {
+                let window = self
+                    .views
+                    .get(session_id)
+                    .and_then(|view| view.window(window_id))
+                    .map(|window| sidebar::window_name(window, &self.info))
+                    .unwrap_or_default();
+                row.label = components::place_pane(&self.session_name(session_id), &window);
+                row.sub = entry.directory.clone();
+                row.sub_emphasis = ranges_of(&found.marks(Field::Directory));
+                row.status = self
+                    .info
+                    .get(block_id)
+                    .and_then(|info| panes::rolled_up(info))
+                    .map_or(State::Idle, |(state, _)| state);
+            }
+        }
+        row.view()
+    }
+
+    /// What a session is called, for the place a row lives in.
+    fn session_name(&self, session_id: &str) -> String {
+        self.sessions
+            .iter()
+            .find(|session| session.session_id == session_id)
+            .map(SessionSummary::name)
+            .unwrap_or_else(|| session_id.to_owned())
     }
 
     /// The settings panel: what this client is attached to, and what every key
@@ -2724,16 +3091,18 @@ impl App {
                 );
             }
             for (index, item) in visible.iter().enumerate() {
+                let (title, emphasis) = emphasis_of(&palette::highlight(item.label(), &open.typed));
                 rows = rows.push(
                     components::ListRow {
-                        kind: components::Rows::Pick { marked: open.picked.contains(&item.id) },
-                        title: palette::highlight(item.label(), &open.typed),
+                        emphasis,
                         label: item.subtitle.clone(),
                         detail: item.detail.clone(),
-                        keys: Vec::new(),
                         selected: index == open.cursor,
-                        on_press: Message::PromptPicked(item.id.clone()),
-                        _lifetime: std::marker::PhantomData,
+                        ..components::ListRow::new(
+                            components::Rows::Pick { marked: open.picked.contains(&item.id) },
+                            title,
+                            Message::PromptPicked(item.id.clone()),
+                        )
                     }
                     .view(),
                 );
@@ -2814,7 +3183,22 @@ impl App {
             Subscription::none()
         };
 
-        Subscription::batch([backend, events, tick])
+        // The palette's matcher, on a thread of its own.
+        let matching = Subscription::run(matcher::stream).map(Message::Matcher);
+
+        // A close request is the last chance to write what has changed.
+        let closing = iced::window::close_requests().map(|_| Message::CloseRequested);
+
+        // State that has changed is written on a slow clock, so that a crash
+        // loses little and a burst of changes is one write. The clock only
+        // runs while there is something to write.
+        let saving = if self.state_dirty && self.writable_state_path().is_some() {
+            iced::time::every(std::time::Duration::from_secs(30)).map(|_| Message::SaveState)
+        } else {
+            Subscription::none()
+        };
+
+        Subscription::batch([backend, events, tick, matching, closing, saving])
     }
 
     fn send(&self, command: Command) {
@@ -2980,6 +3364,39 @@ fn rename_card(typed: &str) -> Element<'_, Message> {
         ],
         tokens.panel_shadow,
     )
+}
+
+/// The runs of consecutive indices in `marks`, as the half-open character
+/// ranges `components::ListRow` takes. `marks` is ascending, as
+/// `matcher::Row::marks` gives it.
+fn ranges_of(marks: &[usize]) -> Vec<std::ops::Range<usize>> {
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for &at in marks {
+        match ranges.last_mut() {
+            Some(last) if last.end == at => last.end += 1,
+            _ => ranges.push(at..at + 1),
+        }
+    }
+    ranges
+}
+
+/// A highlighted title as the plain text and the character ranges that
+/// matched, which is the shape `components::ListRow` takes. The prompt's pick
+/// list is the one place left that knows how `palette::highlight` reports a
+/// match; the palette's own rows are marked from the matcher's hits.
+fn emphasis_of(pieces: &[palette::Piece]) -> (String, Vec<std::ops::Range<usize>>) {
+    let mut plain = String::new();
+    let mut ranges = Vec::new();
+    let mut at = 0;
+    for piece in pieces {
+        let length = piece.text.chars().count();
+        if piece.matched {
+            ranges.push(at..at + length);
+        }
+        plain.push_str(&piece.text);
+        at += length;
+    }
+    (plain, ranges)
 }
 
 /// A panel, floating near the top of the window as the palette does.
@@ -3339,5 +3756,361 @@ mod tests {
         app.panel = Some(Panel::Settings { probe: None });
         toggle(&mut app);
         assert!(app.panel.is_none() && app.tray_open);
+    }
+
+    // -----------------------------------------------------------------------
+    // The palette, with its matcher driven by hand
+    // -----------------------------------------------------------------------
+
+    /// An app with a matcher that answers only when told to, so a test can
+    /// say what happens between a question and its answer, and a channel that
+    /// keeps the commands the app sends.
+    struct Rig {
+        app: App,
+        jobs: std::sync::mpsc::Receiver<matcher::Job>,
+        worker: matcher::Worker,
+        commands: mpsc::UnboundedReceiver<Command>,
+    }
+
+    impl Rig {
+        fn new() -> Self {
+            let mut app = App::new("unix:///none".to_owned());
+            let (command_tx, commands) = mpsc::unbounded_channel();
+            app.commands = Some(command_tx);
+            let (jobs_tx, jobs) = std::sync::mpsc::channel();
+            let _ = app.update(Message::Matcher(matcher::Event::Ready { jobs: jobs_tx }));
+            Rig { app, jobs, worker: matcher::Worker::default(), commands }
+        }
+
+        /// Two sessions, `main` shown and `servers` read in the background.
+        /// `b1` is in `main`'s window `w1`; `b2` is in `servers`' window `w2`;
+        /// `b3` has no info yet.
+        fn with_sessions() -> Self {
+            let mut rig = Self::new();
+            let view = |session: &str, label: &str, window: &str, blocks: &[&str]| -> SessionView {
+                let blocks: Vec<_> = blocks
+                    .iter()
+                    .map(|id| serde_json::json!({"block_id": id, "creator_name": "com.superlogical.terminal"}))
+                    .collect();
+                serde_json::from_value(serde_json::json!({
+                    "session_id": session, "label": label, "revision": 1,
+                    "active_window_id": window,
+                    "windows": [{"window_id": window, "label": "editing", "focused_block_id": blocks[0]["block_id"],
+                        "layers": [{"layer_id": "l", "kind": "tiled",
+                                    "bounds": [0.0, 0.0, 1.0, 1.0], "blocks": blocks}]}],
+                }))
+                .unwrap()
+            };
+            rig.send(Message::Backend(backend::Event::Sessions {
+                sessions: vec![
+                    SessionSummary { session_id: "s1".to_owned(), label: "main".to_owned() },
+                    SessionSummary { session_id: "s2".to_owned(), label: "servers".to_owned() },
+                ],
+                current: "s1".to_owned(),
+            }));
+            rig.send(Message::Backend(backend::Event::View(Arc::new(view("s1", "main", "w1", &["b1", "b3"])))));
+            rig.send(Message::Backend(backend::Event::Outline(Arc::new(view("s2", "servers", "w2", &["b2"])))));
+            for (block, title, pwd) in [("b1", "cargo test", "file://h/home/dan/chicxulub"), ("b2", "", "/srv/www")] {
+                let info = BlockInfo { title: title.to_owned(), pwd: pwd.to_owned(), ..BlockInfo::default() };
+                rig.send(Message::Backend(backend::Event::Info { block_id: block.to_owned(), info: Arc::new(info) }));
+            }
+            rig.deliver();
+            rig
+        }
+
+        fn send(&mut self, message: Message) {
+            let _ = self.app.update(message);
+        }
+
+        /// The worker reads what it was sent and the app reads its answer.
+        fn deliver(&mut self) {
+            loop {
+                while let Ok(job) = self.jobs.try_recv() {
+                    self.worker.apply(job);
+                }
+                let Some(results) = self.worker.answer() else { break };
+                let _ = self.app.update(Message::Matcher(matcher::Event::Matched(results)));
+            }
+        }
+
+        fn open(&mut self) {
+            self.send(Message::Perform(Action::TogglePalette));
+            self.deliver();
+        }
+
+        fn type_in(&mut self, text: &str) {
+            self.send(Message::PaletteTyped(text.to_owned()));
+        }
+
+        fn enter(&mut self) {
+            self.send(Message::KeyPressed {
+                physical: Physical::Code(iced::keyboard::key::Code::Enter),
+                key: Key::Named(Named::Enter),
+                modifiers: Modifiers::empty(),
+                text: None,
+                repeat: false,
+            });
+        }
+
+        fn ids(&self) -> Vec<String> {
+            self.app.matcher.rows().iter().map(|row| row.entry.id.clone()).collect()
+        }
+
+        fn sent(&mut self) -> Vec<Command> {
+            let mut sent = Vec::new();
+            while let Ok(command) = self.commands.try_recv() {
+                sent.push(command);
+            }
+            sent
+        }
+    }
+
+    #[test]
+    fn the_corpus_holds_every_session_window_and_named_pane_beside_the_commands() {
+        let mut rig = Rig::with_sessions();
+        rig.open();
+        let ids = rig.ids();
+        for wanted in ["session/s1", "session/s2", "window/s1/w1", "window/s2/w2", "pane/b1", "pane/b2"] {
+            assert!(ids.iter().any(|id| id == wanted), "{wanted} is not in {ids:?}");
+        }
+        assert!(ids.iter().any(|id| id == "pane.close"), "and the commands");
+        // A terminal nothing is known about has nothing to be called yet.
+        assert!(!ids.iter().any(|id| id == "pane/b3"));
+        // Its info arriving puts it in, with no other event.
+        let info = BlockInfo { title: "htop".to_owned(), ..BlockInfo::default() };
+        rig.send(Message::Backend(backend::Event::Info { block_id: "b3".to_owned(), info: Arc::new(info) }));
+        rig.deliver();
+        assert!(rig.ids().iter().any(|id| id == "pane/b3"), "the palette fills in as info is read");
+    }
+
+    #[test]
+    fn a_pane_is_found_by_its_directory_and_its_row_knows_its_title_and_place() {
+        let mut rig = Rig::with_sessions();
+        rig.open();
+        rig.type_in("chicxulub");
+        rig.deliver();
+        let rows = rig.app.matcher.rows();
+        assert_eq!(rows[0].entry.id, "pane/b1");
+        assert_eq!(rows[0].entry.title, "cargo test");
+        assert_eq!(rows[0].entry.directory, "/home/dan/chicxulub");
+        assert_eq!(rows[0].marks(palette::Field::Directory).len(), 9);
+        // With no title set, a pane is called by its program, and here none is
+        // known, so by what it is.
+        rig.type_in("www");
+        rig.deliver();
+        assert_eq!(rig.app.matcher.rows()[0].entry.title, "Terminal");
+    }
+
+    #[test]
+    fn enter_on_a_pane_in_another_session_selects_it_then_its_window_then_it() {
+        let mut rig = Rig::with_sessions();
+        rig.open();
+        rig.type_in("www");
+        rig.deliver();
+        rig.enter();
+        assert_eq!(
+            rig.sent(),
+            vec![
+                Command::SelectSession("s2".to_owned()),
+                Command::FocusWindow("w2".to_owned()),
+                Command::FocusBlock("b2".to_owned()),
+            ]
+        );
+        assert!(rig.app.panel.is_none(), "and the palette closes");
+    }
+
+    #[test]
+    fn going_to_a_place_in_the_session_already_shown_does_not_select_it_again() {
+        let mut rig = Rig::with_sessions();
+        rig.app.go_to(&palette::Place::Pane {
+            session_id: "s1".to_owned(),
+            window_id: "w1".to_owned(),
+            block_id: "b1".to_owned(),
+        });
+        assert_eq!(
+            rig.sent(),
+            vec![Command::FocusWindow("w1".to_owned()), Command::FocusBlock("b1".to_owned())]
+        );
+        rig.app.go_to(&palette::Place::Session { session_id: "s2".to_owned() });
+        rig.app.go_to(&palette::Place::Window { session_id: "s2".to_owned(), window_id: "w2".to_owned() });
+        assert_eq!(
+            rig.sent(),
+            vec![
+                Command::SelectSession("s2".to_owned()),
+                Command::SelectSession("s2".to_owned()),
+                Command::FocusWindow("w2".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_notice_goes_to_its_pane_by_the_same_path() {
+        let mut rig = Rig::with_sessions();
+        let place = rig.app.pane_place("b2").expect("b2 is in a view");
+        rig.app.go_to(&place);
+        assert_eq!(
+            rig.sent(),
+            vec![
+                Command::SelectSession("s2".to_owned()),
+                Command::FocusWindow("w2".to_owned()),
+                Command::FocusBlock("b2".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_answer_to_a_question_since_overtaken_is_never_shown() {
+        let mut rig = Rig::with_sessions();
+        rig.open();
+        rig.type_in("a");
+        rig.type_in("ab");
+        // Answers the way a slow worker could land them: the newer first, then
+        // the older one on top of it.
+        let late = matcher::Results { generation: rig.app.matcher.generation() - 1, rows: Vec::new() };
+        rig.deliver();
+        let shown = rig.ids();
+        assert!(!shown.is_empty());
+        let _ = rig.app.update(Message::Matcher(matcher::Event::Matched(late)));
+        assert_eq!(rig.ids(), shown, "the older answer must not replace the newer");
+    }
+
+    #[test]
+    fn return_before_the_answer_runs_the_answers_first_row_not_the_old_lists() {
+        let mut rig = Rig::with_sessions();
+        rig.open();
+        rig.type_in("close pane");
+        // No answer yet: the list on screen is the empty query's.
+        rig.enter();
+        assert!(rig.sent().is_empty(), "nothing is run from a list the person has typed past");
+        assert!(rig.app.panel.is_some());
+        rig.deliver();
+        assert_eq!(rig.sent(), vec![Command::Act(Action::ClosePane)]);
+        assert!(rig.app.panel.is_none());
+    }
+
+    #[test]
+    fn closing_the_palette_tells_the_matcher_however_it_closed() {
+        let mut rig = Rig::with_sessions();
+        rig.open();
+        assert!(rig.app.matcher.is_open());
+        rig.send(Message::PanelClosed);
+        assert!(!rig.app.matcher.is_open());
+        assert!(rig.app.matcher.rows().is_empty(), "so the next time starts from nothing");
+        // And a corpus change while it is closed is not answered.
+        rig.send(Message::Backend(backend::Event::Info {
+            block_id: "b1".to_owned(),
+            info: Arc::new(BlockInfo { title: "vim".to_owned(), ..BlockInfo::default() }),
+        }));
+        rig.deliver();
+        assert!(rig.app.matcher.rows().is_empty());
+    }
+
+    #[test]
+    fn what_was_run_and_where_focus_went_is_what_the_palette_opens_on() {
+        let mut rig = Rig::with_sessions();
+        rig.open();
+        rig.type_in("close pane");
+        rig.deliver();
+        rig.enter();
+        assert_eq!(rig.app.state.recent_actions, vec!["pane.close"]);
+        assert!(rig.app.state_dirty);
+        // The shown session's focused pane is a recent pane too.
+        assert!(rig.app.state.recent_panes.contains(&"b1".to_owned()));
+
+        rig.open();
+        let ids = rig.ids();
+        // Both lists take turns, newest first, so the two are at the top.
+        let top: std::collections::HashSet<&str> = ids[..2].iter().map(String::as_str).collect();
+        assert_eq!(top, ["pane.close", "pane/b1"].into());
+    }
+
+    #[test]
+    fn recent_panes_that_are_gone_are_dropped_once_every_session_is_read() {
+        let mut rig = Rig::new();
+        rig.app.state.recent_panes = vec!["b2".to_owned(), "gone".to_owned(), "b1".to_owned()];
+        let view = |session: &str, block: &str| -> Arc<SessionView> {
+            Arc::new(
+                serde_json::from_value(serde_json::json!({
+                    "session_id": session, "label": session, "revision": 1, "active_window_id": "w",
+                    "windows": [{"window_id": "w", "layers": [{"layer_id": "l", "kind": "tiled",
+                        "bounds": [0.0, 0.0, 1.0, 1.0],
+                        "blocks": [{"block_id": block, "creator_name": "com.superlogical.terminal"}]}]}],
+                }))
+                .unwrap(),
+            )
+        };
+        rig.send(Message::Backend(backend::Event::Sessions {
+            sessions: vec![
+                SessionSummary { session_id: "s1".to_owned(), label: String::new() },
+                SessionSummary { session_id: "s2".to_owned(), label: String::new() },
+            ],
+            current: "s1".to_owned(),
+        }));
+        rig.send(Message::Backend(backend::Event::View(view("s1", "b1"))));
+        assert_eq!(
+            rig.app.state.recent_panes,
+            vec!["b2", "gone", "b1"],
+            "s2 has not been read, so b2 may be in it and nothing is dropped yet"
+        );
+        rig.send(Message::Backend(backend::Event::Outline(view("s2", "b2"))));
+        assert_eq!(rig.app.state.recent_panes, vec!["b2", "b1"], "silently, now that every session is known");
+    }
+
+    #[test]
+    fn the_sidebar_and_recents_are_written_when_the_window_closes_and_read_back() {
+        let dir = std::env::temp_dir().join(format!("chicxulub-ui-{}-closing", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("chicxulub").join("state.json");
+
+        let mut app = App::new("unix:///none".to_owned()).with_state(Some(path.clone()), state::State::default());
+        assert!(app.sidebar_open);
+        let _ = app.update(Message::Perform(Action::ToggleSidebar));
+        app.remember_action("pane.zoom");
+        assert!(!path.exists(), "not written on every change");
+        let _ = app.update(Message::CloseRequested);
+        assert!(path.exists(), "written when the window is closed");
+
+        let remembered = state::load(&path);
+        assert!(remembered.sidebar_collapsed);
+        assert_eq!(remembered.recent_actions, vec!["pane.zoom"]);
+        let restarted = App::new("unix:///none".to_owned()).with_state(Some(path), remembered);
+        assert!(!restarted.sidebar_open, "the sidebar comes back as it was left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_app_told_not_to_persist_writes_nothing_and_makes_no_directory() {
+        let dir = std::env::temp_dir().join(format!("chicxulub-ui-{}-no-persist", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("chicxulub").join("state.json");
+
+        let mut app = App::new("unix:///none".to_owned())
+            .with_state(Some(path.clone()), state::State::default())
+            .with_state_persistence(false);
+        let _ = app.update(Message::Perform(Action::ToggleSidebar));
+        app.remember_action("pane.zoom");
+        assert!(app.state_dirty, "the change is noticed, as in any run");
+        assert_eq!(app.writable_state_path(), None, "so there is no clock to write it on either");
+        let _ = app.update(Message::CloseRequested);
+        assert!(!dir.exists(), "closing writes nothing and creates no directory");
+        let _ = app.update(Message::SaveState);
+        assert!(!dir.exists(), "nor does the timer");
+
+        // And the same app, allowed to, does write: the test above is not
+        // passing for want of a path.
+        let mut app = app.with_state_persistence(true);
+        app.remember_action("pane.close");
+        let _ = app.update(Message::CloseRequested);
+        assert!(path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_app_with_no_state_path_never_writes() {
+        let mut app = App::new("unix:///none".to_owned());
+        let _ = app.update(Message::Perform(Action::ToggleSidebar));
+        assert!(app.state_dirty);
+        let _ = app.update(Message::CloseRequested);
+        assert!(!app.state_dirty, "and does not keep asking to");
     }
 }

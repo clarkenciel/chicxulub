@@ -56,15 +56,28 @@ const SCALE: f32 = 2.0;
 /// sends, so what gets drawn is what the real client would draw.
 pub struct Scene {
     app: App,
+    /// The palette's matcher, driven by hand. The real one is a thread that
+    /// answers a moment after it is asked; a test wants the answer by the
+    /// time `send_message` returns, so it runs the very same [`Worker`] inline
+    /// instead, after every message.
+    ///
+    /// [`Worker`]: chicxulub::matcher::Worker
+    jobs: std::sync::mpsc::Receiver<chicxulub::matcher::Job>,
+    worker: chicxulub::matcher::Worker,
 }
 
 impl Scene {
     pub fn new() -> Self {
         // No backend ever connects, so nothing listens for the commands the UI
         // sends; the endpoint is only ever handed to the subscription.
-        Self {
+        let (jobs_tx, jobs) = std::sync::mpsc::channel();
+        let mut scene = Self {
             app: App::new("unix:///nonexistent/snapshot.sock".to_owned()),
-        }
+            jobs,
+            worker: chicxulub::matcher::Worker::default(),
+        };
+        scene.send_message(Message::Matcher(chicxulub::matcher::Event::Ready { jobs: jobs_tx }));
+        scene
     }
 
     /// Turn on the development overlays (`--debug-overlays`).
@@ -144,6 +157,19 @@ impl Scene {
 
     pub fn send_message(&mut self, message: Message) {
         let _ = self.app.update(message);
+        self.match_now();
+    }
+
+    /// Gives the matcher every job the UI has queued, and the UI every answer,
+    /// until neither has anything more to say.
+    fn match_now(&mut self) {
+        loop {
+            while let Ok(job) = self.jobs.try_recv() {
+                self.worker.apply(job);
+            }
+            let Some(results) = self.worker.answer() else { break };
+            let _ = self.app.update(Message::Matcher(chicxulub::matcher::Event::Matched(results)));
+        }
     }
 
     pub fn app(&self) -> &App {

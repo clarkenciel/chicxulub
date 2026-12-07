@@ -6,7 +6,6 @@
 //! CSS says, the substitute is described next to it.
 
 use crate::icons;
-use crate::palette::Piece;
 use crate::theme::{
     self, BODY, HardShadow, KBD, POP_LABEL, PANE_TITLE, SMALL, TextStyle, Theme as Tokens, metrics,
     space,
@@ -491,21 +490,147 @@ pub fn bare_input<'a, M: Clone + 'a>(placeholder: &str, value: &str) -> iced::wi
 // List rows
 // ---------------------------------------------------------------------------
 
-/// Which list a row belongs to.
+/// The width of the palette's kind column.
+pub const KIND_COLUMN: f32 = 52.0;
+
+/// What a palette row is, which is the word in its kind column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowKind {
+    Command,
+    Session,
+    Window,
+    Pane,
+}
+
+impl RowKind {
+    /// The tag as the design system spells it.
+    pub fn tag(self) -> &'static str {
+        match self {
+            RowKind::Command => "cmd",
+            RowKind::Session => "session",
+            RowKind::Window => "window",
+            RowKind::Pane => "pane",
+        }
+    }
+}
+
+/// Which list a row belongs to. Both select the same way (no box, a bold
+/// title, the pointer arrow in a fixed slot) because the design system says
+/// the palette selects as a prompt does; they differ only in what else a row
+/// carries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Rows {
-    /// The command palette: the selected row is boxed and ringed.
-    Palette,
-    /// A prompt's choices: the selected row has no box, goes bold and gets the
-    /// pointer arrow. `marked` is a choice already made in a `multiple` pick.
+    /// The command palette: a kind column, and on the right the status icon,
+    /// the key chips and where the thing lives, in that order.
+    Palette { kind: RowKind },
+    /// A prompt's choices. `marked` is a choice already made in a `multiple`
+    /// pick.
     Pick { marked: bool },
+}
+
+/// `Session › window`, where a pane lives.
+pub fn place_pane(session: &str, window: &str) -> String {
+    format!("{session} \u{203a} {window}")
+}
+
+/// `in Session`, where a window lives.
+pub fn place_window(session: &str) -> String {
+    format!("in {session}")
+}
+
+/// A session's host and how many clients are attached, spelled as the
+/// sidebar's host block spells them.
+pub fn place_session(host: &str, clients: usize) -> String {
+    let noun = if clients == 1 { "client" } else { "clients" };
+    format!("{host} \u{b7} {clients} {noun}")
+}
+
+/// Cuts `title` into runs that are all emphasised or all not. `emphasis` is a
+/// list of half-open ranges of *character* indices (not bytes), in any order
+/// and allowed to overlap; anything past the end of the title is ignored.
+pub fn split_emphasis(title: &str, emphasis: &[std::ops::Range<usize>]) -> Vec<(String, bool)> {
+    let count = title.chars().count();
+    let mut marked = vec![false; count];
+    for range in emphasis {
+        let end = range.end.min(count);
+        if range.start < end {
+            marked[range.start..end].iter_mut().for_each(|mark| *mark = true);
+        }
+    }
+    let mut runs: Vec<(String, bool)> = Vec::new();
+    for (c, matched) in title.chars().zip(marked) {
+        match runs.last_mut() {
+            Some(last) if last.1 == matched => last.0.push(c),
+            _ => runs.push((c.to_string(), matched)),
+        }
+    }
+    runs
+}
+
+/// `text` as spans in one step of the type scale and one colour, with the
+/// characters in `emphasis` at weight 700 and underlined, and everything at
+/// 700 when `all_bold` is set. Matched letters keep the colour of the text
+/// around them and get no background.
+// TODO: CSS offsets the underline by 2px; iced's span has an underline and no
+// offset, so it sits where the font puts it.
+fn emphasised<'a>(
+    text: &str,
+    emphasis: &[std::ops::Range<usize>],
+    scale: TextStyle,
+    color: Color,
+    all_bold: bool,
+) -> Vec<iced::widget::text::Span<'a, (), Font>> {
+    let bold = Font { weight: iced::font::Weight::Bold, ..scale.font };
+    split_emphasis(text, emphasis)
+        .into_iter()
+        .map(|(run, matched)| {
+            span(run)
+                .font(if matched || all_bold { bold } else { scale.font })
+                .size(scale.size)
+                .line_height(Pixels(scale.line_height))
+                .color(color)
+                .underline(matched)
+        })
+        .collect()
+}
+
+/// `spans` laid end to end, each as a text of its own.
+///
+/// One `rich_text` holding all of them would draw a word in one weight. For
+/// plain ASCII, cosmic-text shapes a whole word with the attributes of its
+/// *first* character (its fast path in `ShapeWord::build` never looks at the
+/// rest), so in `chicxulub` with `chicx` matched the unmatched `ulub` came out
+/// bold: the underline, which is drawn per span, stopped at the match and the
+/// weight did not. Spans in separate widgets cannot share a word. The cost is
+/// kerning across the one boundary, which is not worth a wrong weight.
+fn emphasised_line<'a, M: 'a>(
+    spans: Vec<iced::widget::text::Span<'a, (), Font>>,
+) -> Element<'a, M> {
+    let mut line = row![].align_y(Alignment::Center);
+    for run in spans {
+        line = line.push(rich_text([run]).wrapping(text::Wrapping::None).width(Length::Shrink));
+    }
+    line.into()
 }
 
 /// One row of a list.
 pub struct ListRow<'a, M> {
     pub kind: Rows,
-    pub title: Vec<Piece>,
-    /// The category (and source) in the palette, the subtitle in a pick.
+    pub title: String,
+    /// The letters of `title` the search matched, drawn bold and underlined,
+    /// as half-open ranges of character indices.
+    pub emphasis: Vec<std::ops::Range<usize>>,
+    /// A pane's working directory, in `muted` after the title.
+    pub sub: String,
+    /// The letters of `sub` the search matched, as `emphasis` is for the
+    /// title. They are bold and underlined but stay `muted`, so a pane found
+    /// by its directory says why without the directory outranking the title.
+    pub sub_emphasis: Vec<std::ops::Range<usize>>,
+    /// The program's status, drawn on the right of a palette row. `Idle`
+    /// draws nothing.
+    pub status: crate::blockinfo::State,
+    /// Where it lives, in a palette row (see `place_pane` and its siblings);
+    /// the subtitle in a pick.
     pub label: String,
     /// A pick's detail, after the label.
     pub detail: String,
@@ -517,93 +642,110 @@ pub struct ListRow<'a, M> {
 }
 
 impl<'a, M: Clone + 'a> ListRow<'a, M> {
+    /// A row with a title and nothing else, for the caller to fill in.
+    pub fn new(kind: Rows, title: impl Into<String>, on_press: M) -> Self {
+        ListRow {
+            kind,
+            title: title.into(),
+            emphasis: Vec::new(),
+            sub: String::new(),
+            sub_emphasis: Vec::new(),
+            status: crate::blockinfo::State::Idle,
+            label: String::new(),
+            detail: String::new(),
+            keys: Vec::new(),
+            selected: false,
+            on_press,
+            _lifetime: std::marker::PhantomData,
+        }
+    }
+
     pub fn view(self) -> Element<'a, M> {
         let tokens = tokens();
         let selected = self.selected;
-        let pick = matches!(self.kind, Rows::Pick { .. });
 
-        let bold = Font { weight: iced::font::Weight::Bold, ..BODY.font };
-        let plain: String = self.title.iter().map(|piece| piece.text.as_str()).collect();
-        let spans: Vec<iced::widget::text::Span<'a, (), Font>> = self
-            .title
-            .into_iter()
-            .map(|piece| {
-                // Matched letters are weight 700 and underlined, in the same
-                // colour with no background. A chosen pick row is all 700.
-                // TODO: CSS offsets the underline by 2px; iced's span has an
-                // underline and no offset, so it sits where the font puts it.
-                let heavy = piece.matched || (pick && selected);
-                span(piece.text)
-                    .font(if heavy { bold } else { BODY.font })
-                    .size(BODY.size)
-                    .line_height(Pixels(BODY.line_height))
-                    .color(rgb(tokens.fg))
-                    .underline(piece.matched)
-            })
-            .collect();
+        let title_spans = emphasised(&self.title, &self.emphasis, BODY, rgb(tokens.fg), selected);
+        let mut title_line = row![Element::from(Labelled {
+            inner: emphasised_line(title_spans),
+            label: self.title.clone(),
+        })]
+        .spacing(space::S2)
+        .align_y(Alignment::Center);
+        if !self.sub.is_empty() {
+            // The directory stays `muted` and small whether or not it is
+            // matched, and the selected row does not embolden it: only the
+            // letters the search found are weight 700 and underlined.
+            let sub_spans = emphasised(&self.sub, &self.sub_emphasis, SMALL, rgb(tokens.muted), false);
+            title_line = title_line.push(Element::from(Labelled {
+                inner: emphasised_line(sub_spans),
+                label: self.sub.clone(),
+            }));
+        }
         // TODO: iced's text has no ellipsis, so a title too long for its row
         // is cut by the clip rather than ending in "…".
-        let title = container(Element::from(Labelled {
-            inner: rich_text(spans).wrapping(text::Wrapping::None).width(Length::Shrink).into(),
-            label: plain,
-        }))
-        .width(Length::Fill)
-        .clip(true);
+        let title = container(title_line).width(Length::Fill).clip(true);
 
         let mut line = row![]
             .spacing(space::S2)
             .align_y(Alignment::Center)
             .height(Length::Fill);
-        if pick {
-            // A fixed slot, empty on the other rows, so nothing shifts.
-            let slot: Element<'a, M> = if selected {
-                icons::pointer(&tokens)
-            } else {
-                Space::new().into()
-            };
-            line = line.push(container(slot).width(Length::Fixed(POINTER_SLOT)));
-        }
-        line = line.push(title);
-        if !self.label.is_empty() {
-            line = line.push(muted(self.label));
-        }
-        if !self.detail.is_empty() {
-            line = line.push(muted(self.detail));
-        }
-        if let Rows::Pick { marked: true } = self.kind {
-            line = line.push(styled("\u{2713}", SMALL, rgb(tokens.accent)));
-        }
-        if !self.keys.is_empty() {
-            line = line.push(kbd_keys(&self.keys));
+        // A fixed slot, empty on the other rows, so nothing shifts.
+        let slot: Element<'a, M> = if selected {
+            icons::pointer(&tokens)
+        } else {
+            Space::new().into()
+        };
+        line = line.push(container(slot).width(Length::Fixed(POINTER_SLOT)));
+        match self.kind {
+            Rows::Palette { kind } => {
+                line = line.push(container(muted(kind.tag())).width(Length::Fixed(KIND_COLUMN)));
+                line = line.push(title);
+                if let Some(badge) = icons::status_badge(self.status, &tokens) {
+                    line = line.push(badge);
+                }
+                if !self.keys.is_empty() {
+                    line = line.push(kbd_keys(&self.keys));
+                }
+                if !self.label.is_empty() {
+                    line = line.push(muted(self.label));
+                }
+            }
+            Rows::Pick { marked } => {
+                line = line.push(title);
+                if !self.label.is_empty() {
+                    line = line.push(muted(self.label));
+                }
+                if !self.detail.is_empty() {
+                    line = line.push(muted(self.detail));
+                }
+                if marked {
+                    line = line.push(styled("\u{2713}", SMALL, rgb(tokens.accent)));
+                }
+                if !self.keys.is_empty() {
+                    line = line.push(kbd_keys(&self.keys));
+                }
+            }
         }
 
-        // A pick's rows start 8 in, the arrow's slot taking the rest.
-        let padding = if pick {
-            Padding { left: space::S2, right: space::S3, ..Padding::ZERO }
-        } else {
-            Padding::from([0.0, space::S3])
-        };
-        let boxed = selected && !pick;
         iced::widget::button(line)
             .width(Length::Fill)
             .height(Length::Fixed(ROW_HEIGHT))
-            .padding(padding)
+            // 8 in on the left, where the arrow's slot starts, and 12 on the
+            // right.
+            .padding(Padding { left: space::S2, right: space::S3, ..Padding::ZERO })
             .on_press(self.on_press)
             .style(move |_, _| iced::widget::button::Style {
-                // `raised` and a 1px inset `fg` ring. A border is drawn inside
-                // the box, which is what an inset ring is.
-                background: boxed.then(|| Background::Color(rgb(tokens.raised))),
+                // No box and no ring: the selection is the bold title and the
+                // arrow, so the row paints nothing of its own.
+                background: None,
                 text_color: rgb(tokens.fg),
-                border: Border {
-                    color: rgb(tokens.fg),
-                    width: if boxed { 1.0 } else { 0.0 },
-                    radius: metrics::RADIUS_POP.into(),
-                },
+                border: Border { radius: metrics::RADIUS_POP.into(), ..Border::default() },
                 ..iced::widget::button::Style::default()
             })
             .into()
     }
 }
+
 
 /// A list's padding: 4 all round.
 pub fn list<'a, M: 'a>(rows: iced::widget::Column<'a, M>) -> Element<'a, M> {
@@ -759,4 +901,37 @@ pub fn scroll<'a, M: 'a>(content: impl Into<Element<'a, M>>) -> iced::widget::Sc
 /// no attribute for. A control drawn as a glyph is found, and clicked, by it.
 pub fn named<'a, M: 'a>(inner: impl Into<Element<'a, M>>, label: impl Into<String>) -> Element<'a, M> {
     Element::new(Labelled { inner: inner.into(), label: label.into() })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn emphasis_is_cut_by_character_not_byte() {
+        let runs = split_emphasis("h\u{e9}llo w", &[1..3, 2..4, 20..30]);
+        assert_eq!(
+            runs,
+            vec![("h".to_owned(), false), ("\u{e9}ll".to_owned(), true), ("o w".to_owned(), false)]
+        );
+        assert_eq!(split_emphasis("abc", &[]), vec![("abc".to_owned(), false)]);
+        assert!(split_emphasis("", &[0..3, 1..2]).is_empty());
+    }
+
+    #[test]
+    fn where_a_row_lives_is_spelled_as_the_design_system_spells_it() {
+        assert_eq!(place_pane("Agents", "tests"), "Agents \u{203a} tests");
+        assert_eq!(place_window("Agents"), "in Agents");
+        assert_eq!(place_session("rex.local", 1), "rex.local \u{b7} 1 client");
+        assert_eq!(place_session("rex.local", 3), "rex.local \u{b7} 3 clients");
+    }
+
+    #[test]
+    fn every_kind_has_its_tag() {
+        let tags: Vec<_> = [RowKind::Command, RowKind::Session, RowKind::Window, RowKind::Pane]
+            .into_iter()
+            .map(RowKind::tag)
+            .collect();
+        assert_eq!(tags, ["cmd", "session", "window", "pane"]);
+    }
 }

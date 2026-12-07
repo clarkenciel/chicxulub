@@ -2241,6 +2241,75 @@ fn live_scene() -> Scene {
         .info("block:w", reporting("blocked", serde_json::json!({"kind": "question"})))
 }
 
+/// [`live_scene`] with the database pane named and placed, as a shell
+/// reports itself.
+fn named_scene() -> snapshot::Wired {
+    let mut info = reporting("working", serde_json::json!({}));
+    info.title = "psql prod".to_owned();
+    info.pwd = "file://h/srv/db".to_owned();
+    let mut wired = snapshot::Wired::new(live_scene().info("block:d", info));
+    wired.scene.send_message(Message::Perform(chicxulub::actions::Action::TogglePalette));
+    wired
+}
+
+/// The palette lists the things themselves beside the commands, each with its
+/// kind tag and where it lives: the reason the palette exists.
+#[test]
+fn the_palette_lists_sessions_windows_and_panes_with_their_tags_and_places() {
+    let mut wired = named_scene();
+
+    wired.scene.send_message(Message::PaletteTyped("servers".to_owned()));
+    let (_, _, session) = wired.scene.act("palette-session", |ui| {
+        (ui.find("Servers").is_ok(), ui.find("session").is_ok())
+    });
+    assert_eq!(session, (true, true), "a session, tagged, found by its name");
+
+    wired.scene.send_message(Message::PaletteTyped("database".to_owned()));
+    let (_, _, window) = wired.scene.act("palette-window", |ui| {
+        (ui.find("database").is_ok(), ui.find("window").is_ok(), ui.find("in Servers").is_ok())
+    });
+    assert_eq!(window, (true, true, true), "a window, tagged, and the session it is in");
+
+    wired.scene.send_message(Message::PaletteTyped("psql".to_owned()));
+    let (render, _, pane) = wired.scene.act("palette-pane", |ui| {
+        (
+            ui.find("psql prod").is_ok(),
+            ui.find("pane").is_ok(),
+            ui.find("/srv/db").is_ok(),
+            ui.find("Servers \u{203a} database").is_ok(),
+        )
+    });
+    assert_eq!(pane, (true, true, true, true), "a pane: title, tag, directory, and Session › window");
+    // It is working, and its row says so with the status icon.
+    let t = tokens();
+    let row = Rectangle { x: DIALOG_LEFT_OF_LIST, y: 40.0 + 44.0 + 4.0, width: 560.0, height: 36.0 };
+    assert!(render.contains(row, t.status_working), "the pane's row shows what it is doing{}", render.sketch());
+}
+
+/// Where the palette card's left edge is: centred, 560 wide.
+const DIALOG_LEFT_OF_LIST: f32 = (1024.0 - 560.0) / 2.0;
+
+/// Return on a row that is a pane in another session goes there: the session,
+/// then its window, then the pane, which is what a notice's click does too.
+#[test]
+fn returning_on_a_pane_in_another_session_goes_to_it() {
+    use chicxulub::backend::Command;
+    use iced::keyboard::Modifiers;
+    use iced::keyboard::key::{Code, Named};
+
+    let mut wired = named_scene();
+    wired.scene.send_message(Message::PaletteTyped("psql".to_owned()));
+    wired.press_named(Code::Enter, Named::Enter, Modifiers::empty());
+    assert_eq!(
+        wired.drain(),
+        vec![
+            Command::SelectSession(SERVERS.to_owned()),
+            Command::FocusWindow("window:db".to_owned()),
+            Command::FocusBlock("block:d".to_owned()),
+        ]
+    );
+}
+
 /// A session that is not shown lists its windows, and its row says what its
 /// most urgent pane is doing: the point of the sidebar.
 #[test]
@@ -2452,19 +2521,284 @@ mod components {
     }
 
     #[test]
-    fn a_selected_palette_row_is_raised_with_a_fg_ring_and_the_others_are_not() {
+    fn a_selected_palette_row_has_no_box_and_no_ring_only_the_arrow_in_its_slot() {
         let wired = palette_open("");
-        let render = wired.render("palette-row-ring");
+        let render = wired.render("palette-row-arrow");
         let left = DIALOG_LEFT + 4.0;
-        // The first row: the ring on its edge, `raised` just inside it.
-        assert_eq!(render.at(p(left + 0.25, FIRST_ROW + 16.0)), T.fg, "the ring, left");
-        assert_eq!(render.at(p(300.0, FIRST_ROW + 0.25)), T.fg, "the ring, top");
-        assert_eq!(render.at(p(left + 4.0, FIRST_ROW + 6.0)), T.raised, "raised inside");
-        // The second row has neither, and no coloured stripe on its side.
-        let second = FIRST_ROW + 32.0;
-        assert_eq!(render.at(p(left + 0.25, second + 16.0)), T.bg);
-        assert_eq!(render.at(p(left + 4.0, second + 6.0)), T.bg);
-        assert_eq!(render.at(p(300.0, second + 0.25)), T.bg);
+        // Neither the first, selected row nor the second has a ring, a box or
+        // a coloured stripe on its side.
+        for top in [FIRST_ROW, FIRST_ROW + 32.0] {
+            assert_eq!(render.at(p(left + 0.25, top + 16.0)), T.bg, "no ring, left");
+            assert_eq!(render.at(p(300.0, top + 0.25)), T.bg, "no ring, top");
+            assert_eq!(render.at(p(left + 4.0, top + 6.0)), T.bg, "no box inside");
+        }
+        // The arrow sits in the 15px slot 8 in from the row's edge: on the
+        // selected row, and only there.
+        let slot = |top: f32| area(left + 8.0, top, 15.0, 32.0);
+        assert!(render.contains(slot(FIRST_ROW), T.accent), "the arrow\n{}", render.sketch());
+        assert!(!render.contains(slot(FIRST_ROW + 32.0), T.accent), "the slot is empty on the next row");
+    }
+
+    /// One palette row on its own, 560 wide, with its top left at (20, 20).
+    fn lone_row(name: &str, row: components::ListRow<'_, ()>) -> snapshot::Render {
+        let widget = iced::widget::container(row.view()).width(iced::Length::Fixed(560.0)).into();
+        snapshot::render_widget(name, T.bg, 20.0, widget)
+    }
+
+    fn palette_row(kind: components::RowKind, title: &str) -> components::ListRow<'static, ()> {
+        components::ListRow::new(components::Rows::Palette { kind }, title, ())
+    }
+
+    /// The x of every point along a lone row where a key chip's fill shows. A
+    /// line near the chip's top is used, which is above its letters, so only
+    /// the fill (`raised`) is ever there.
+    fn chip_xs(render: &snapshot::Render) -> Vec<f32> {
+        (0..1120)
+            .map(|step| 20.0 + step as f32 * 0.5)
+            .filter(|x| render.at(p(*x, 29.0)) == T.raised)
+            .collect()
+    }
+
+    /// Whether `render` has the muted colour anywhere in `bounds`.
+    fn has_muted(render: &snapshot::Render, bounds: Rectangle) -> bool {
+        longest_run(render, bounds, T.muted) > 0.0
+    }
+
+    #[test]
+    fn every_kind_of_palette_row_draws_its_tag_in_a_52px_column_and_the_title_after_it() {
+        use components::RowKind;
+        // Row left is 20; the slot starts 8 in and is 15 wide, then 8 of gap.
+        let column = area(20.0 + 8.0 + 15.0 + 8.0, 20.0, 52.0, 32.0);
+        for kind in [RowKind::Command, RowKind::Session, RowKind::Window, RowKind::Pane] {
+            let render = lone_row(&format!("kind-{}", kind.tag()), palette_row(kind, "Title"));
+            assert!(has_muted(&render, column), "{} is tagged in the column\n{}", kind.tag(), render.sketch());
+            // The title starts after the column and its 8px gap, whatever the
+            // word before it.
+            assert!(
+                !render.contains(area(20.0 + 8.0 + 15.0 + 8.0 + 52.0, 20.0, 7.0, 32.0), T.fg),
+                "{}: nothing of the title inside the gap",
+                kind.tag()
+            );
+            assert!(
+                render.contains(area(20.0 + 8.0 + 15.0 + 8.0 + 52.0 + 8.0, 20.0, 40.0, 32.0), T.fg),
+                "{}: the title follows",
+                kind.tag()
+            );
+        }
+    }
+
+    #[test]
+    fn a_pane_row_adds_its_directory_and_the_right_hand_side_runs_status_chips_then_place() {
+        use components::RowKind;
+        let right = 20.0 + 560.0;
+        let mut pane = palette_row(RowKind::Pane, "cargo test");
+        pane.sub = "~/src/rex".to_owned();
+        pane.status = chicxulub::blockinfo::State::Working;
+        pane.keys = vec!["ctrl+b".to_owned(), "c".to_owned()];
+        pane.label = components::place_pane("Agents", "tests");
+        let render = lone_row("pane-row", pane);
+        // The directory is muted text after the title, well left of the right
+        // hand side.
+        assert!(has_muted(&render, area(20.0 + 91.0 + 70.0, 20.0, 80.0, 32.0)), "the directory\n{}", render.sketch());
+        // The place is the last thing on the row: muted pixels right of the
+        // chips, which are drawn on `raised`.
+        let chips = chip_xs(&render);
+        let chips_right = *chips.last().expect("the chips");
+        assert!(
+            has_muted(&render, area(chips_right + 1.0, 20.0, right - chips_right - 1.0, 32.0)),
+            "the place comes after the chips\n{}",
+            render.sketch()
+        );
+        let first_chip = chips[0];
+        assert!(
+            render.contains(area(first_chip - 22.0, 20.0, 20.0, 32.0), T.status_working),
+            "the status icon is just before the chips\n{}",
+            render.sketch()
+        );
+    }
+
+    /// How many pixels of `bounds` are near `rgb`: more ink where the weight
+    /// is heavier, whatever the shape.
+    fn ink(render: &snapshot::Render, bounds: Rectangle, rgb: Rgb) -> usize {
+        let mut count = 0;
+        let mut y = bounds.y;
+        while y < bounds.y + bounds.height {
+            let mut x = bounds.x;
+            while x < bounds.x + bounds.width {
+                if snapshot::near(render.at(p(x, y)), rgb, 40) {
+                    count += 1;
+                }
+                x += 0.5;
+            }
+            y += 0.5;
+        }
+        count
+    }
+
+    /// A pane row titled `cargo` whose directory is `/home/dan/dev`, with the
+    /// given letters of each marked.
+    fn matched_pane(
+        name: &str,
+        title: std::ops::Range<usize>,
+        sub: Vec<std::ops::Range<usize>>,
+    ) -> snapshot::Render {
+        let mut pane = palette_row(components::RowKind::Pane, "cargo");
+        pane.emphasis = vec![title];
+        pane.sub = "/home/dan/dev".to_owned();
+        pane.sub_emphasis = sub;
+        lone_row(name, pane)
+    }
+
+    // The title starts at 20 + 8 + 15 + 8 + 52 + 8 = 111 and `cargo` is about
+    // 40 wide, so the directory starts near 159 and its first four letters,
+    // `/hom`, are inside 160..190; the title's own letters are inside
+    // 111..150.
+    const SUB_FIRST: (f32, f32) = (160.0, 28.0);
+    const SUB_LATER: (f32, f32) = (215.0, 40.0);
+    const TITLE_AT: (f32, f32) = (111.0, 38.0);
+
+    fn sub_area(at: (f32, f32)) -> Rectangle {
+        area(at.0, 24.0, at.1, 24.0)
+    }
+
+    #[test]
+    fn a_pane_found_by_its_directory_draws_the_matched_run_bold_underlined_and_muted() {
+        let render = matched_pane("sub-match", 0..0, vec![0..4]);
+        let plain = matched_pane("sub-plain", 0..0, vec![]);
+        assert!(
+            longest_run(&render, sub_area(SUB_FIRST), T.muted) >= 20.0,
+            "the matched run is underlined in muted\n{}",
+            render.sketch()
+        );
+        assert!(longest_run(&render, sub_area(SUB_LATER), T.muted) < 10.0, "the rest is not");
+        assert!(longest_run(&plain, sub_area(SUB_FIRST), T.muted) < 10.0, "nothing without a match");
+        // It is muted, not promoted: no `fg` anywhere in the directory.
+        assert!(!render.contains(sub_area(SUB_FIRST), T.fg), "the run keeps its colour");
+        assert!(!render.contains(sub_area(SUB_LATER), T.fg));
+        // The title is not emphasised.
+        assert!(longest_run(&render, area(TITLE_AT.0, 20.0, TITLE_AT.1, 24.0), T.fg) < 12.0, "title is plain");
+        // Heavier than the same letters at 400: more ink above the underline.
+        let above = |render: &snapshot::Render| ink(render, area(SUB_FIRST.0, 22.0, SUB_FIRST.1, 12.0), T.muted);
+        assert!(above(&render) > above(&plain), "the matched run is bold");
+    }
+
+    /// A row whose title and directory are both `cargo`, with the given
+    /// letters of one of them marked. Two letters of five leave a plain tail,
+    /// which is the thing a whole-word bold would get wrong.
+    fn cargo_row(name: &str, in_title: bool, marked: std::ops::Range<usize>) -> snapshot::Render {
+        let mut pane = palette_row(components::RowKind::Pane, "cargo");
+        pane.sub = "cargo".to_owned();
+        if in_title {
+            pane.emphasis = vec![marked];
+        } else {
+            pane.sub_emphasis = vec![marked];
+        }
+        lone_row(name, pane)
+    }
+
+    #[test]
+    fn the_letters_after_a_matched_run_are_not_bold_in_the_title_or_the_directory() {
+        // Ink above the underline over the whole word: bold letters carry more
+        // of it than regular ones. If a word took the weight of its first
+        // letter, marking two letters of five would weigh as much as marking
+        // all five; it must weigh clearly less, but more than marking none.
+        for (field, in_title, region) in [
+            // The regions stop above the underline, which a shorter run
+            // draws shorter and which would otherwise muddy the weights.
+            ("title", true, area(111.0, 24.0, 45.0, 14.0)),
+            ("directory", false, area(158.0, 26.0, 35.0, 11.0)),
+        ] {
+            let colour = if in_title { T.fg } else { T.muted };
+            let none = ink(&cargo_row(&format!("tail-{field}-none"), in_title, 0..0), region, colour);
+            let some = ink(&cargo_row(&format!("tail-{field}-some"), in_title, 0..2), region, colour);
+            let all = ink(&cargo_row(&format!("tail-{field}-all"), in_title, 0..5), region, colour);
+            assert!(all > none, "{field}: bold weighs more than regular ({all} vs {none})");
+            assert!(some > none, "{field}: the matched letters are bold ({some} vs {none})");
+            assert!(
+                ((some - none) as f32) < (all - none) as f32 * 0.7,
+                "{field}: the tail stays regular, so two bold letters weigh well under five (none {none}, two {some}, five {all})"
+            );
+        }
+    }
+
+    #[test]
+    fn a_pane_found_by_its_title_is_unchanged_and_the_directory_stays_plain() {
+        let render = matched_pane("sub-title", 0..5, vec![]);
+        assert!(longest_run(&render, area(TITLE_AT.0, 20.0, TITLE_AT.1, 24.0), T.fg) >= 28.0, "title underlined");
+        assert!(longest_run(&render, sub_area(SUB_FIRST), T.muted) < 10.0);
+        assert!(longest_run(&render, sub_area(SUB_LATER), T.muted) < 10.0);
+    }
+
+    #[test]
+    fn a_pane_matched_in_both_shows_both() {
+        let render = matched_pane("sub-both", 0..5, vec![0..4]);
+        assert!(longest_run(&render, area(TITLE_AT.0, 20.0, TITLE_AT.1, 24.0), T.fg) >= 28.0, "title");
+        assert!(longest_run(&render, sub_area(SUB_FIRST), T.muted) >= 20.0, "directory");
+    }
+
+    #[test]
+    fn a_pick_row_has_no_directory_and_draws_none() {
+        let mut pick = components::ListRow::new(components::Rows::Pick { marked: false }, "cargo", ());
+        pick.emphasis = vec![0..5];
+        let render = lone_row("sub-pick", pick);
+        assert!(!has_muted(&render, area(160.0, 20.0, 300.0, 32.0)), "nothing muted after the title\n{}", render.sketch());
+    }
+
+    #[test]
+    fn directory_ranges_out_of_range_or_overlapping_behave_like_the_titles() {
+        let clean = matched_pane("sub-clean", 0..0, vec![2..6]);
+        let messy = matched_pane("sub-messy", 0..0, vec![4..6, 2..5, 3..4, 40..90, 13..99]);
+        let whole = area(20.0, 20.0, 560.0, 32.0);
+        assert_eq!(ink(&clean, whole, T.muted), ink(&messy, whole, T.muted), "overlaps merge");
+        // Past the end of the directory marks nothing and does not panic.
+        let past = matched_pane("sub-past", 0..0, vec![50..60]);
+        let plain = matched_pane("sub-nothing", 0..0, vec![]);
+        assert_eq!(ink(&past, whole, T.muted), ink(&plain, whole, T.muted));
+        assert_ne!(ink(&clean, whole, T.muted), ink(&plain, whole, T.muted), "and a real range does show");
+    }
+
+    #[test]
+    fn session_and_window_rows_say_where_they_live_without_chips() {
+        use components::RowKind;
+        let mut window = palette_row(RowKind::Window, "cargo");
+        window.label = components::place_window("Agents");
+        let render = lone_row("window-row", window);
+        assert!(chip_xs(&render).is_empty(), "a window has no key chips");
+        assert!(has_muted(&render, area(20.0 + 400.0, 20.0, 160.0, 32.0)), "in Agents\n{}", render.sketch());
+
+        let mut session = palette_row(RowKind::Session, "Agents");
+        session.label = components::place_session("rex.local", 2);
+        let render = lone_row("session-row", session);
+        assert!(has_muted(&render, area(20.0 + 380.0, 20.0, 180.0, 32.0)), "host and clients\n{}", render.sketch());
+    }
+
+    #[test]
+    fn a_selected_row_goes_bold_and_nothing_moves() {
+        use components::RowKind;
+        let plain = lone_row("row-rest", palette_row(RowKind::Command, "Split"));
+        let mut chosen = palette_row(RowKind::Command, "Split");
+        chosen.selected = true;
+        let chosen = lone_row("row-chosen", chosen);
+        let ink = |render: &snapshot::Render| {
+            let mut count = 0;
+            let mut x = 20.0 + 91.0;
+            while x < 20.0 + 160.0 {
+                let mut y = 20.0;
+                while y < 52.0 {
+                    if snapshot::near(render.at(p(x, y)), T.fg, 40) {
+                        count += 1;
+                    }
+                    y += 0.5;
+                }
+                x += 0.5;
+            }
+            count
+        };
+        assert!(ink(&chosen) > ink(&plain), "bold has more ink: {} vs {}", ink(&chosen), ink(&plain));
+        assert!(!plain.contains(area(28.0, 20.0, 15.0, 32.0), T.accent), "no arrow at rest");
+        assert!(chosen.contains(area(28.0, 20.0, 15.0, 32.0), T.accent), "an arrow when chosen");
+        // The kind column does not move.
+        assert!(has_muted(&chosen, area(51.0, 20.0, 52.0, 32.0)));
     }
 
     #[test]
@@ -2472,7 +2806,9 @@ mod components {
         // "close" matches the first word of "Close Pane" and not the second.
         let wired = palette_open("close");
         let render = wired.render("match-underline");
-        let text_left = DIALOG_LEFT + 4.0 + 12.0;
+        // 4 of list padding, then the slot's 8 and 15, the kind column's 52,
+        // and 8 of gap before each.
+        let text_left = DIALOG_LEFT + 4.0 + 8.0 + 15.0 + 8.0 + 52.0 + 8.0;
         let underline = |from: f32, to: f32| {
             longest_run(&render, area(text_left + from, FIRST_ROW + 4.0, to - from, 24.0), T.fg)
         };

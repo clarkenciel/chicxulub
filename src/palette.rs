@@ -17,6 +17,8 @@
 use crate::actions::{self, Action};
 use crate::keymap::Keymap;
 use serde_json::Value;
+use std::borrow::Borrow;
+use std::collections::HashMap;
 
 /// What running an entry does.
 #[derive(Debug, Clone, PartialEq)]
@@ -25,14 +27,166 @@ pub enum Run {
     Here(Action),
     /// An action of the server's, performed with `client.action`.
     There(String),
+    /// Show this session, window or pane and give it the focus. Only the
+    /// entries for the things themselves carry it, and they cannot be built
+    /// without it: the constructors take the place and make the entry from it.
+    Focus(Place),
+}
+
+/// Where a session, window or pane is, in the terms the server focuses by.
+///
+/// A window is named with its session and a pane with both, because that is
+/// everything it takes to bring one to the screen from another session. The
+/// place also makes the entry's id, so an id is stable and a session's can
+/// never be mistaken for a block's.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum Place {
+    Session { session_id: String },
+    Window { session_id: String, window_id: String },
+    Pane { session_id: String, window_id: String, block_id: String },
+}
+
+impl Place {
+    pub fn kind(&self) -> Kind {
+        match self {
+            Place::Session { .. } => Kind::Session,
+            Place::Window { .. } => Kind::Window,
+            Place::Pane { .. } => Kind::Pane,
+        }
+    }
+
+    /// What recency is keyed by. Each kind has its own prefix, and a command's
+    /// id is a dotted action name, which has no slash, so no two kinds can
+    /// produce the same id.
+    pub fn id(&self) -> String {
+        match self {
+            Place::Session { session_id } => format!("session/{session_id}"),
+            Place::Window { session_id, window_id } => format!("window/{session_id}/{window_id}"),
+            Place::Pane { block_id, .. } => pane_id(block_id),
+        }
+    }
+}
+
+/// What the client knows about a session, window or pane, before it is made
+/// into an entry. Cheap to build and to compare, which is the point of it:
+/// the client builds these on every event that might change the corpus, and
+/// only a different list is worth the work of making entries from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Target {
+    pub place: Place,
+    /// A session's or a window's name; a pane's title.
+    pub title: String,
+    /// A pane's whole working directory. Empty for the others.
+    pub directory: String,
+    /// A pane's running program. Empty for the others.
+    pub program: String,
+}
+
+impl Target {
+    pub fn entry(&self) -> Entry {
+        match &self.place {
+            Place::Session { session_id } => Entry::session(session_id, &self.title),
+            Place::Window { session_id, window_id } => {
+                Entry::window(session_id, window_id, &self.title)
+            }
+            Place::Pane { session_id, window_id, block_id } => Entry::pane(
+                session_id,
+                window_id,
+                block_id,
+                &self.title,
+                &self.directory,
+                &self.program,
+            ),
+        }
+    }
+}
+
+/// The id of the entry for a pane. A pane is identified by its block alone, so
+/// the history, which only keeps block ids, can name one without knowing where
+/// it lives now.
+pub fn pane_id(block_id: &str) -> String {
+    format!("pane/{block_id}")
+}
+
+/// What an entry is. The order is the order the kinds break a tie in, and the
+/// order of the tags in the reference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Kind {
+    Command,
+    Session,
+    Window,
+    Pane,
+}
+
+/// A thing an entry can be matched on. A hit reports the letters it matched
+/// per field, so a row marks the ones it actually shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Field {
+    /// A command's title, a pane's title, or a session's or window's name.
+    Title,
+    /// A command's dotted action name.
+    Name,
+    Keywords,
+    Category,
+    Directory,
+    Program,
+}
+
+/// One searchable field, prepared once when the entry is built so that a
+/// keystroke never lowercases or classifies the corpus again.
+#[derive(Debug, Clone)]
+struct Searchable {
+    field: Field,
+    /// Percent. How much a match in this field is worth against the title.
+    weight: i32,
+    /// The field lowercased, one char per char of the original so that an index
+    /// into it is an index into the text a row draws.
+    lower: Vec<char>,
+    /// Whether each char starts a word, decided on the original's case, which
+    /// is the only place a camelCase boundary can be seen.
+    starts: Vec<bool>,
+}
+
+impl Searchable {
+    fn new(field: Field, weight: i32, text: &str) -> Self {
+        let chars: Vec<char> = text.chars().collect();
+        let starts = chars
+            .iter()
+            .enumerate()
+            .map(|(at, c)| match at.checked_sub(1).map(|before| chars[before]) {
+                None => true,
+                Some(before) => {
+                    matches!(before, ' ' | '/' | '-' | '_' | '.')
+                        || (before.is_lowercase() && c.is_uppercase())
+                }
+            })
+            .collect();
+        Self { field, weight, lower: chars.iter().map(|c| fold(*c)).collect(), starts }
+    }
+}
+
+/// The lowercase of a char, as a single char so indices stay aligned. A char
+/// whose lowercase is several (rare) keeps its first.
+fn fold(c: char) -> char {
+    c.to_lowercase().next().unwrap_or(c)
 }
 
 /// One line of the palette.
 #[derive(Debug, Clone)]
 pub struct Entry {
-    /// The action's full name, such as `pane.split.right`.
+    pub kind: Kind,
+    /// What recency is keyed by: the action name for a command, and the
+    /// place's own id (see [`Place::id`]) for the rest.
+    pub id: String,
+    /// The action's full name, such as `pane.split.right`. For a session or a
+    /// window this is its name, and for a pane its title.
     pub name: String,
     pub title: String,
+    pub keywords: String,
+    /// A pane's working directory.
+    pub directory: String,
+    /// A pane's running program.
+    pub program: String,
     pub description: String,
     pub category: String,
     /// Every key bound to it, ready to show.
@@ -43,8 +197,10 @@ pub struct Entry {
     /// for every other.
     pub source: String,
     pub run: Run,
-    /// Everything the search matches against, already lowercased.
-    haystack: String,
+    /// What the search matches against, normalised at construction.
+    fields: Vec<Searchable>,
+    /// The title lowercased, for the last tie-break.
+    sort_name: String,
 }
 
 impl Entry {
@@ -57,19 +213,94 @@ impl Entry {
         keys: Vec<String>,
         run: Run,
     ) -> Self {
-        let haystack =
-            format!("{title} {name} {category} {keywords} {description}").to_lowercase();
+        let fields = vec![
+            Searchable::new(Field::Title, 100, &title),
+            Searchable::new(Field::Name, 70, &name),
+            Searchable::new(Field::Keywords, 70, keywords),
+            Searchable::new(Field::Category, 50, &category),
+        ];
         Self {
+            kind: Kind::Command,
+            id: name.clone(),
+            sort_name: title.to_lowercase(),
             name,
             title,
+            keywords: keywords.to_owned(),
+            directory: String::new(),
+            program: String::new(),
             description,
             category,
             keys,
             chips: Vec::new(),
             source: String::new(),
             run,
-            haystack,
+            fields,
         }
+    }
+
+    /// An entry for a thing to go to. Its id, its kind and what Enter does
+    /// all come from the place, so none of them can be left unset.
+    fn target(place: Place, title: String, fields: Vec<Searchable>) -> Self {
+        Self {
+            kind: place.kind(),
+            id: place.id(),
+            sort_name: title.to_lowercase(),
+            name: title.clone(),
+            title,
+            keywords: String::new(),
+            directory: String::new(),
+            program: String::new(),
+            description: String::new(),
+            category: String::new(),
+            keys: Vec::new(),
+            chips: Vec::new(),
+            source: String::new(),
+            run: Run::Focus(place),
+            fields,
+        }
+    }
+
+    pub fn session(session_id: &str, name: &str) -> Self {
+        Self::target(
+            Place::Session { session_id: session_id.to_owned() },
+            name.to_owned(),
+            vec![Searchable::new(Field::Title, 90, name)],
+        )
+    }
+
+    pub fn window(session_id: &str, window_id: &str, name: &str) -> Self {
+        Self::target(
+            Place::Window { session_id: session_id.to_owned(), window_id: window_id.to_owned() },
+            name.to_owned(),
+            vec![Searchable::new(Field::Title, 90, name)],
+        )
+    }
+
+    pub fn pane(
+        session_id: &str,
+        window_id: &str,
+        block_id: &str,
+        title: &str,
+        directory: &str,
+        program: &str,
+    ) -> Self {
+        let place = Place::Pane {
+            session_id: session_id.to_owned(),
+            window_id: window_id.to_owned(),
+            block_id: block_id.to_owned(),
+        };
+        let mut entry = Self::target(
+            place,
+            title.to_owned(),
+            vec![
+                Searchable::new(Field::Title, 100, title),
+                Searchable::new(Field::Program, 85, program),
+                Searchable::new(Field::Directory, 60, directory),
+            ],
+        );
+        entry.directory = directory.to_owned();
+        entry.program = program.to_owned();
+        entry
     }
 
     /// What the row says after the title: the group, and for a configuration
@@ -176,27 +407,244 @@ pub fn category_rank(category: &str) -> u8 {
     }
 }
 
-/// The entries a query matches, best first.
-///
-/// Every word of the query has to appear somewhere in the entry, so typing
-/// more words narrows the list; what the words appear *in* decides the order,
-/// a title beating a name and a name beating a description.
-pub fn search<'a>(all: &'a [Entry], query: &str) -> Vec<&'a Entry> {
-    let query = query.trim().to_lowercase();
-    if query.is_empty() {
-        return all.iter().collect();
-    }
-    let words: Vec<&str> = query.split_whitespace().collect();
+/// Where an entry is in the recents, by the entry's `id`. Position 0 is the
+/// most recent. It is passed in because the client owns the history and this
+/// module stays pure.
+pub type Recency = HashMap<String, usize>;
 
-    let mut found: Vec<(u8, &Entry)> = all
+/// An entry a query matched, with why.
+#[derive(Debug, Clone)]
+pub struct Hit<'a> {
+    pub entry: &'a Entry,
+    /// Where `entry` is in the list that was ranked, so a caller that holds
+    /// its entries behind something cheaper to copy than an `Entry` can find
+    /// that again.
+    pub index: usize,
+    pub score: i32,
+    /// `(field, char index)` for every letter any term matched, sorted.
+    marks: Vec<(Field, usize)>,
+}
+
+impl Hit<'_> {
+    /// The char indices of `field` the query matched, ascending, for
+    /// `pieces`.
+    pub fn marks(&self, field: Field) -> Vec<usize> {
+        self.marks.iter().filter(|(of, _)| *of == field).map(|(_, at)| *at).collect()
+    }
+
+    /// Every letter matched, in every field, for a hit that is carried away
+    /// from the entries it borrows.
+    pub fn all_marks(&self) -> &[(Field, usize)] {
+        &self.marks
+    }
+}
+
+/// The entries a query matches, best first, by score alone. An empty query
+/// matches everything: the recents first in recency order, then the rest as
+/// given.
+///
+/// Every term of the query has to match some field of the entry, so typing
+/// more words narrows the list. An entry's score is the sum, over terms, of
+/// the best field for that term. Summing across fields as well would let a word
+/// that happens to appear in a title, a path and a program beat a better title
+/// match.
+///
+/// Equal scores are broken by recency, then kind, then name, so that the list
+/// does not shuffle between keystrokes on one query.
+pub fn rank<'a, E: Borrow<Entry>>(all: &'a [E], query: &str, recency: &Recency) -> Vec<Hit<'a>> {
+    let terms: Vec<Vec<char>> =
+        query.split_whitespace().map(|term| term.chars().map(fold).collect()).collect();
+    let recent = |entry: &Entry| recency.get(&entry.id).copied();
+
+    if terms.is_empty() {
+        let mut hits: Vec<Hit<'a>> = all
+            .iter()
+            .enumerate()
+            .map(|(index, entry)| Hit { entry: entry.borrow(), index, score: 0, marks: Vec::new() })
+            .collect();
+        // `sort_by_key` is stable, so everything outside the recents stays in
+        // the order it was given.
+        hits.sort_by_key(|hit| recent(hit.entry).unwrap_or(usize::MAX));
+        return hits;
+    }
+
+    let mut scratch = Scratch::default();
+    let mut hits: Vec<Hit<'a>> = all
         .iter()
-        .filter(|entry| words.iter().all(|word| entry.haystack.contains(word)))
-        .map(|entry| (rank(entry, &query, &words), entry))
+        .enumerate()
+        .filter_map(|(index, entry)| score_entry(entry.borrow(), index, &terms, &mut scratch))
         .collect();
-    // Stable, so entries of the same rank keep the order `entries` put them
-    // in: by category, then by title.
-    found.sort_by_key(|(rank, _)| *rank);
-    found.into_iter().map(|(_, entry)| entry).collect()
+    hits.sort_by(|one, two| {
+        two.score
+            .cmp(&one.score)
+            .then_with(|| {
+                recent(one.entry).unwrap_or(usize::MAX).cmp(&recent(two.entry).unwrap_or(usize::MAX))
+            })
+            .then_with(|| one.entry.kind.cmp(&two.entry.kind))
+            .then_with(|| one.entry.sort_name.cmp(&two.entry.sort_name))
+            // A total order, so the same query is always the same list.
+            .then_with(|| one.entry.id.cmp(&two.entry.id))
+    });
+    hits
+}
+
+fn score_entry<'a>(
+    entry: &'a Entry,
+    index: usize,
+    terms: &[Vec<char>],
+    scratch: &mut Scratch,
+) -> Option<Hit<'a>> {
+    let mut total = 0;
+    let mut marks: Vec<(Field, usize)> = Vec::new();
+    for term in terms {
+        let mut best: Option<(i32, Field, Vec<usize>)> = None;
+        for field in &entry.fields {
+            let Some((raw, at)) = scratch.score(term, &field.lower, &field.starts) else {
+                continue;
+            };
+            // A long field can drive a raw score below zero through gaps. Left
+            // alone, a weight below 100% would then *raise* it, so a poor match
+            // is floored first.
+            let weighted = raw.max(1) * field.weight / 100;
+            if best.as_ref().is_none_or(|(held, ..)| weighted > *held) {
+                best = Some((weighted, field.field, at));
+            }
+        }
+        let (score, field, at) = best?;
+        total += score;
+        marks.extend(at.into_iter().map(|at| (field, at)));
+    }
+    marks.sort_by_key(|(field, at)| (*field as u8, *at));
+    marks.dedup();
+    Some(Hit { entry, index, score: total, marks })
+}
+
+// The scoring table. Everything is per matched char, in the units fzf uses.
+const BASE: i32 = 16;
+const WORD_START: i32 = 12;
+const PREFIX: i32 = 16;
+/// Per char already in the run, so the third char of a run earns 3 times as
+/// much as the second, up to `RUN_CAP` chars.
+const RUN: i32 = 8;
+const RUN_CAP: usize = 3;
+const FIRST_GAP: i32 = 3;
+const NEXT_GAP: i32 = 1;
+const LEADING_GAP: i32 = 1;
+
+const NONE: i32 = i32::MIN / 2;
+
+/// Buffers for the dynamic programme, kept between fields so that scoring a
+/// corpus allocates once.
+#[derive(Default)]
+struct Scratch {
+    score: Vec<i32>,
+    /// Where each state came from: `(previous position << 2) | previous run`.
+    from: Vec<u32>,
+}
+
+impl Scratch {
+    /// The best way to lay `query` over `hay` as a subsequence, and the
+    /// indices it uses. `starts` says which positions begin a word.
+    ///
+    /// `M[i][j][r]` is the best score with `query[i]` matched at `hay[j]` and
+    /// `r` chars (capped at `RUN_CAP`) matched consecutively ending there. The
+    /// run is part of the state because its bonus compounds, and it only
+    /// takes the three values the cap allows, so the table is exact.
+    fn score(&mut self, query: &[char], hay: &[char], starts: &[bool]) -> Option<(i32, Vec<usize>)> {
+        let (n, m) = (query.len(), hay.len());
+        if n == 0 || n > m {
+            return None;
+        }
+        // Most fields a term cannot match at all, and checking is far cheaper
+        // than filling the table.
+        let mut rest = query.iter().peekable();
+        for c in hay {
+            if rest.peek() == Some(&c) {
+                rest.next();
+            }
+        }
+        if rest.peek().is_some() {
+            return None;
+        }
+
+        let at = |i: usize, j: usize, r: usize| (i * m + j) * RUN_CAP + (r - 1);
+        self.score.clear();
+        self.score.resize(n * m * RUN_CAP, NONE);
+        self.from.clear();
+        self.from.resize(n * m * RUN_CAP, 0);
+
+        for (i, &wanted) in query.iter().enumerate() {
+            // The best way to have matched `..i` ending at `k`, plus `k`, over
+            // the `k` far enough back to be a gap rather than a run. Skipping
+            // `j - k - 1` chars costs `FIRST_GAP + NEXT_GAP * (j - k - 2)`,
+            // which is linear in `k` and `j`, so a running maximum of
+            // `best + NEXT_GAP * k` is all the gap needs.
+            let mut gap: Option<(i32, usize, usize)> = None;
+            for j in 0..m {
+                if i > 0 && j >= 2 {
+                    let k = j - 2;
+                    for r in 1..=RUN_CAP {
+                        let held = self.score[at(i - 1, k, r)];
+                        let key = held + NEXT_GAP * k as i32;
+                        if held > NONE && gap.is_none_or(|(best, ..)| key > best) {
+                            gap = Some((key, k, r));
+                        }
+                    }
+                }
+                if wanted != hay[j] {
+                    continue;
+                }
+                let here = BASE
+                    + if starts[j] { WORD_START } else { 0 }
+                    + if j == 0 { PREFIX } else { 0 };
+                if i == 0 {
+                    let cell = at(0, j, 1);
+                    self.score[cell] = here - LEADING_GAP * j as i32;
+                    continue;
+                }
+                if let Some((best, k, r)) = gap {
+                    let cell = at(i, j, 1);
+                    let value = best - NEXT_GAP * j as i32 - (FIRST_GAP - 2 * NEXT_GAP) + here;
+                    if value > self.score[cell] {
+                        self.score[cell] = value;
+                        self.from[cell] = ((k << 2) | r) as u32;
+                    }
+                }
+                if j >= 1 {
+                    for r in 1..=RUN_CAP {
+                        let held = self.score[at(i - 1, j - 1, r)];
+                        if held <= NONE {
+                            continue;
+                        }
+                        let cell = at(i, j, (r + 1).min(RUN_CAP));
+                        let value = held + RUN * r as i32 + here;
+                        if value > self.score[cell] {
+                            self.score[cell] = value;
+                            self.from[cell] = (((j - 1) << 2) | r) as u32;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut best: Option<(i32, usize, usize)> = None;
+        for j in 0..m {
+            for r in 1..=RUN_CAP {
+                let held = self.score[at(n - 1, j, r)];
+                if held > NONE && best.is_none_or(|(top, ..)| held > top) {
+                    best = Some((held, j, r));
+                }
+            }
+        }
+        let (score, mut j, mut r) = best?;
+        let mut indices = vec![0; n];
+        for i in (0..n).rev() {
+            indices[i] = j;
+            let back = self.from[at(i, j, r)] as usize;
+            (j, r) = (back >> 2, back & 3);
+        }
+        Some((score, indices))
+    }
 }
 
 /// A run of text that is either what the search matched or is not.
@@ -209,48 +657,36 @@ pub struct Piece {
 /// Splits `text` into the runs a query matched and the runs between them, so
 /// a row can draw the matched letters differently.
 ///
-/// The search is by whole words, so each word is marked where it first
-/// appears in the text. A word that only occurs in an entry's name or
-/// keywords marks nothing here.
+/// This scores `text` as a lone field with the same scorer the search uses,
+/// so what is marked is what a search of that field would have matched. It
+/// exists for rows that have no `Hit` to hand: the palette reads `Hit::marks`,
+/// but a prompt's pick list is filtered by `prompt.rs` with its own matcher,
+/// so its rows still come here to be marked.
 pub fn highlight(text: &str, query: &str) -> Vec<Piece> {
-    let fold = |c: char| c.to_lowercase().next().unwrap_or(c);
-    let chars: Vec<char> = text.chars().collect();
-    let lower: Vec<char> = chars.iter().copied().map(fold).collect();
-    let mut marked = vec![false; chars.len()];
-    for word in query.split_whitespace() {
-        let word: Vec<char> = word.chars().map(fold).collect();
-        if word.is_empty() || word.len() > lower.len() {
-            continue;
-        }
-        if let Some(at) = lower.windows(word.len()).position(|window| window == word.as_slice()) {
-            marked[at..at + word.len()].iter_mut().for_each(|mark| *mark = true);
+    let field = Searchable::new(Field::Title, 100, text);
+    let mut scratch = Scratch::default();
+    let mut marked: Vec<usize> = Vec::new();
+    for term in query.split_whitespace() {
+        let term: Vec<char> = term.chars().map(fold).collect();
+        if let Some((_, at)) = scratch.score(&term, &field.lower, &field.starts) {
+            marked.extend(at);
         }
     }
-    let mut pieces: Vec<Piece> = Vec::new();
-    for (c, matched) in chars.into_iter().zip(marked) {
-        match pieces.last_mut() {
-            Some(last) if last.matched == matched => last.text.push(c),
-            _ => pieces.push(Piece { text: c.to_string(), matched }),
-        }
-    }
-    pieces
+    pieces(text, &marked)
 }
 
-/// How well an entry answers a query. Lower is better.
-fn rank(entry: &Entry, query: &str, words: &[&str]) -> u8 {
-    let title = entry.title.to_lowercase();
-    let name = entry.name.to_lowercase();
-    if title.starts_with(query) {
-        0
-    } else if title.contains(query) {
-        1
-    } else if words.iter().all(|word| title.contains(word)) {
-        2
-    } else if name.contains(query) || words.iter().all(|word| name.contains(word)) {
-        3
-    } else {
-        4
+/// Splits `text` into runs by whether their chars' indices are in `marks`.
+/// The indices are what `Hit::marks` returns, in chars rather than bytes.
+pub fn pieces(text: &str, marks: &[usize]) -> Vec<Piece> {
+    let mut out: Vec<Piece> = Vec::new();
+    for (at, c) in text.chars().enumerate() {
+        let matched = marks.contains(&at);
+        match out.last_mut() {
+            Some(last) if last.matched == matched => last.text.push(c),
+            _ => out.push(Piece { text: c.to_string(), matched }),
+        }
     }
+    out
 }
 
 #[cfg(test)]
@@ -295,6 +731,16 @@ mod tests {
 
     fn named<'a>(entries: &'a [Entry], name: &str) -> Option<&'a Entry> {
         entries.iter().find(|entry| entry.name == name)
+    }
+
+    /// The entries a query matches, best first, with no history.
+    fn search<'a>(all: &'a [Entry], query: &str) -> Vec<&'a Entry> {
+        rank(all, query, &Recency::new()).into_iter().map(|hit| hit.entry).collect()
+    }
+
+    /// A pane, with the places it needs filled in by its block alone.
+    fn pane(block: &str, title: &str, directory: &str, program: &str) -> Entry {
+        Entry::pane("s", "w", block, title, directory, program)
     }
 
     #[test]
@@ -405,6 +851,237 @@ mod tests {
         let split = named(&all, "pane.split.right").unwrap();
         assert_eq!(split.chips, vec![vec!["super+d".to_owned()]]);
         assert_eq!(split.label(), "Pane");
+    }
+
+    fn command(name: &str, title: &str, category: &str, keywords: &str) -> Entry {
+        Entry::new(
+            name.to_owned(),
+            title.to_owned(),
+            String::new(),
+            category.to_owned(),
+            keywords,
+            Vec::new(),
+            Run::There(name.to_owned()),
+        )
+    }
+
+    /// The score of `query` against one field of text, or `None`.
+    fn score(query: &str, text: &str) -> Option<i32> {
+        let field = Searchable::new(Field::Title, 100, text);
+        let query: Vec<char> = query.chars().map(fold).collect();
+        Scratch::default().score(&query, &field.lower, &field.starts).map(|(score, _)| score)
+    }
+
+    fn titles<'a>(hits: &[Hit<'a>]) -> Vec<&'a str> {
+        hits.iter().map(|hit| hit.entry.title.as_str()).collect()
+    }
+
+    fn pane_corpus() -> Vec<Entry> {
+        vec![
+            command("pane.close", "Close Pane", "Pane", ""),
+            command("pane.unclose", "Unclose Pane", "Pane", ""),
+            command("pane.focus", "Focus Pane Down", "Pane", ""),
+            command("pane.zoom", "Zoom Pane", "Pane", ""),
+        ]
+    }
+
+    #[test]
+    fn an_acronym_puts_the_title_it_spells_first() {
+        let all = pane_corpus();
+        let found = rank(&all, "cpn", &Recency::new());
+        assert_eq!(found.first().map(|hit| hit.entry.title.as_str()), Some("Close Pane"));
+        // Matching the initials of words must beat the letters scattered
+        // through a longer title.
+        assert!(score("cpn", "Close Pane").unwrap() > score("cpn", "Unclose Pane").unwrap());
+    }
+
+    #[test]
+    fn a_prefix_beats_the_same_letters_later() {
+        let all = pane_corpus();
+        let found = rank(&all, "close", &Recency::new());
+        assert_eq!(titles(&found), vec!["Close Pane", "Unclose Pane"]);
+    }
+
+    #[test]
+    fn a_run_beats_the_same_letters_scattered() {
+        assert!(score("clos", "Close").unwrap() > score("clos", "Cool Lost Ship").unwrap());
+    }
+
+    #[test]
+    fn two_words_both_have_to_match() {
+        let all = pane_corpus();
+        let found = rank(&all, "close pa", &Recency::new());
+        assert_eq!(titles(&found), vec!["Close Pane", "Unclose Pane"]);
+        assert!(rank(&all, "close zzz", &Recency::new()).is_empty());
+    }
+
+    #[test]
+    fn a_title_beats_a_directory_that_matches_as_well() {
+        let by_title = pane("a", "build", "/home/x", "zsh");
+        let by_directory = pane("b", "zsh", "build", "zsh");
+        let all = [by_directory, by_title];
+        let found = rank(&all, "build", &Recency::new());
+        assert_eq!(found[0].entry.id, "pane/a");
+        assert!(found[0].score > found[1].score);
+        assert_eq!(found[1].marks(Field::Directory), vec![0, 1, 2, 3, 4]);
+        assert!(found[1].marks(Field::Title).is_empty());
+    }
+
+    #[test]
+    fn a_word_in_every_field_does_not_outscore_a_better_title() {
+        // The first pane says `ssh` in its title, directory and program; the
+        // second only in its title but as a prefix. Summing fields would let
+        // the first win.
+        let all = [
+            pane("a", "my ssh", "/ssh", "ssh"),
+            pane("b", "ssh", "/home", "zsh"),
+        ];
+        let found = rank(&all, "ssh", &Recency::new());
+        assert_eq!(found[0].entry.id, "pane/b");
+    }
+
+    #[test]
+    fn a_prefix_never_scores_below_a_mid_word_match() {
+        let query = "abc";
+        let prefix = score(query, "abcxx").unwrap();
+        for text in ["xabcx", "xxabc", "x abc", "xAbc", "x-abc", "xxxxxxabc"] {
+            assert!(prefix >= score(query, text).unwrap(), "{text}");
+        }
+        for (query, text) in [("clos", "Close"), ("pa", "Pane")] {
+            assert!(score(query, text).unwrap() >= score(query, &format!("x{text}")).unwrap());
+        }
+    }
+
+    #[test]
+    fn inserting_a_gap_never_raises_the_score() {
+        // The filler is a plain letter: a `-` would make the next char a word
+        // start, which is a bonus the table is right to give.
+        for (query, text) in [("abc", "abc"), ("clos", "close"), ("cpn", "Close Pane")] {
+            for at in 1..text.chars().count() {
+                let gapped: String = text
+                    .chars()
+                    .enumerate()
+                    .flat_map(|(i, c)| if i == at { vec!['x', c] } else { vec![c] })
+                    .collect();
+                let now = score(query, &gapped).unwrap();
+                assert!(now <= score(query, text).unwrap(), "{gapped}");
+            }
+        }
+        // One big gap costs less than the same skipped chars split in two.
+        assert!(score("abc", "axxxxbc").unwrap() > score("abc", "axxbxxc").unwrap());
+    }
+
+    #[test]
+    fn an_entry_that_fails_any_term_is_never_returned() {
+        let all = pane_corpus();
+        for query in ["close q", "q", "pane zebra", "zoom close"] {
+            let found = rank(&all, query, &Recency::new());
+            assert!(found.is_empty(), "{query}: {:?}", titles(&found));
+        }
+        // Letters out of order are not a match either.
+        assert!(score("nap", "Pane").is_none());
+    }
+
+    #[test]
+    fn case_is_ignored_on_both_sides() {
+        let all = [command("a.b", "SplitPane Right", "Pane", "")];
+        for query in ["SPLIT", "splitpane", "sPr", "SplitPane RIGHT"] {
+            assert_eq!(rank(&all, query, &Recency::new()).len(), 1, "{query}");
+        }
+        // A camelCase boundary counts as a word start.
+        assert!(score("pr", "SplitPane Right").unwrap() > score("pr", "Splitpane right").unwrap());
+    }
+
+    #[test]
+    fn fields_are_lowercased_when_the_entry_is_built() {
+        let entry = pane("p", "Build", "/Home/Dan", "Cargo");
+        assert!(
+            entry.fields.iter().all(|field| field.lower.iter().all(|c| !c.is_uppercase())),
+            "a keystroke must not have to lowercase the corpus"
+        );
+    }
+
+    #[test]
+    fn the_letters_matched_come_back_as_indices() {
+        let all = [command("pane.close", "Close Pane", "Pane", "")];
+        let found = rank(&all, "cpn", &Recency::new());
+        assert_eq!(found[0].marks(Field::Title), vec![0, 6, 8]);
+        let pieces = pieces("Close Pane", &found[0].marks(Field::Title));
+        assert_eq!(pieces.iter().filter(|piece| piece.matched).count(), 3);
+    }
+
+    #[test]
+    fn a_place_makes_the_entry_that_goes_there_and_no_two_kinds_share_an_id() {
+        // The same text as a session, a window and a block must still be
+        // three different keys in the history.
+        let session = Entry::session("x", "Alpha");
+        let window = Entry::window("x", "x", "Alpha");
+        let block = Entry::pane("x", "x", "x", "Alpha", "", "");
+        let ids = [&session.id, &window.id, &block.id];
+        assert_eq!(ids.iter().collect::<std::collections::HashSet<_>>().len(), 3);
+        assert_eq!(block.id, pane_id("x"));
+        // And each says where it goes, and is the kind that place is.
+        for entry in [&session, &window, &block] {
+            let Run::Focus(place) = &entry.run else { panic!("{:?} has nowhere to go", entry.run) };
+            assert_eq!(place.kind(), entry.kind);
+            assert_eq!(place.id(), entry.id);
+        }
+        // A command's name has no slash, so it cannot be any of them.
+        assert!(entries(&resolved()).iter().all(|entry| !entry.id.contains('/')));
+    }
+
+    #[test]
+    fn a_tie_goes_to_recency_then_kind_then_name() {
+        let all = [
+            pane("p-b", "Alpha", "", ""),
+            Entry::session("s", "Alpha"),
+            Entry::window("s", "w", "Alpha"),
+            command("c", "Alpha", "", ""),
+            pane("p-a", "Alpha", "", ""),
+        ];
+        let ids = |recency: &Recency| -> Vec<String> {
+            rank(&all, "alpha", recency).iter().map(|hit| hit.entry.id.clone()).collect()
+        };
+        // Scores are equal except for the session and window's weight, so
+        // compare only inside each weight class.
+        let order = ids(&Recency::new());
+        assert_eq!(order[..3], ["c", "pane/p-a", "pane/p-b"]);
+        assert_eq!(order[3..], ["session/s", "window/s/w"]);
+        // The more recent comes first, ahead of kind.
+        let recency: Recency = [("pane/p-b".to_owned(), 0), ("c".to_owned(), 1)].into();
+        assert_eq!(ids(&recency)[..3], ["pane/p-b", "c", "pane/p-a"]);
+        // And asking again is the same list.
+        assert_eq!(ids(&recency), ids(&recency));
+    }
+
+    #[test]
+    fn an_empty_query_lists_the_recents_first() {
+        let all = [
+            command("a", "Alpha", "", ""),
+            command("b", "Beta", "", ""),
+            command("c", "Gamma", "", ""),
+            command("d", "Delta", "", ""),
+        ];
+        let recency: Recency = [("c".to_owned(), 0), ("b".to_owned(), 1)].into();
+        let ids: Vec<&str> =
+            rank(&all, "  ", &recency).iter().map(|hit| hit.entry.id.as_str()).collect::<Vec<_>>()
+                .into_iter()
+                .collect();
+        assert_eq!(ids, vec!["c", "b", "a", "d"]);
+    }
+
+    #[test]
+    fn the_real_catalogue_ranks_what_a_person_would_expect() {
+        let all = entries(&Keymap::default());
+        let first = |query: &str| {
+            rank(&all, query, &Recency::new()).first().map(|hit| hit.entry.title.clone())
+        };
+        assert_eq!(first("cpn").as_deref(), Some("Close Pane"));
+        assert_eq!(first("set").as_deref(), Some("Settings\u{2026}"));
+        // A prefix of the title outranks the same letters as an initialism
+        // spread over its words.
+        let found = rank(&all, "sp", &Recency::new());
+        assert!(found[0].entry.title.starts_with("Split"));
     }
 
     #[test]
