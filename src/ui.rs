@@ -81,7 +81,7 @@ pub fn run_with(
                 None => scale,
             };
             let scale = match &capture {
-                Some(capture) => Task::batch([scale, capture.clone().task()]),
+                Some(capture) => Task::batch([scale, capture.clone().task(Message::Captured)]),
                 None => scale,
             };
             // Reading it cannot fail: a bad file is one line on stderr and an
@@ -469,6 +469,8 @@ pub enum Message {
     Matcher(matcher::Event),
     /// A coarse timer, running only while there is state to write.
     SaveState,
+    /// A `--screenshot` run has written its picture and is done.
+    Captured,
     /// The window was asked to close, by the compositor or its own frame.
     CloseRequested,
     /// What has been typed into the rename field.
@@ -1181,7 +1183,13 @@ impl App {
                 })
                 .discard();
             }
-            Message::CloseRequested => {
+            // The screenshot is on disk. Leaving goes the same way as closing
+            // the window, because exiting straight from the capture task
+            // would skip the save and a run given `--state` would write
+            // nothing unless it outlived the timer. The save is synchronous
+            // and happens before the exit is returned, so the file is whole
+            // and reflects the app as it stood at the capture.
+            Message::CloseRequested | Message::Captured => {
                 self.save_state_now();
                 return iced::exit();
             }
@@ -4096,6 +4104,35 @@ mod tests {
         let _ = app.update(Message::CloseRequested);
         assert!(path.exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_finished_screenshot_writes_state_at_once_when_it_may_and_nothing_when_it_may_not() {
+        let dir = std::env::temp_dir().join(format!("chicxulub-ui-{}-captured", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("chicxulub").join("state.json");
+        let location = |writable| Some(state::Location { path: path.clone(), writable });
+
+        // No timer message is sent: the capture alone must be enough.
+        let mut app = App::new("unix:///none".to_owned()).with_state(location(true), state::State::default());
+        let _ = app.update(Message::Perform(Action::ToggleSidebar));
+        app.remember_action("pane.zoom");
+        assert!(!path.exists());
+        let _ = app.update(Message::Captured);
+        assert!(path.exists(), "written without waiting for the timer");
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&written).is_ok(), "whole, not half a file");
+        let remembered = state::load(&path);
+        assert!(remembered.sidebar_collapsed);
+        assert_eq!(remembered.recent_actions, vec!["pane.zoom"]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // The default for a screenshot with no --state.
+        let mut app = App::new("unix:///none".to_owned()).with_state(location(false), state::State::default());
+        let _ = app.update(Message::Perform(Action::ToggleSidebar));
+        app.remember_action("pane.zoom");
+        let _ = app.update(Message::Captured);
+        assert!(!dir.exists(), "writes nothing and creates no directory");
     }
 
     #[test]

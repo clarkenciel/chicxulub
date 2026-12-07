@@ -20,10 +20,13 @@ pub struct Capture {
 }
 
 impl Capture {
-    /// Waits, captures the window, writes the PNG, then exits the app.
+    /// Waits, captures the window and writes the PNG.
     ///
-    /// Yields no messages of its own, so it can be batched into any app.
-    pub fn task<M: Send + 'static>(self) -> Task<M> {
+    /// Yields `finished` once the PNG is on disk, and does not exit by
+    /// itself: the app that handles it decides what to flush first. Exiting
+    /// from here would skip the app's own shutdown, and with it any state it
+    /// still owes the disk.
+    pub fn task<M: Clone + Send + 'static>(self, finished: M) -> Task<M> {
         let Capture { path, after, .. } = self;
         Task::future(tokio::time::sleep(after))
             .then(|()| iced::window::latest())
@@ -33,7 +36,7 @@ impl Capture {
                 match write_png(&path, &shot.rgba, w, h) {
                     Ok(()) => {
                         eprintln!("chicxulub: wrote {} ({w}x{h})", path.display());
-                        iced::exit()
+                        Task::done(finished.clone())
                     }
                     Err(error) => {
                         eprintln!("chicxulub: screenshot to {} failed: {error}", path.display());
