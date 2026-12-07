@@ -3548,8 +3548,33 @@ fn window_settings(system_chrome: bool) -> iced::window::Settings {
         decorations: system_chrome,
         transparent: !system_chrome,
         blur: !system_chrome,
+        icon: window_icon(),
+        // The compositor matches the window to chicxulub.desktop by this id
+        // (Wayland app_id, or the X11 WM class), which is what puts the icon
+        // in the task switcher and attributes notifications.
+        platform_specific: iced::window::settings::PlatformSpecific {
+            application_id: "chicxulub".to_string(),
+            ..Default::default()
+        },
         ..Default::default()
     }
+}
+
+/// The icon handed to the window itself. X11 uses it directly and a Wayland
+/// compositor that ignores it falls back to the desktop entry; the 64px render
+/// is large enough for any title bar without a resize.
+fn window_icon() -> Option<iced::window::Icon> {
+    const PNG: &[u8] = include_bytes!("../assets/icons/hicolor/64x64/apps/chicxulub.png");
+    let mut reader = png::Decoder::new(std::io::Cursor::new(PNG)).read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    // The asset is RGBA8; anything else would be a bad asset, and a missing
+    // icon is better than a garbled one.
+    if info.color_type != png::ColorType::Rgba || info.bit_depth != png::BitDepth::Eight {
+        return None;
+    }
+    buf.truncate(info.buffer_size());
+    iced::window::icon::from_rgba(buf, info.width, info.height).ok()
 }
 
 /// Invisible strips round the window that start an interactive resize: four

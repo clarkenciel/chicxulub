@@ -54,12 +54,37 @@
           version = "0.1.0";
           src = self;
           cargoLock.lockFile = ./Cargo.lock;
-          nativeBuildInputs = with pkgs; [ pkg-config ];
+          nativeBuildInputs = with pkgs; [ pkg-config copyDesktopItems ];
           buildInputs = with pkgs; [
             wayland libxkbcommon vulkan-loader
             libx11 libxcursor libxi libxrandr
             fontconfig freetype
           ];
+          # Everything that names the app says `chicxulub`: the desktop id, the
+          # icon, StartupWMClass and the window's application_id must agree, or
+          # the compositor cannot tie the window to this entry. It is not
+          # `rex-terminal`, because a desktop id is a global namespace and this
+          # is a third-party client. This is the only copy of the entry: a
+          # second one checked in beside the icons would drift from it.
+          desktopItems = [
+            (pkgs.makeDesktopItem {
+              name = "chicxulub";
+              desktopName = "Chicxulub";
+              genericName = "Terminal Multiplexer";
+              comment = "Desktop client for the rex terminal multiplexer";
+              exec = "chicxulub %U";
+              icon = "chicxulub";
+              terminal = false;
+              categories = [ "System" "TerminalEmulator" ];
+              startupWMClass = "chicxulub";
+            })
+          ];
+          # The tree under assets/icons already mirrors share/icons, so this is
+          # a plain copy.
+          postInstall = ''
+            mkdir -p $out/share/icons
+            cp -r assets/icons/hicolor $out/share/icons/
+          '';
           # No release packaging: this is run from the flake.
           doCheck = false;
         };
