@@ -46,7 +46,7 @@
     {
       "name": "CommandPalette",
       "group": "Dialogs",
-      "summary": "Every action the client can run, searched by title and keywords."
+      "summary": "Fuzzy search over everything: every action the client can run, and every session, window and pane, in one ranked list."
     },
     {
       "name": "ContextMenu",

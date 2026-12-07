@@ -44,8 +44,8 @@
   --ansi-15: #fafaf9; /* ANSI 15 (bright-white) as text on term-bg. Light: mapped dark (9.8:1) so bright-white text stays readable. */
   --pop-shadow-sm: 3px 3px 0 #f472b6; /* Under the primary button (yellow's shadow is pink, kept from Supp's button). */
   --pop-shadow-lg: 4px 4px 0 #22d3ee; /* Under a pane or tab while it is dragged to a new place. */
-  --panel-shadow: 4px 4px 0 #57534e; /* Hard offset under floating layers, the palette, informational notices and the notification tray. Dark uses stone, not white ink, so floating panes don't glare over terminal text. */
-  --accent-shadow: 4px 4px 0 #60a5fa; /* Hard accent offset under surfaces that ask for input or a choice: prompts, context menus and the rail's tab selector. */
+  --panel-shadow: 4px 4px 0 #57534e; /* Hard offset under floating layers, informational notices and the notification tray. Dark uses stone, not white ink, so floating panes don't glare over terminal text. */
+  --accent-shadow: 4px 4px 0 #60a5fa; /* Hard accent offset under surfaces that ask for input or a choice: the command palette, prompts, context menus and the rail's tab selector. */
 }
 [data-theme="light"] {
   --window-ground: rgba(239, 237, 235, 0.9);

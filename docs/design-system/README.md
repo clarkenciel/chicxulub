@@ -4,7 +4,7 @@ Rex Terminal is a Linux desktop client for a Rex server, built in Rust with iced
 
 1. **Terminals first.** Terminal text is never dimmed, tinted or covered. Chrome takes the edges: a 44px title bar (`titlebar-height`) and a 32px header per pane (`pane-header-height`). Everything else is grid.
 2. **Ink is the structure.** Boxes are told apart by outlines and gaps, not by shade: a 1px `line` border on an idle pane, a 2px `fg` ring on the focused one, `pane-gap` between them. Content surfaces (`bg`, `term-bg`) barely differ from each other.
-3. **Quiet panes, loud moments.** The app has no modes. Pops (`pop-yellow`, `pop-cyan`, `pop-pink`) appear only for a program's status (blocked, working), the one primary answer in a dialog, and the yellow notification bell while it has something to show. When the moment passes, the pop goes. At rest the whole window is stone and ink.
+3. **Quiet panes, loud moments.** The app has no modes. Pops (`pop-yellow`, `pop-cyan`, `pop-pink`) appear only for a program's status (blocked, working), the one primary answer in a dialog, and the notification bell, which turns yellow while it has something to show (it is neutral grey otherwise). When the moment passes, the pop goes. At rest the whole window is stone and ink.
 4. **Colour never carries meaning alone.** Every status has its own shape (a hammer, a tilted speech block, a check, a ×) and its name in words beside it or in its tooltip, the focused pane has a thicker outline as well as brighter text, and links are underlined.
 5. **The desktop decides.** Light or dark, fonts, sizes, scaling and blur come from Plasma. The app adds nothing Plasma already provides.
 
@@ -32,12 +32,12 @@ The palette is Supp's stone and ink, extended with a terminal palette and status
 | `muted` | `#a8a29e` | `#6f6862` | Secondary text on `bg`, `term-bg`, `raised`. |
 | `chrome-muted` | `#a8a29e` | `#57534e` | Secondary text on `window-ground`. |
 | `line` | `#44403c` | `#d6d3d1` | Idle borders and dividers. |
-| `accent` | `#60a5fa` | `#2563eb` | Focus rings and hovered links only. |
+| `accent` | `#60a5fa` | `#2563eb` | Focus rings, hovered links, `accent-shadow`, and the selection arrow in the palette and prompts. |
 | `danger` | `#f87171` | `#dc2626` | Errors and a lost connection, as text or outline. |
 | `success` | `#4ade80` | `#15803d` | The done check mark, as text or stroke. |
 
 - Set UI text in `fg`, secondary text in `muted`, and anything on the window ground in `chrome-muted`. `muted` is not checked against `window-ground`.
-- Use `accent` only for the keyboard focus ring (`focus-ring`, 2px, 2px out) and a hovered link. It never fills a button.
+- Use `accent` only for the keyboard focus ring (`focus-ring`, 2px, 2px out), a hovered link, the `accent-shadow` under the palette, prompts and menus, and the selection arrow in their lists. It never fills a button.
 - Use `danger` and `success` as text, outline or stroke. Never fill with them. Each always comes with its shape (× or a check) and its word, so the two are never told apart by hue alone.
 - Put text on a pop only in `pop-ink`. Pops are 1.5–2.5:1 on the light grounds, so a pop shape always carries a 2px `fg` outline (1.5px on dots). Status icons are the exception: on dark they have no outline at all (the pops are 9–12:1 there) and the fill grows into the space the outline took; on light they carry a `pop-ink` outline.
 
@@ -86,7 +86,7 @@ Weights are 400 for text, 600 for titles, 700 for headings and bold terminal tex
 
 - **Spacing** is a 4px step: `space-1` 4 to `space-8` 32. `pane-gap` and `pane-inset` are both 8px: the gap shows the window ground between panes and doubles as the resize hit area; the inset keeps glyphs clear of the pane's corner.
 - **Radius:** `radius-pop` (4px) on every control, `radius-pane` (8px) on the boxes that hold content: panes, floating layers, the palette, prompts.
-- **Elevation:** hard offsets only, never blurs. `panel-shadow` under floating layers and the palette (stone in dark, ink in light); `accent-shadow` under prompts, context menus and the rail's tab selector; `panel-shadow` under notices too, with `danger` in its place for an error notice; `pop-shadow-sm` under the primary button; `pop-shadow-lg` under a pane or tab while it is dragged to a new place.
+- **Elevation:** hard offsets only, never blurs. `panel-shadow` under floating layers (stone in dark, ink in light); `accent-shadow` under the palette, prompts, context menus and the rail's tab selector; `panel-shadow` under notices too, with `danger` in its place for an error notice; `pop-shadow-sm` under the primary button; `pop-shadow-lg` under a pane or tab while it is dragged to a new place.
 - **Layers:** tiled panes, then floating layers back to front, then a floating zoom, then notices, then the palette and prompts, then context menus. Every right-clickable thing has a ContextMenu whose items are keymap actions; see that card for what each target offers.
 
 ## Layout

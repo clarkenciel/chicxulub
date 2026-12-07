@@ -545,6 +545,9 @@ fn tray_row<'a>(notice: &Notice) -> Element<'a, Message> {
 
 /// The panel behind the bell: a header and a row for each notice, newest
 /// first, over a scrim that closes it.
+/// What the tray says when it holds nothing.
+pub const EMPTY: &str = "Nothing needs you right now.";
+
 pub fn tray<'a>(notices: &Notices) -> Element<'a, Message> {
     let tokens = tokens();
     let head = container(components::styled("Notifications", PANE_TITLE, rgb(tokens.fg)))
@@ -557,17 +560,18 @@ pub fn tray<'a>(notices: &Notices) -> Element<'a, Message> {
         rows = rows.push(tray_row(notice));
     }
     // The same panel with nothing in it, so the bell answers a click even when
-    // there is nothing to show. A plain statement, not a flourish.
-    if notices.is_empty() {
-        rows = rows.push(
-            container(components::styled("Nothing right now", BODY, rgb(tokens.muted)))
-                .height(TRAY_ROW)
-                .padding(Padding::from([0.0, space::S2]))
-                .align_y(Alignment::Center),
-        );
-    }
+    // there is nothing to show. The design's empty line sits directly in the
+    // panel at `space-3` all round, not in the list's own padding.
+    let body: Element<'a, Message> = if notices.is_empty() {
+        container(components::styled(EMPTY, BODY, rgb(tokens.muted)))
+            .width(Length::Fill)
+            .padding(space::S3)
+            .into()
+    } else {
+        container(rows).padding(space::S1).into()
+    };
     let panel = components::dialog_sized(
-        column![head, components::rule(), container(rows).padding(space::S1)],
+        column![head, components::rule(), body],
         tokens.panel_shadow,
         metrics::NOTICE_WIDTH,
     );

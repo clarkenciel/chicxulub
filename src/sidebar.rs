@@ -280,7 +280,7 @@ fn icon_button<'a>(
 /// The host dot: solid `fg` while attached, a `danger` ring while the
 /// connection is lost. Both sit in a box of the ring's size so the text beside
 /// them does not shift when it flips.
-pub(crate) fn host_dot<'a>(connected: bool) -> Element<'a, Message> {
+fn dot_face<'a>(connected: bool) -> Element<'a, Message> {
     let tokens = tokens();
     let (inner, ring) = if connected { (8.0, 0.0) } else { (6.0, 2.0) };
     let outer = inner + 2.0 * ring;
@@ -296,14 +296,23 @@ pub(crate) fn host_dot<'a>(connected: bool) -> Element<'a, Message> {
             },
             ..container::Style::default()
         });
-    let face = container(dot)
+    container(dot)
         .width(DOT_BOX)
         .height(DOT_BOX)
         .align_x(Alignment::Center)
-        .align_y(Alignment::Center);
-    // A button with no padding and the box's own size, so that being one
-    // moves nothing. Under the pointer a `line` disc fills the box behind the
-    // dot, which is the only room there is to say it can be pressed.
+        .align_y(Alignment::Center)
+        .into()
+}
+
+/// The collapsed rail's host dot, which is the settings button there: the
+/// rail has no room for the host's name beside it.
+///
+/// A button with no padding and the box's own size, so that being one moves
+/// nothing. Under the pointer a `line` disc fills the box behind the dot,
+/// which is the only room there is to say it can be pressed.
+fn host_dot<'a>(connected: bool) -> Element<'a, Message> {
+    let tokens = tokens();
+    let face = dot_face(connected);
     button(face)
         .padding(0.0)
         .width(DOT_BOX)
@@ -316,6 +325,44 @@ pub(crate) fn host_dot<'a>(connected: bool) -> Element<'a, Message> {
             ..button::Style::default()
         })
         .on_press(Message::Perform(Action::Settings))
+        .into()
+}
+
+/// The expanded sidebar's host block, dot and name together: one 36px button
+/// that opens settings, with a `raised` fill under the pointer. Its padding is
+/// the design system's `0 space-1`, which with the sidebar's own padding puts
+/// the dot at `DOT_X` exactly as the rail does.
+fn host_block<'a>(
+    connected: bool,
+    name: String,
+    detail: String,
+    tip_words: String,
+) -> Element<'a, Message> {
+    let tokens = tokens();
+    let line = row![
+        dot_face(connected),
+        column![label(name, 13.0, 16.0, 600), small(detail, rgb(tokens.chrome_muted))],
+    ]
+    .spacing(space::S2)
+    // A button does not centre what it holds, so the row fills the 36px and
+    // centres itself, which is what keeps the dot level with the rail's.
+    .height(Length::Fill)
+    .align_y(Alignment::Center);
+    let face = button(line)
+        .padding(Padding::from([0.0, space::S1]))
+        .height(HEAD_HEIGHT)
+        .style(move |_, status| button::Style {
+            background: matches!(status, button::Status::Hovered | button::Status::Pressed)
+                .then(|| Background::Color(rgb(tokens.raised))),
+            text_color: rgb(tokens.fg),
+            border: Border { radius: metrics::RADIUS_POP.into(), ..Border::default() },
+            ..button::Style::default()
+        })
+        .on_press(Message::Perform(Action::Settings));
+    // Clipped, so a long name cannot push the collapse button away.
+    container(tip(crate::components::named(face, "Settings"), tip_words, tooltip::Position::Bottom))
+        .width(Length::Fill)
+        .clip(true)
         .into()
 }
 
@@ -398,16 +445,22 @@ impl<'a> Side<'a> {
         format!("{} \u{b7} {clients} {noun}", self.host)
     }
 
-    /// The host's own tooltip: what it is, and what is wrong when something
-    /// is (which comes first, being the more important half), then what the
-    /// dot does when pressed.
-    fn host_tip(&self) -> String {
-        let state = if self.connected || self.status.is_empty() {
-            format!("{} \u{b7} {}", self.host, self.host_text())
+    /// The host control's tooltip. It is "Settings", what the control does;
+    /// the rail adds the session and host detail the expanded sidebar already
+    /// shows beside the dot, as the design system's rail title does. When the
+    /// connection is broken its error comes first, being the more important
+    /// half. The accessible name is the bare "Settings" either way.
+    fn host_tip(&self, with_detail: bool) -> String {
+        let settings = if with_detail {
+            format!("Settings \u{b7} {} \u{b7} {}", self.active_name(), self.host_text())
         } else {
-            self.status.to_owned()
+            "Settings".to_owned()
         };
-        format!("{state}\nClick the dot to open settings")
+        if self.connected || self.status.is_empty() {
+            settings
+        } else {
+            format!("{}\n{settings}", self.status)
+        }
     }
 
     // --- expanded ---------------------------------------------------------
@@ -415,22 +468,12 @@ impl<'a> Side<'a> {
     /// The tree.
     pub fn expanded(&self) -> Element<'a, Message> {
         let tokens = tokens();
-        let host = row![
-            host_dot(self.connected),
-            column![
-                label(self.active_name(), 13.0, 16.0, 600),
-                small(self.host_text(), rgb(tokens.chrome_muted)),
-            ],
-        ]
-        .spacing(space::S2)
-        .align_y(Alignment::Center)
-        .width(Length::Fill);
-        let host = container(tip(
-            container(host).padding(Padding::from([0.0, space::S1])).clip(true),
-            self.host_tip(),
-            tooltip::Position::Bottom,
-        ))
-        .width(Length::Fill);
+        let host = host_block(
+            self.connected,
+            self.active_name().to_owned(),
+            self.host_text(),
+            self.host_tip(false),
+        );
 
         let head = row![
             host,
@@ -553,7 +596,11 @@ impl<'a> Side<'a> {
     pub fn rail(&self) -> Element<'a, Message> {
         let tokens = tokens();
         let head = row![
-            tip(host_dot(self.connected), self.host_tip(), tooltip::Position::Right),
+            tip(
+                crate::components::named(host_dot(self.connected), "Settings"),
+                self.host_tip(true),
+                tooltip::Position::Right,
+            ),
             icon_button(
                 24.0,
                 Glyph::SidebarPanel,

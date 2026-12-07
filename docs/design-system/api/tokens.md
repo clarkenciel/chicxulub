@@ -172,8 +172,8 @@ padding: var(--space-1);
 | --- | --- | --- |
 | `--pop-shadow-sm` | 3px 3px 0 #f472b6 | Under the primary button (yellow's shadow is pink, kept from Supp's button). |
 | `--pop-shadow-lg` | 4px 4px 0 #22d3ee | Under a pane or tab while it is dragged to a new place. |
-| `--panel-shadow` | 4px 4px 0 #57534e · light: 4px 4px 0 #1c1917 | Hard offset under floating layers, the palette, informational notices and the notification tray. Dark uses stone, not white ink, so floating panes don't glare over terminal text. |
-| `--accent-shadow` | 4px 4px 0 #60a5fa · light: 4px 4px 0 #2563eb | Hard accent offset under surfaces that ask for input or a choice: prompts, context menus and the rail's tab selector. |
+| `--panel-shadow` | 4px 4px 0 #57534e · light: 4px 4px 0 #1c1917 | Hard offset under floating layers, informational notices and the notification tray. Dark uses stone, not white ink, so floating panes don't glare over terminal text. |
+| `--accent-shadow` | 4px 4px 0 #60a5fa · light: 4px 4px 0 #2563eb | Hard accent offset under surfaces that ask for input or a choice: the command palette, prompts, context menus and the rail's tab selector. |
 
 ## Size
 
