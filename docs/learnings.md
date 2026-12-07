@@ -19,6 +19,29 @@ repeat them.
 
 ---
 
+## 2026-12-06 — cosmic-text shapes an ASCII word with its first letter's attributes
+
+**What we found.** The palette underlines the letters a query matched. For `chicx` against
+`/home/danny/dev/chicxulub` the underline correctly stopped after the `x`, but the **bold ran to
+the end of the word**: `ulub` was emboldened too. The span-building code was correct and did not
+leak its flag. The cause is in cosmic-text 0.15's `ShapeWord::build`, which for a plain ASCII word
+shapes the whole word with the attributes of its *first* character. Underlining is applied per
+span, so the two decorations disagreed — one honoured the span boundary and the other did not.
+
+**Why it matters.** Nothing in our code was wrong, so reading our code could not find it, and the
+usual instinct of "the bug is where the symptom is" sent the first look at the wrong file. It is
+also a bug a test suite will happily endorse: the snapshot test asserted that the matched run *is*
+bold and never that the text after it *is not*. A test that only confirms what you expect to see
+cannot fail on what you did not. The rewritten test marks 0, 2 and 5 letters of the same word and
+compares the ink; before the fix two bold letters and five weighed exactly the same, 329 against
+329, which is the bug stated as a number.
+
+**What changed.** Each span is laid out as its own `rich_text` in a zero-spacing row, so a word is
+never handed to the shaper as one run with mixed attributes. The cost is kerning across the one
+boundary between an emphasised run and its neighbour, which is invisible at this size and is worth
+paying. The title had the same bug and had had it all along, unnoticed because a matched title is
+usually matched end to end.
+
 ## 2026-12-06 — In-memory notification state makes every restart an announcement
 
 **What we found.** Dismiss a blocked-pane toast, restart the client, and the toast is back. With
