@@ -3,11 +3,14 @@
   "name": "Rex Terminal",
   "namespace": "RexTerminal",
   "files": [
+    "assets/AppIcon/README.md",
+    "components/AppIcon/README.md",
     "components/BlockedIcon/README.md",
     "components/Button/README.md",
     "components/CommandPalette/README.md",
     "components/ContextMenu/README.md",
     "components/FloatingLayer/README.md",
+    "components/Icons/README.md",
     "components/Kbd/README.md",
     "components/Notice/README.md",
     "components/NotificationTray/README.md",
@@ -34,6 +37,11 @@
   "libraries": [],
   "components": [
     {
+      "name": "AppIcon",
+      "group": "Brand",
+      "summary": "Rex Terminal's app icon, the Wiggle underscore: a terminal card tipped −8° with a >_ whose underscore is the yellow Memphis zigzag, running off the card's righ…"
+    },
+    {
       "name": "BlockedIcon",
       "group": "Status",
       "summary": "A program is blocked waiting on you: a yellow speech block with three dots and no text, tilted 10° the way Memphis tilts its shapes."
@@ -57,6 +65,11 @@
       "name": "FloatingLayer",
       "group": "Panes",
       "summary": "A floating layer from session.view, drawn over the tiled layout at its bounds."
+    },
+    {
+      "name": "Icons",
+      "group": "Chrome",
+      "summary": "One icon family for everything the client draws itself: thick-line, round-capped outlines."
     },
     {
       "name": "Kbd",
@@ -120,5 +133,117 @@
       "summary": "A program is working: a cyan hammer on the diagonal, with no text."
     }
   ],
-  "assetGroups": []
+  "assetGroups": [
+    {
+      "name": "AppIcon",
+      "order": [
+        "rex-terminal.svg",
+        "rex-terminal-symbolic.svg",
+        "rex-terminal-16.png",
+        "rex-terminal-22.png",
+        "rex-terminal-32.png",
+        "rex-terminal-48.png",
+        "rex-terminal-64.png",
+        "rex-terminal-128.png",
+        "rex-terminal-256.png"
+      ],
+      "files": [
+        {
+          "path": "assets/AppIcon/rex-terminal.svg",
+          "id": "81d3241fedf0cf8715fae8ef70b71c95"
+        },
+        {
+          "path": "assets/AppIcon/rex-terminal-symbolic.svg",
+          "id": "3df75be65be282c690077ed4315c2c73"
+        },
+        {
+          "path": "assets/AppIcon/rex-terminal-16.png",
+          "id": "ccc9f38fb04243f91789f9cb8239fffd"
+        },
+        {
+          "path": "assets/AppIcon/rex-terminal-22.png",
+          "id": "7cbea90ae31497e7387580cb815e0092"
+        },
+        {
+          "path": "assets/AppIcon/rex-terminal-32.png",
+          "id": "60bfbf8c4592a52bb09b94dfe405ca85"
+        },
+        {
+          "path": "assets/AppIcon/rex-terminal-48.png",
+          "id": "c509eac9dad7087e0950a69e3fbf4fe3"
+        },
+        {
+          "path": "assets/AppIcon/rex-terminal-64.png",
+          "id": "b84d4b6157b79d0b51d9fcb437763df1"
+        },
+        {
+          "path": "assets/AppIcon/rex-terminal-128.png",
+          "id": "b045c446cf6de625d935916e22b1cb95"
+        },
+        {
+          "path": "assets/AppIcon/rex-terminal-256.png",
+          "id": "486d63092004e1a8df768b76dcc4efa2"
+        }
+      ]
+    }
+  ],
+  "storage": {
+    "files": {
+      "assets/AppIcon/rex-terminal-128.png": {
+        "store": "blob",
+        "id": "b045c446cf6de625d935916e22b1cb95",
+        "bytes": 8875,
+        "type": "image/png"
+      },
+      "assets/AppIcon/rex-terminal-16.png": {
+        "store": "blob",
+        "id": "ccc9f38fb04243f91789f9cb8239fffd",
+        "bytes": 773,
+        "type": "image/png"
+      },
+      "assets/AppIcon/rex-terminal-22.png": {
+        "store": "blob",
+        "id": "7cbea90ae31497e7387580cb815e0092",
+        "bytes": 1128,
+        "type": "image/png"
+      },
+      "assets/AppIcon/rex-terminal-256.png": {
+        "store": "blob",
+        "id": "486d63092004e1a8df768b76dcc4efa2",
+        "bytes": 18911,
+        "type": "image/png"
+      },
+      "assets/AppIcon/rex-terminal-32.png": {
+        "store": "blob",
+        "id": "60bfbf8c4592a52bb09b94dfe405ca85",
+        "bytes": 1798,
+        "type": "image/png"
+      },
+      "assets/AppIcon/rex-terminal-48.png": {
+        "store": "blob",
+        "id": "c509eac9dad7087e0950a69e3fbf4fe3",
+        "bytes": 2990,
+        "type": "image/png"
+      },
+      "assets/AppIcon/rex-terminal-64.png": {
+        "store": "blob",
+        "id": "b84d4b6157b79d0b51d9fcb437763df1",
+        "bytes": 4149,
+        "type": "image/png"
+      },
+      "assets/AppIcon/rex-terminal-symbolic.svg": {
+        "store": "blob",
+        "id": "3df75be65be282c690077ed4315c2c73",
+        "bytes": 437,
+        "type": "image/svg+xml"
+      },
+      "assets/AppIcon/rex-terminal.svg": {
+        "store": "blob",
+        "id": "81d3241fedf0cf8715fae8ef70b71c95",
+        "bytes": 738,
+        "type": "image/svg+xml"
+      }
+    },
+    "blobBytesUsed": 39799
+  }
 }

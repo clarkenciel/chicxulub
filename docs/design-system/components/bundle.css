@@ -30,14 +30,14 @@ body { margin: 0; padding: var(--space-4); font-family: var(--font-sans); font-s
 /* Icon buttons: pane controls and window controls */
 .rt-icon { width: 24px; height: 24px; display: inline-grid; place-items: center; border: 0; border-radius: var(--radius-pop); background: none; color: var(--muted); padding: 0; font: 14px/1 var(--font-sans); }
 .rt-icon:hover { background: var(--raised); color: var(--fg); }
-.rt-icon svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.5; }
+.rt-icon svg { width: 14px; height: 14px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
 .rt-winctl { width: 28px; height: 28px; color: var(--chrome-muted); }
-.rt-winctl svg { width: 14px; height: 14px; fill: currentColor; stroke: none; }
+.rt-winctl svg { width: 14px; height: 14px; }
 .rt-wm { width: 24px; height: 24px; margin: 0 2px; border-radius: 50%; background: var(--raised); color: var(--fg); }
 .rt-wm svg { fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 .rt-wm:hover { background: var(--line); }
 .rt-wm.is-close:hover { background: var(--danger); color: var(--bg); }
-.rt-palbtn svg { width: 16px; height: 16px; }
+.rt-palbtn svg, .rt-bell svg, .rt-winctl.rt-bell svg { width: 16px; height: 16px; }
 
 /* Panes */
 .rt-panes { display: grid; gap: var(--pane-gap); flex: 1; min-height: 0; }
@@ -162,7 +162,7 @@ body { margin: 0; padding: var(--space-4); font-family: var(--font-sans); font-s
 .vt-held .vt-win { height: auto; }
 .vt-acts { display: inline-flex; }
 .vt-slot { width: 16px; flex: none; }
-.vt-add svg { fill: currentColor; stroke: none; }
+
 .vt-act { width: 20px; height: 20px; flex: none; }
 .vt-act svg { width: 12px; height: 12px; }
 .vt-row { gap: var(--space-1); padding-left: 0; }
@@ -182,10 +182,10 @@ body { margin: 0; padding: var(--space-4); font-family: var(--font-sans); font-s
 .vt-rail-new { display: grid; grid-template-columns: none; place-items: center; font-weight: 400; font-size: 16px; }
 
 .rt-bell { position: relative; }
-.rt-bell svg { width: 18px; height: 18px; fill: var(--chrome-muted); stroke: var(--chrome-muted); stroke-width: 1; stroke-linejoin: round; }
-.rt-bell:hover svg { fill: var(--fg); stroke: var(--fg); }
-.rt-bell.is-active svg { fill: var(--pop-yellow); stroke: var(--pop-yellow); }
-[data-theme="light"] .rt-bell.is-active svg { stroke: var(--pop-ink); }
+.rt-bell .b { fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linejoin: round; }
+.rt-bell:hover { color: var(--fg); }
+.rt-bell.is-active .b { fill: var(--pop-yellow); stroke: var(--pop-yellow); }
+[data-theme="light"] .rt-bell.is-active .b { stroke: var(--pop-ink); stroke-width: 1.25; }
 .rt-tray-empty { margin: 0; padding: var(--space-3); color: var(--muted); }
 .rt-tray { width: var(--notice-width); max-width: 100%; box-sizing: border-box; background: var(--bg); border: 1px solid var(--line); border-radius: var(--radius-pane); box-shadow: var(--panel-shadow); overflow: hidden; }
 .rt-tray-head { display: flex; align-items: center; gap: var(--space-2); height: 36px; padding: 0 var(--space-3); border-bottom: 1px solid var(--line); font-weight: 600; }

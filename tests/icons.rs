@@ -135,8 +135,9 @@ fn every_glyph_draws_in_the_colour_it_was_given() {
         (Glyph::Zoom, "zoom"),
     ];
     for (kind, label) in all {
-        // Two sizes, to see the geometry scale with the box.
-        for size in [14.0, 28.0] {
+        // Three sizes, to see the geometry scale with the box: the two the
+        // client draws at, and the grid's own.
+        for size in [14.0, 16.0, 28.0] {
             let render = draw(
                 &format!("icon-glyph-{label}-{size}"),
                 icons::glyph::<()>(kind, size, theme::color(color)),
@@ -159,19 +160,85 @@ fn every_glyph_draws_in_the_colour_it_was_given() {
 }
 
 #[test]
-fn filled_glyphs_are_heavier_than_stroked_ones() {
+fn stroked_glyphs_have_no_filled_interior() {
+    // Sampled at 32px, where one grid unit is two pixels. Each point is inside
+    // the shape and clear of its strokes, so a filled shape would cover it and
+    // an outline leaves the ground.
     let t = theme();
-    let ink = |kind, name: &str| {
-        draw(name, icons::glyph::<()>(kind, 14.0, theme::color(t.fg))).ink(square(14.0), t.term_bg)
-    };
-    assert!(ink(Glyph::Plus, "icon-weight-plus") > ink(Glyph::Close, "icon-weight-close"));
+    let hollow: [(Glyph, &str, &[(f32, f32)]); 5] = [
+        (Glyph::SidebarPanel, "sidebar", &[(10.0, 8.0), (4.5, 8.0)]),
+        (Glyph::SplitRight, "split-right", &[(5.0, 8.0), (11.0, 8.0)]),
+        (Glyph::SplitDown, "split-down", &[(8.0, 5.5), (8.0, 10.5)]),
+        // The corners of the plus and the mouth of the chevron are empty.
+        (Glyph::Plus, "plus", &[(4.5, 4.5), (11.5, 11.5), (11.5, 4.5)]),
+        (Glyph::Palette, "palette", &[(3.0, 8.0), (11.0, 5.0)]),
+    ];
+    for (kind, label, points) in hollow {
+        let render = draw(
+            &format!("icon-hollow-{label}"),
+            icons::glyph::<()>(kind, 32.0, theme::color(t.fg)),
+        );
+        let scale = 32.0 / icons::GRID;
+        for &(x, y) in points {
+            let probe = Rectangle {
+                x: PAD + x * scale - 1.0,
+                y: PAD + y * scale - 1.0,
+                width: 2.0,
+                height: 2.0,
+            };
+            assert_eq!(render.ink(probe, t.term_bg), 0.0, "{label} is filled at ({x}, {y}){}", render.sketch());
+        }
+    }
+}
+
+#[test]
+fn plus_and_palette_are_outlines_not_solid_shapes() {
+    // At 32px the plus is two 1.75-unit strokes 10 units long: about a tenth of
+    // its box. The v2 solid plus covered well over a fifth.
+    let t = theme();
+    for (kind, label, most) in [(Glyph::Plus, "plus", 0.2), (Glyph::Palette, "palette", 0.2)] {
+        let render =
+            draw(&format!("icon-outline-{label}"), icons::glyph::<()>(kind, 32.0, theme::color(t.fg)));
+        let ink = render.ink(square(32.0), t.term_bg);
+        assert!(ink > 0.04 && ink < most, "{label} covers {ink:.3}{}", render.sketch());
+    }
+}
+
+#[test]
+fn the_grid_moves_with_the_constant_not_a_literal() {
+    assert_eq!(icons::GRID, 16.0, "the design system's v3 grid");
+    // Close runs from grid 4 to 12 with a 1.75 stroke, so at 32px (two pixels a
+    // unit) its ink spans about 6 to 26. Scaling by 14 instead of 16 would
+    // stretch it to about 3 to 29.
+    let t = theme();
+    let render = draw("icon-grid-close", icons::glyph::<()>(Glyph::Close, 32.0, theme::color(t.fg)));
+    let ink = render.ink_bounds(square(32.0), t.term_bg).unwrap();
+    assert!(ink.x >= PAD + 5.0 && ink.x <= PAD + 7.5, "{ink:?}");
+    assert!(ink.x + ink.width >= PAD + 24.5 && ink.x + ink.width <= PAD + 27.0, "{ink:?}");
+
+    // And the source never divides a size by a bare grid number: every scale
+    // comes from `GRID` (or the status set's own constant).
+    let source = include_str!("../src/icons.rs");
+    for (n, line) in source.lines().enumerate() {
+        let code = line.split("//").next().unwrap();
+        for literal in ["/ 14.0", "/ 16.0", "/ 12.0"] {
+            assert!(!code.contains(literal), "icons.rs:{} divides by a literal: {line}", n + 1);
+        }
+        if code.contains("Tx::new(") && !code.contains("fn new") && !code.contains("Tx::new(0.5)") {
+            assert!(
+                code.contains("GRID"),
+                "icons.rs:{} builds a scale without a grid constant: {line}",
+                n + 1
+            );
+        }
+    }
 }
 
 #[test]
 fn stroke_width_scales_with_the_size() {
-    // A 1.5-unit stroke is 1.5px at 14px and 3px at 28px, so the bigger
-    // glyph's ink share stays comparable. An unscaled 1.5px stroke would leave
-    // it near a quarter; antialiasing inflates the small one.
+    // A 1.75-unit stroke is 1.53px at 14px and 3.5px at 28px, so the bigger
+    // glyph's ink share stays comparable. An unscaled stroke would leave it
+    // near a quarter; antialiasing inflates the small one.
     let t = theme();
     let share = |size: f32, name: &str| {
         draw(name, icons::glyph::<()>(Glyph::SidebarPanel, size, theme::color(t.fg)))
@@ -182,17 +249,44 @@ fn stroke_width_scales_with_the_size() {
 }
 
 #[test]
-fn bell_is_yellow_and_eighteen_pixels() {
+fn bell_is_sixteen_pixels_in_both_states() {
     let t = theme();
-    let render = draw("icon-bell", icons::bell::<()>(theme::color(t.pop_yellow)));
-    let area = square(18.0);
-    assert!(render.contains(area, t.pop_yellow), "{}", render.sketch());
-    let ink = render.ink_bounds(area, t.term_bg).unwrap();
-    assert!(ink.height > 14.0 && ink.width > 11.0, "{ink:?}");
-    assert!(!render.contains(area, t.pop_ink));
-    // The clapper hangs below the lip, in the bottom-middle.
-    let clapper = Rectangle { x: PAD + 7.0, y: PAD + 15.0, width: 4.0, height: 3.0 };
-    assert!(render.ink(clapper, t.term_bg) > 0.0, "{}", render.sketch());
+    assert_eq!(icons::BELL_PX, 16.0);
+    let area = square(16.0);
+    let wider = Rectangle { x: 0.0, y: 0.0, width: 16.0 + 2.0 * PAD, height: 16.0 + 2.0 * PAD };
+    for (lit, label, color) in [(false, "idle", t.chrome_muted), (true, "lit", t.pop_yellow)] {
+        let render = draw(&format!("icon-bell-{label}"), icons::bell::<()>(theme::color(color), lit));
+        assert!(render.contains(area, color), "{label}: {}", render.sketch());
+        assert!(!render.contains(area, t.pop_ink), "{label}: no ink edge on dark");
+        // Everything it drew is inside its 16px box, give or take antialiasing.
+        let found = render.ink_bounds(wider, t.term_bg).unwrap();
+        assert!(found.x >= PAD - 1.0 && found.y >= PAD - 1.0, "{label}: {found:?}{}", render.sketch());
+        assert!(
+            found.x + found.width <= PAD + 17.0 && found.y + found.height <= PAD + 17.0,
+            "{label}: {found:?}{}",
+            render.sketch()
+        );
+        // A bell, not a dot: most of the box tall, and wide at the lip.
+        assert!(found.height > 11.0 && found.width > 10.0, "{label}: {found:?}");
+        // No knob: the dome's top is at grid 2.6, so nothing reaches the first
+        // pixel row of the box.
+        assert!(found.y >= PAD + 1.0, "{label} has something above the dome: {found:?}{}", render.sketch());
+        // The clapper hangs below the lip, in the bottom-middle.
+        let clapper = Rectangle { x: PAD + 6.0, y: PAD + 13.0, width: 4.0, height: 3.0 };
+        assert!(render.ink(clapper, t.term_bg) > 0.0, "{label}: {}", render.sketch());
+    }
+}
+
+#[test]
+fn idle_bell_is_an_outline_and_the_lit_bell_is_solid() {
+    let t = theme();
+    // Inside the dome, clear of its edge.
+    let inside = Rectangle { x: PAD + 7.0, y: PAD + 6.0, width: 2.0, height: 2.0 };
+    let idle = draw("icon-bell-hollow", icons::bell::<()>(theme::color(t.chrome_muted), false));
+    assert_eq!(idle.ink(inside, t.term_bg), 0.0, "{}", idle.sketch());
+    let lit = draw("icon-bell-solid", icons::bell::<()>(theme::color(t.pop_yellow), true));
+    assert!(lit.ink(inside, t.term_bg) > 0.99, "{}", lit.sketch());
+    assert!(lit.contains(inside, t.pop_yellow));
 }
 
 #[test]

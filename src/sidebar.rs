@@ -880,8 +880,8 @@ fn bell_button<'a>(lit: bool) -> Element<'a, Message> {
     };
     let face = button(Swap {
         side: 28.0,
-        rest: icons::bell::<Message>(rgb(rest)),
-        hover: icons::bell::<Message>(rgb(hover)),
+        rest: icons::bell::<Message>(rgb(rest), lit),
+        hover: icons::bell::<Message>(rgb(hover), lit),
     })
     .padding(0.0)
     .width(28.0)

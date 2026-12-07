@@ -2,9 +2,9 @@
 //!
 //! Each icon is a few filled or stroked [`Path`]s in the design system's own
 //! viewBox units, scaled to pixels when the icon is built. Stroke widths and
-//! radii scale with it (a 1.5 stroke in a 14 viewBox is 1.5px at 14px and about
-//! 1.71px at 16px). Rotations are applied to the points themselves, about the
-//! pivot the SVG names, so nothing depends on the frame's transform stack.
+//! radii scale with it (a 1.75 stroke in a 16 viewBox is 1.75px at 16px and
+//! about 1.53px at 14px). Rotations are applied to the points themselves, about
+//! the pivot the SVG names, so nothing depends on the frame's transform stack.
 //!
 //! Dark theme only: a pop shape's outline is the same colour as its fill, so it
 //! only fattens the shape. The one exception is the blocked bubble's dots, which
@@ -17,7 +17,20 @@ use iced::widget::canvas::{self, Canvas, Frame, Geometry, LineCap, LineJoin, Pat
 use iced::{Color, Element, Length, Point, Rectangle, Renderer};
 use std::f32::consts::{FRAC_PI_2, TAU};
 
-/// Which stroked 14x14 chrome glyph to draw.
+/// The chrome family's viewBox edge. Every chrome glyph and the bell are drawn
+/// on this grid and scaled by `size / GRID`, so changing the grid here moves
+/// the whole family together instead of leaving a stray literal behind.
+pub const GRID: f32 = 16.0;
+
+/// The family's stroke, in grid units so it scales with the geometry.
+pub const STROKE: f32 = 1.75;
+
+/// The status icons' own viewBox edge. They are a separate coloured set that
+/// the design system draws on a 16 grid regardless of what the chrome uses, so
+/// they keep a constant of their own rather than following `GRID`.
+const STATUS_GRID: f32 = 16.0;
+
+/// Which stroked chrome glyph, on the `GRID` square, to draw.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Glyph {
     ChevronDown,
@@ -285,7 +298,7 @@ pub fn status_badge<'a, M: 'a>(state: State, theme: &Theme) -> Option<Element<'a
 /// `rotate(-35 7.5 8)`; each shape is drawn as an outline (stroke 3) and then
 /// as a fill on top. On dark both are `status_working`, so it only fattens.
 fn hammer(theme: &Theme) -> Vec<Layer> {
-    let tx = Tx::new(STATUS_PX / 16.0).rotated(-35.0, 7.5, 8.0);
+    let tx = Tx::new(STATUS_PX / STATUS_GRID).rotated(-35.0, 7.5, 8.0);
     let color = theme::color(theme.status_working);
     let outline = theme::color(theme.status_working);
     let handle = || path(tx, |p| p.rounded_rect(6.6, 5.2, 1.8, 9.3, 0.9));
@@ -313,7 +326,7 @@ fn hammer(theme: &Theme) -> Vec<Layer> {
 
 /// `rotate(-10 8 8)`: a speech block with a tail and three `pop_ink` dots.
 fn blocked(theme: &Theme) -> Vec<Layer> {
-    let tx = Tx::new(STATUS_PX / 16.0).rotated(-10.0, 8.0, 8.0);
+    let tx = Tx::new(STATUS_PX / STATUS_GRID).rotated(-10.0, 8.0, 8.0);
     let color = theme::color(theme.status_blocked);
     let ink = theme::color(theme.pop_ink);
     let r = 1.25;
@@ -341,14 +354,14 @@ fn blocked(theme: &Theme) -> Vec<Layer> {
 
 /// A bare check: stroke only, no fill and no outline pass.
 fn done(theme: &Theme) -> Vec<Layer> {
-    let tx = Tx::new(STATUS_PX / 16.0);
+    let tx = Tx::new(STATUS_PX / STATUS_GRID);
     let check = path(tx, |p| p.polyline(&[(3.0, 8.5), (6.5, 12.0), (13.0, 4.5)], false));
     vec![stroked(check, theme::color(theme.status_done), tx.px(3.25))]
 }
 
 /// `translate(8 8) rotate(45)`: a 12-vertex plus, turned into an x.
 fn error(theme: &Theme) -> Vec<Layer> {
-    let tx = Tx::new(STATUS_PX / 16.0).rotated(45.0, 0.0, 0.0).offset(8.0, 8.0);
+    let tx = Tx::new(STATUS_PX / STATUS_GRID).rotated(45.0, 0.0, 0.0).offset(8.0, 8.0);
     let color = theme::color(theme.status_error);
     let cross = path(tx, |p| {
         p.polyline(
@@ -366,120 +379,95 @@ fn error(theme: &Theme) -> Vec<Layer> {
 // Chrome glyphs
 // ---------------------------------------------------------------------------
 
-/// A stroked or filled chrome glyph, drawn at `size` px in `color`.
+/// A stroked chrome glyph, drawn at `size` px in `color`.
 ///
-/// Plus and Palette are filled (`fill: currentColor`, no stroke); the rest are
-/// stroked at 1.5 viewBox units with round caps and joins and no fill.
+/// Every glyph is stroked at `STROKE` grid units with round caps and joins and
+/// no fill, so it is drawn for `GRID` and scales from there. Minimize and
+/// Maximize are not in the design system's family (window buttons follow the
+/// system decoration, and the integrated ones keep their own shapes); they are
+/// the old 14-grid shapes moved by one unit to sit centred on the new grid.
 pub fn glyph<'a, M: 'a>(kind: Glyph, size: f32, color: Color) -> Element<'a, M> {
-    let viewbox = if kind == Glyph::Plus { 12.0 } else { 14.0 };
-    let tx = Tx::new(size / viewbox);
-    let width = tx.px(1.5);
+    let tx = Tx::new(size / GRID);
+    let width = tx.px(STROKE);
     let line = |points: &[(f32, f32)], closed: bool| {
         stroked(path(tx, |p| p.polyline(points, closed)), color, width)
     };
-    // The pane outline of the sidebar and split glyphs: 11x9 at (1.5, 2.5).
-    let frame = || stroked(path(tx, |p| p.rounded_rect(1.5, 2.5, 11.0, 9.0, 1.5)), color, width);
+    // The pane outline of the sidebar and split glyphs: 12x10 at (2, 3).
+    let frame = || stroked(path(tx, |p| p.rounded_rect(2.0, 3.0, 12.0, 10.0, 2.0)), color, width);
 
     let layers = match kind {
-        Glyph::ChevronDown => vec![line(&[(4.0, 5.5), (7.0, 8.5), (10.0, 5.5)], false)],
-        Glyph::ChevronUp => vec![line(&[(4.0, 8.5), (7.0, 5.5), (10.0, 8.5)], false)],
-        Glyph::ChevronRight => vec![line(&[(5.5, 4.0), (8.5, 7.0), (5.5, 10.0)], false)],
-        Glyph::Minimize => vec![line(&[(4.0, 5.75), (7.0, 8.75), (10.0, 5.75)], false)],
+        Glyph::ChevronDown => vec![line(&[(4.0, 6.0), (8.0, 10.0), (12.0, 6.0)], false)],
+        // The design system draws no up chevron, so this is the down chevron
+        // turned half a turn about the middle of the box, as the doc says.
+        Glyph::ChevronUp => vec![line(&[(4.0, 10.0), (8.0, 6.0), (12.0, 10.0)], false)],
+        Glyph::ChevronRight => vec![line(&[(6.0, 4.0), (10.0, 8.0), (6.0, 12.0)], false)],
+        Glyph::Minimize => vec![line(&[(5.0, 6.75), (8.0, 9.75), (11.0, 6.75)], false)],
         Glyph::Maximize => {
-            vec![line(&[(7.0, 3.5), (10.5, 7.0), (7.0, 10.5), (3.5, 7.0)], true)]
+            vec![line(&[(8.0, 4.5), (11.5, 8.0), (8.0, 11.5), (4.5, 8.0)], true)]
         }
         Glyph::Close => vec![
-            line(&[(4.0, 4.0), (10.0, 10.0)], false),
-            line(&[(10.0, 4.0), (4.0, 10.0)], false),
+            line(&[(4.0, 4.0), (12.0, 12.0)], false),
+            line(&[(12.0, 4.0), (4.0, 12.0)], false),
         ],
-        Glyph::SidebarPanel => vec![frame(), line(&[(5.0, 2.5), (5.0, 11.5)], false)],
-        Glyph::SplitRight => vec![frame(), line(&[(7.0, 2.5), (7.0, 11.5)], false)],
-        Glyph::SplitDown => vec![frame(), line(&[(1.5, 7.0), (12.5, 7.0)], false)],
+        Glyph::SidebarPanel => vec![frame(), line(&[(6.5, 3.0), (6.5, 13.0)], false)],
+        Glyph::SplitRight => vec![frame(), line(&[(8.0, 3.0), (8.0, 13.0)], false)],
+        Glyph::SplitDown => vec![frame(), line(&[(2.0, 8.0), (14.0, 8.0)], false)],
         // Four corner arrows: two elbows and two diagonals.
         Glyph::Zoom => vec![
-            line(&[(8.5, 2.5), (11.5, 2.5), (11.5, 5.5)], false),
-            line(&[(5.5, 11.5), (2.5, 11.5), (2.5, 8.5)], false),
-            line(&[(11.5, 2.5), (8.0, 6.0)], false),
-            line(&[(2.5, 11.5), (6.0, 8.0)], false),
+            line(&[(9.5, 3.0), (13.0, 3.0), (13.0, 6.5)], false),
+            line(&[(13.0, 3.0), (9.0, 7.0)], false),
+            line(&[(6.5, 13.0), (3.0, 13.0), (3.0, 9.5)], false),
+            line(&[(3.0, 13.0), (7.0, 9.0)], false),
         ],
-        Glyph::Plus => vec![filled(path(tx, plus), color)],
+        Glyph::Plus => vec![
+            line(&[(8.0, 3.0), (8.0, 13.0)], false),
+            line(&[(3.0, 8.0), (13.0, 8.0)], false),
+        ],
+        // A prompt: the `>` and the cursor's underscore.
         Glyph::Palette => vec![
-            filled(path(tx, prompt_chevron), color),
-            filled(path(tx, |p| p.rounded_rect(7.2, 9.6, 5.4, 2.4, 1.2)), color),
+            line(&[(3.0, 4.0), (7.0, 8.0), (3.0, 12.0)], false),
+            line(&[(9.0, 12.0), (13.0, 12.0)], false),
         ],
     };
     element(size, size, layers)
-}
-
-/// A rounded plus with 1-unit corners, in a 12 viewBox.
-fn plus(p: &mut Pen) {
-    p.move_to(5.6, 2.6);
-    p.arc_to((6.6, 1.6), 1.0, false, true);
-    p.line_to(7.4, 1.6);
-    p.arc_to((8.4, 2.6), 1.0, false, true);
-    p.line_to(8.4, 5.6);
-    p.line_to(11.4, 5.6);
-    p.arc_to((12.4, 6.6), 1.0, false, true);
-    p.line_to(12.4, 7.4);
-    p.arc_to((11.4, 8.4), 1.0, false, true);
-    p.line_to(8.4, 8.4);
-    p.line_to(8.4, 11.4);
-    p.arc_to((7.4, 12.4), 1.0, false, true);
-    p.line_to(6.6, 12.4);
-    p.arc_to((5.6, 11.4), 1.0, false, true);
-    p.line_to(5.6, 8.4);
-    p.line_to(2.6, 8.4);
-    p.arc_to((1.6, 7.4), 1.0, false, true);
-    p.line_to(1.6, 6.6);
-    p.arc_to((2.6, 5.6), 1.0, false, true);
-    p.line_to(5.6, 5.6);
-    p.close();
-}
-
-/// The fat `>` of the palette button, in a 14 viewBox.
-fn prompt_chevron(p: &mut Pen) {
-    p.move_to(1.6, 3.1);
-    p.arc_to((3.15, 3.05), 1.1, false, true);
-    p.line_to(6.75, 6.25);
-    p.arc_to((6.75, 7.75), 1.0, false, true);
-    p.line_to(3.15, 10.95);
-    p.arc_to((1.65, 9.35), 1.1, true, true);
-    p.line_to(4.4, 7.0);
-    p.line_to(1.65, 4.6);
-    p.arc_to((1.6, 3.1), 1.1, false, true);
-    p.close();
 }
 
 // ---------------------------------------------------------------------------
 // Bell and pointer
 // ---------------------------------------------------------------------------
 
-const BELL_PX: f32 = 18.0;
+/// The bell's rendered size, which is also the palette button's.
+pub const BELL_PX: f32 = 16.0;
 
-/// The notification bell, 18px, in `color`.
+/// The notification bell, 16px, in `color`: an outline when idle and filled
+/// *and* stroked in the same colour when `lit`.
 ///
 /// The caller picks the colour because the bell is always on screen: yellow
 /// says the tray holds a notice, and a quiet control colour says it is empty.
-pub fn bell<'a, M: 'a>(color: Color) -> Element<'a, M> {
-    let tx = Tx::new(BELL_PX / 14.0).rotated(-14.0, 7.0, 7.0);
-    let width = tx.px(1.0);
+/// The design system gives the lit bell a `pop_ink` edge on light grounds; we
+/// ship dark only, where an edge of the fill's own colour is what it asks for.
+pub fn bell<'a, M: 'a>(color: Color, lit: bool) -> Element<'a, M> {
+    let tx = Tx::new(BELL_PX / GRID).rotated(-14.0, 8.0, 8.0);
+    let width = tx.px(STROKE);
     let dome = path(tx, |p| {
-        p.move_to(7.0, 2.2);
-        p.cubic_to((9.5, 2.2), (10.9, 4.1), (10.9, 6.6));
-        p.line_to(10.9, 8.8);
-        p.line_to(12.5, 11.0);
-        p.line_to(1.5, 11.0);
-        p.line_to(3.1, 8.8);
-        p.line_to(3.1, 6.6);
-        p.cubic_to((3.1, 4.1), (4.5, 2.2), (7.0, 2.2));
+        p.move_to(8.0, 2.6);
+        p.cubic_to((10.4, 2.6), (11.7, 4.4), (11.7, 6.8));
+        p.line_to(11.7, 8.9);
+        p.line_to(13.2, 11.0);
+        p.line_to(2.8, 11.0);
+        p.line_to(4.3, 8.9);
+        p.line_to(4.3, 6.8);
+        p.cubic_to((4.3, 4.4), (5.6, 2.6), (8.0, 2.6));
         p.close();
     });
-    let layers = vec![
-        both(path(tx, |p| p.circle(7.0, 1.6, 1.0)), color, width),
-        both(dome, color, width),
-        both(path(tx, |p| p.circle(7.0, 12.3, 1.35)), color, width),
-    ];
-    element(BELL_PX, BELL_PX, layers)
+    // A half disc hanging below the lip, flat side up.
+    let clapper = path(tx, |p| {
+        p.move_to(6.6, 13.2);
+        p.arc_to((9.4, 13.2), 1.4, false, false);
+        p.close();
+    });
+    let layer = |path| if lit { both(path, color, width) } else { stroked(path, color, width) };
+    element(BELL_PX, BELL_PX, vec![layer(dome), layer(clapper)])
 }
 
 /// The prompt's pointer arrow, 15x13px, `accent`.
