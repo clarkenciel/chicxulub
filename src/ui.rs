@@ -52,7 +52,7 @@ const SETTINGS_HEIGHT: f32 = 460.0;
 const PALETTE_HEIGHT: f32 = 420.0;
 
 pub fn run(endpoint: String) -> iced::Result {
-    run_with(endpoint, None, None, false)
+    run_with(endpoint, None, None, false, false)
 }
 
 /// [`run`], optionally showing a particular session (an id already resolved
@@ -63,6 +63,7 @@ pub fn run_with(
     session: Option<String>,
     capture: Option<crate::capture::Capture>,
     system_chrome: bool,
+    debug_overlays: bool,
 ) -> iced::Result {
     // The window's scale factor decides how a cell rounds to device pixels,
     // and iced only hands it over as a task, so ask as the app starts.
@@ -83,7 +84,8 @@ pub fn run_with(
             (
                 App::new(endpoint.clone())
                     .requesting(session.clone())
-                    .with_system_chrome(system_chrome),
+                    .with_system_chrome(system_chrome)
+                    .with_debug_overlays(debug_overlays),
                 scale,
             )
         },
@@ -292,6 +294,9 @@ pub struct App {
     requested: Option<String>,
     /// Keep KWin's own frame (`--system-chrome`) instead of drawing ours.
     system_chrome: bool,
+    /// Show development overlays (`--debug-overlays`), such as a pane's
+    /// scrollback counter. Off for normal use.
+    debug_overlays: bool,
     /// The last size reported per block, so we don't repeat ourselves.
     reported: HashMap<String, (u16, u16)>,
     /// The pane the pointer is over, which is the one whose controls show.
@@ -565,6 +570,7 @@ impl App {
             host: hostname(),
             requested: None,
             system_chrome: false,
+            debug_overlays: false,
             reported: HashMap::new(),
             hover: None,
             client_id: None,
@@ -593,6 +599,13 @@ impl App {
     /// drag or resize handling, an opaque ground.
     pub fn with_system_chrome(mut self, system_chrome: bool) -> Self {
         self.system_chrome = system_chrome;
+        self
+    }
+
+    /// Show development overlays, which are debugging aids and stay hidden
+    /// from the interface unless asked for.
+    pub fn with_debug_overlays(mut self, debug_overlays: bool) -> Self {
+        self.debug_overlays = debug_overlays;
         self
     }
 
@@ -2300,6 +2313,7 @@ impl App {
             scale: self.scale,
             cell: self.cell(),
             staged_link_hover: self.staged_link_hover,
+            debug_overlays: self.debug_overlays,
         };
         // The window ground shows through the 8px round the panes (right and
         // bottom; the sidebar's own padding is the left) and between them.
@@ -2456,8 +2470,9 @@ impl App {
                 iced::widget::container(components::scroll(components::list(rows)).id(PALETTE_LIST))
                     .max_height(PALETTE_HEIGHT),
             ],
-            // The palette shares the prompt's blue offset: both are asked of
-            // the person, not panels they opened to look at.
+            // The design system specifies `accent-shadow` for the command
+            // palette, as it does for a prompt: both are asked of the
+            // person, not panels they opened to look at.
             tokens.accent_shadow,
         )
     }

@@ -82,6 +82,11 @@ enum Command {
         /// by the app, for a decoration theme used everywhere.
         #[arg(long)]
         system_chrome: bool,
+        /// Show development overlays in the UI, such as how many lines a
+        /// pane is scrolled back. They are debugging aids and are not meant
+        /// for normal use.
+        #[arg(long)]
+        debug_overlays: bool,
     },
     /// Fetch the server's own API reference, with its real limits and its full
     /// method and event reference.
@@ -106,7 +111,9 @@ fn main() -> Result<()> {
     }
     let endpoint = launch.endpoint;
 
-    if let Command::Run { session, screenshot, screenshot_after, open, system_chrome } = cli.command {
+    if let Command::Run { session, screenshot, screenshot_after, open, system_chrome, debug_overlays } =
+        cli.command
+    {
         // Resolve before opening a window, so a bad choice is a message and
         // a non-zero exit rather than a blank window.
         let chosen = match session {
@@ -121,7 +128,8 @@ fn main() -> Result<()> {
             after: std::time::Duration::from_millis(screenshot_after),
             open,
         });
-        return chicxulub::ui::run_with(endpoint, chosen, capture, system_chrome).map_err(Into::into);
+        return chicxulub::ui::run_with(endpoint, chosen, capture, system_chrome, debug_overlays)
+            .map_err(Into::into);
     }
 
     let runtime = tokio::runtime::Runtime::new()?;

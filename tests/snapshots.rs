@@ -1633,8 +1633,9 @@ fn scene_with_state(state: &str) -> Scene {
         .info("block:top", reporting(state, serde_json::json!({"app": "cargo"})))
 }
 
-/// The scroll position and the listening ports are small muted text in the
-/// header, between the title and the status icon.
+/// The listening ports are small muted text in the header, between the title
+/// and the status icon. The scroll position takes the same place, but only
+/// under `--debug-overlays`; see the test below.
 #[test]
 fn a_listening_port_and_a_scrolled_back_pane_are_said_in_the_header() {
     let (view, scene) = stacked_scene("block:bottom");
@@ -1651,6 +1652,28 @@ fn a_listening_port_and_a_scrolled_back_pane_are_said_in_the_header() {
     assert_eq!(quiet.ink(chip, tokens().bg), 0.0);
     let loud = stacked_scene("block:bottom").1.info("block:top", info).render("ports-shown");
     assert!(loud.ink(chip, tokens().bg) > 0.0, "the port is said in the header{}", loud.sketch());
+}
+
+/// How far a pane is scrolled back is a debugging aid: its header says so
+/// only under `--debug-overlays`, and only once the pane is scrolled back.
+#[test]
+fn the_scrollback_counter_is_drawn_only_with_debug_overlays() {
+    let (_, cell_h) = ui::cell_size();
+    let view = stacked("block:bottom");
+    let chip = between_title_and_controls(header_of(frame_of(&view, "block:bottom")));
+
+    let (mut hidden, _, _) = scrollable_pane(60);
+    hidden.send_message(wheel("block:bottom", cell_h * 3.0));
+    let render = hidden.render("scrolled-counter-off");
+    assert_eq!(render.ink(chip, tokens().bg), 0.0, "no counter without the flag{}", render.sketch());
+
+    let (shown, _, _) = scrollable_pane(60);
+    let mut shown = shown.debug_overlays();
+    let live = shown.render("scrolled-counter-live");
+    assert_eq!(live.ink(chip, tokens().bg), 0.0, "no counter while at the bottom{}", live.sketch());
+    shown.send_message(wheel("block:bottom", cell_h * 3.0));
+    let render = shown.render("scrolled-counter-on");
+    assert!(render.ink(chip, tokens().bg) > 0.0, "the counter is drawn with the flag{}", render.sketch());
 }
 
 /// A block another client owns says whose size it follows, and a click on

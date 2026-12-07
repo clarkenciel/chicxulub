@@ -806,6 +806,8 @@ pub(crate) struct Panes<'a> {
     pub cell: (f32, f32),
     /// Draw the focused pane's first link as hovered, for `--open link:…`.
     pub staged_link_hover: bool,
+    /// Show the development overlays (`--debug-overlays`).
+    pub debug_overlays: bool,
 }
 
 impl<'a> Panes<'a> {
@@ -868,6 +870,7 @@ impl<'a> Panes<'a> {
             owner,
             block.map_or(0, |block| block.screen.display_offset),
             controls,
+            self.debug_overlays,
         );
         // A click on the header focuses the pane; one on the grid does the
         // same from the grid's own widget.
@@ -1027,6 +1030,7 @@ fn header<'a>(
     owner: Option<String>,
     scrolled: usize,
     controls: bool,
+    debug_overlays: bool,
 ) -> Element<'a, Message> {
     let tokens = tokens();
     let id = pane.block_id.clone();
@@ -1086,9 +1090,10 @@ fn header<'a>(
                 .on_press(Message::OwnBlock(id.clone())),
         );
     }
-    // A scrolled-back pane isn't showing what the program is printing, and
-    // nothing else on screen says so.
-    if scrolled > 0 {
+    // The scrollback counter is a debugging aid, so it is drawn only when
+    // `--debug-overlays` is passed. Nothing else on screen indicates that a
+    // pane is scrolled back.
+    if debug_overlays && scrolled > 0 {
         head = head.push(small(format!("\u{2191}{scrolled}"), rgb(tokens.muted)));
     }
     let ports = ports_label(info);

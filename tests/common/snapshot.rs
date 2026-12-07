@@ -67,6 +67,12 @@ impl Scene {
         }
     }
 
+    /// Turn on the development overlays (`--debug-overlays`).
+    pub fn debug_overlays(mut self) -> Self {
+        self.app = self.app.with_debug_overlays(true);
+        self
+    }
+
     /// The session strip's contents.
     pub fn sessions(mut self, sessions: &[(&str, &str)], current: &str) -> Self {
         let sessions = sessions

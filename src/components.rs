@@ -389,9 +389,10 @@ impl<'a, M: 'a> From<Pressable<'a, M>> for Element<'a, M> {
 
 /// `.rt-dialog`: 560 wide, `bg`, a 1px `line` border, `radius-pane`, clipped.
 ///
-/// `shadow` is the one thing that varies by purpose: `panel_shadow` for the
-/// palette and panels, `accent_shadow` for a prompt, whose blue offset marks
-/// a surface waiting on an answer.
+/// `shadow` is the one thing that varies by purpose: `panel_shadow` for
+/// panels the person opened to look at, `accent_shadow` for the command
+/// palette and for a prompt, whose blue offset marks a surface waiting on an
+/// answer.
 pub fn dialog<'a, M: 'a>(content: impl Into<Element<'a, M>>, shadow: HardShadow) -> Element<'a, M> {
     dialog_sized(content, shadow, metrics::PALETTE_WIDTH)
 }
