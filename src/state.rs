@@ -118,6 +118,33 @@ pub fn default_path() -> Option<PathBuf> {
     locate(std::env::var_os("XDG_STATE_HOME"), std::env::var_os("HOME"))
 }
 
+/// Where a run keeps its state, and whether it may write there. One value
+/// rather than a path and a flag, so that the two cannot disagree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Location {
+    pub path: PathBuf,
+    /// Reading is always allowed; this is only about writing.
+    pub writable: bool,
+}
+
+/// Decides the [`Location`] of a run. A path named on the command line is the
+/// state file itself and is written even by a screenshot run: naming it is
+/// the way to say that this run is meant to touch exactly that file, and it
+/// is what makes persistence testable at all. Without one, the file is the
+/// person's own, and a screenshot run is a test harness rather than a
+/// session, so it must not change what the next real launch remembers.
+pub fn resolve(
+    explicit: Option<PathBuf>,
+    screenshot: bool,
+    xdg_state_home: Option<OsString>,
+    home: Option<OsString>,
+) -> Option<Location> {
+    match explicit {
+        Some(path) => Some(Location { path, writable: true }),
+        None => locate(xdg_state_home, home).map(|path| Location { path, writable: !screenshot }),
+    }
+}
+
 /// Reads the state at `path`. Never fails: whatever is wrong with the file,
 /// the client starts with nothing remembered.
 pub fn load(path: &Path) -> State {
@@ -184,6 +211,10 @@ mod tests {
         dir
     }
 
+    fn os(text: &str) -> Option<OsString> {
+        Some(OsString::from(text))
+    }
+
     fn sample() -> State {
         State {
             recent_panes: vec!["block:b".to_owned(), "block:a".to_owned()],
@@ -224,6 +255,46 @@ mod tests {
         assert_eq!(load(&path), State::default());
         save(&path, &sample()).unwrap();
         assert_eq!(load(&path), sample());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_explicit_path_is_used_in_preference_to_xdg_state_home() {
+        let dir = scratch("explicit-over-xdg");
+        let explicit = dir.join("mine.json");
+        let chosen = resolve(Some(explicit.clone()), false, os("/xdg"), os("/home/dan")).unwrap();
+        assert_eq!(chosen.path, explicit);
+        // And it needs neither variable to exist.
+        assert_eq!(resolve(Some(explicit.clone()), false, None, None).unwrap().path, explicit);
+    }
+
+    #[test]
+    fn an_explicit_path_is_written_even_for_a_screenshot_run() {
+        let explicit = scratch("explicit-screenshot").join("mine.json");
+        let chosen = resolve(Some(explicit), true, os("/xdg"), os("/home/dan")).unwrap();
+        assert!(chosen.writable);
+    }
+
+    #[test]
+    fn without_an_explicit_path_a_screenshot_run_writes_nothing_and_makes_no_directory() {
+        let dir = scratch("screenshot-default");
+        let chosen = resolve(None, true, Some(dir.clone().into_os_string()), None).unwrap();
+        assert_eq!(chosen.path, dir.join("chicxulub").join("state.json"));
+        assert!(!chosen.writable);
+        assert!(!dir.exists(), "deciding must leave no trace");
+        // A real session, by contrast, may write the same file.
+        assert!(resolve(None, false, Some(dir.into_os_string()), None).unwrap().writable);
+    }
+
+    #[test]
+    fn an_explicit_path_in_a_missing_directory_is_silent_to_load_and_made_on_write() {
+        let dir = scratch("explicit-missing-dir");
+        let explicit = dir.join("not").join("yet").join("state.json");
+        let chosen = resolve(Some(explicit.clone()), true, None, None).unwrap();
+        assert_eq!(load(&chosen.path), State::default());
+        assert!(!dir.exists(), "loading must not create the directory");
+        save(&chosen.path, &sample()).unwrap();
+        assert_eq!(load(&explicit), sample());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -373,7 +444,6 @@ mod tests {
 
     #[test]
     fn the_path_follows_xdg_state_home_then_home_and_ignores_a_relative_one() {
-        let os = |text: &str| Some(OsString::from(text));
         assert_eq!(
             locate(os("/xdg"), os("/home/dan")),
             Some(PathBuf::from("/xdg/chicxulub/state.json"))

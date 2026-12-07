@@ -87,6 +87,12 @@ enum Command {
         /// for normal use.
         #[arg(long)]
         debug_overlays: bool,
+        /// Override where the client keeps its state (recent panes, recent
+        /// actions, the sidebar). PATH is the state file itself, not a
+        /// directory. Mainly for testing: with it, even a `--screenshot` run
+        /// writes to PATH, and without it a screenshot run writes nothing.
+        #[arg(long, value_name = "PATH")]
+        state: Option<std::path::PathBuf>,
     },
     /// Fetch the server's own API reference, with its real limits and its full
     /// method and event reference.
@@ -111,7 +117,7 @@ fn main() -> Result<()> {
     }
     let endpoint = launch.endpoint;
 
-    if let Command::Run { session, screenshot, screenshot_after, open, system_chrome, debug_overlays } =
+    if let Command::Run { session, screenshot, screenshot_after, open, system_chrome, debug_overlays, state } =
         cli.command
     {
         // Resolve before opening a window, so a bad choice is a message and
@@ -128,7 +134,7 @@ fn main() -> Result<()> {
             after: std::time::Duration::from_millis(screenshot_after),
             open,
         });
-        return chicxulub::ui::run_with(endpoint, chosen, capture, system_chrome, debug_overlays)
+        return chicxulub::ui::run_with(endpoint, chosen, capture, system_chrome, debug_overlays, state)
             .map_err(Into::into);
     }
 

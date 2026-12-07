@@ -54,7 +54,7 @@ const SETTINGS_HEIGHT: f32 = 460.0;
 const PALETTE_HEIGHT: f32 = 420.0;
 
 pub fn run(endpoint: String) -> iced::Result {
-    run_with(endpoint, None, None, false, false)
+    run_with(endpoint, None, None, false, false, None)
 }
 
 /// [`run`], optionally showing a particular session (an id already resolved
@@ -66,6 +66,7 @@ pub fn run_with(
     capture: Option<crate::capture::Capture>,
     system_chrome: bool,
     debug_overlays: bool,
+    state_file: Option<std::path::PathBuf>,
 ) -> iced::Result {
     // The window's scale factor decides how a cell rounds to device pixels,
     // and iced only hands it over as a task, so ask as the app starts.
@@ -85,13 +86,16 @@ pub fn run_with(
             };
             // Reading it cannot fail: a bad file is one line on stderr and an
             // empty start.
-            let path = state::default_path();
-            let remembered = path.as_deref().map(state::load).unwrap_or_default();
+            let location = state::resolve(
+                state_file.clone(),
+                capture.is_some(),
+                std::env::var_os("XDG_STATE_HOME"),
+                std::env::var_os("HOME"),
+            );
+            let remembered = location.as_ref().map(|at| state::load(&at.path)).unwrap_or_default();
             (
                 App::new(endpoint.clone())
-                    .with_state(path, remembered)
-                    // Only a real session remembers anything.
-                    .with_state_persistence(capture.is_none())
+                    .with_state(location, remembered)
                     .requesting(session.clone())
                     .with_system_chrome(system_chrome)
                     .with_debug_overlays(debug_overlays),
@@ -353,13 +357,10 @@ pub struct App {
     submit_pending: bool,
     /// What is remembered between runs, as far as this run has changed it.
     state: state::State,
-    /// Where it is kept. `None` for an app that is not to touch the disk,
-    /// which is every one a test builds.
-    state_path: Option<std::path::PathBuf>,
-    /// Whether this run may write `state` at all. A screenshot run is a test
-    /// harness and not a session, so nothing it does should change what the
-    /// next real launch remembers.
-    persist_state: bool,
+    /// Where it is kept, and whether this run may write it. `None` for an app
+    /// that is not to touch the disk, which is every one a test builds. One
+    /// value, so that a path and a permission to write it cannot disagree.
+    state_location: Option<state::Location>,
     /// Whether `state` has changed since it was last written.
     state_dirty: bool,
     /// The pane last seen with focus, so that moving focus is noticed once.
@@ -629,35 +630,27 @@ impl App {
             sent_targets: None,
             submit_pending: false,
             state: state::State::default(),
-            state_path: None,
-            persist_state: true,
+            state_location: None,
             state_dirty: false,
             last_focused: None,
         }
     }
 
-    /// Start from what was remembered last time, and keep it at `path`. Only
-    /// `run` does this: an app built any other way neither reads nor writes
-    /// the person's state.
-    pub fn with_state(mut self, path: Option<std::path::PathBuf>, state: state::State) -> Self {
+    /// Start from what was remembered last time, and keep it at `location`.
+    /// Only `run` does this: an app built any other way neither reads nor
+    /// writes the person's state. A location that is not writable still
+    /// opens the app as the person left things; it just never saves.
+    pub fn with_state(mut self, location: Option<state::Location>, state: state::State) -> Self {
         self.sidebar_open = !state.sidebar_collapsed;
         self.state = state;
-        self.state_path = path;
-        self
-    }
-
-    /// Says whether this run may write the remembered state. Reading it is
-    /// unaffected, so a run that may not write still opens as the person left
-    /// things.
-    pub fn with_state_persistence(mut self, persist: bool) -> Self {
-        self.persist_state = persist;
+        self.state_location = location;
         self
     }
 
     /// Where the state may be written: the path, unless this run is not to
     /// write. Every write goes through here, so no path can forget the rule.
     fn writable_state_path(&self) -> Option<&std::path::Path> {
-        self.state_path.as_deref().filter(|_| self.persist_state)
+        self.state_location.as_ref().filter(|at| at.writable).map(|at| at.path.as_path())
     }
 
     /// Which session to show at the start, as an id already resolved against
@@ -4062,7 +4055,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("chicxulub").join("state.json");
 
-        let mut app = App::new("unix:///none".to_owned()).with_state(Some(path.clone()), state::State::default());
+        let location = |path: &std::path::Path, writable| Some(state::Location { path: path.to_owned(), writable });
+        let mut app = App::new("unix:///none".to_owned()).with_state(location(&path, true), state::State::default());
         assert!(app.sidebar_open);
         let _ = app.update(Message::Perform(Action::ToggleSidebar));
         app.remember_action("pane.zoom");
@@ -4073,7 +4067,7 @@ mod tests {
         let remembered = state::load(&path);
         assert!(remembered.sidebar_collapsed);
         assert_eq!(remembered.recent_actions, vec!["pane.zoom"]);
-        let restarted = App::new("unix:///none".to_owned()).with_state(Some(path), remembered);
+        let restarted = App::new("unix:///none".to_owned()).with_state(location(&path, true), remembered);
         assert!(!restarted.sidebar_open, "the sidebar comes back as it was left");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4084,9 +4078,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("chicxulub").join("state.json");
 
-        let mut app = App::new("unix:///none".to_owned())
-            .with_state(Some(path.clone()), state::State::default())
-            .with_state_persistence(false);
+        let location = |writable| Some(state::Location { path: path.clone(), writable });
+        let mut app = App::new("unix:///none".to_owned()).with_state(location(false), state::State::default());
         let _ = app.update(Message::Perform(Action::ToggleSidebar));
         app.remember_action("pane.zoom");
         assert!(app.state_dirty, "the change is noticed, as in any run");
@@ -4098,7 +4091,7 @@ mod tests {
 
         // And the same app, allowed to, does write: the test above is not
         // passing for want of a path.
-        let mut app = app.with_state_persistence(true);
+        let mut app = app.with_state(location(true), state::State::default());
         app.remember_action("pane.close");
         let _ = app.update(Message::CloseRequested);
         assert!(path.exists());
