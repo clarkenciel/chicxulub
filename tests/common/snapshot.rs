@@ -655,12 +655,58 @@ fn claim(name: &str) {
     assert!(fresh, "two renders are both called {name:?}: give one another name");
 }
 
-/// Where every render is written. Under `target`, so it is never committed and
-/// always the newest run.
+/// Where every render of this process is written. Under `target`, so it is
+/// never committed.
+///
+/// The directory belongs to this process alone, and that is the fix for a
+/// flake that looked like a half-written PNG. Two test processes at once (two
+/// `cargo test` runs, or the snapshot and icon binaries run by hand) used to
+/// share `target/snapshots/<name>/`: one cleared and rewrote a render while
+/// the other was reading it, and the reader failed with `UnexpectedEof` in
+/// `read_png`. `claim` only stops duplicate names within one process, and
+/// `iced_test` finishes its write before `matches_image` returns, so the
+/// partial file was always another process's. Nothing is waited for here,
+/// because nothing else can touch the directory.
 fn output_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("snapshots")
+    use std::sync::OnceLock;
+
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join("snapshots");
+        sweep_dead(&root);
+        root.join(format!("pid-{}", std::process::id()))
+    })
+    .clone()
+}
+
+/// Removes the output directories of processes that have exited, so a run's
+/// renders stay around to be looked at until the next run, without the
+/// directory growing for ever. A live process's directory is never touched.
+fn sweep_dead(root: &Path) {
+    // Without `/proc` there is no telling who is alive, so nothing is swept.
+    if !Path::new("/proc/self").exists() {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(pid) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.strip_prefix("pid-"))
+        else {
+            // The flat layout of before: renders no process owns.
+            let _ = std::fs::remove_dir_all(&path);
+            continue;
+        };
+        if !Path::new("/proc").join(pid).exists() {
+            let _ = std::fs::remove_dir_all(&path);
+        }
+    }
 }
 
 /// Where the opt-in baselines live.

@@ -19,6 +19,34 @@ repeat them.
 
 ---
 
+## 2026-12-06 — The snapshot suite was not flaky; two of them were racing in one directory
+
+**What we found.** The snapshot suite failed 23 of 176 on one run and passed the next, with no
+change in between. Every failure was `read_png` panicking with `UnexpectedEof` on a PNG header.
+The obvious reading, and the one written into the brief to fix it, was that the test read a render
+that `iced_test` had not finished writing, and that load widened the window.
+
+**That reading was wrong, and checking it was what found the real cause.** `iced_test`'s
+`matches_image` writes the file synchronously on the calling thread, so within one process a scan
+can never see a partial file. Load alone never reproduced the failure — three runs with 48 busy
+loops and 64 test threads all passed. Running the suite binary *three times at once* failed
+instantly, every time. Each process wrote to the same `target/snapshots/<name>/` and each one
+deletes the existing renders before writing its own, so one process truncated a file another was
+reading.
+
+**Why it matters.** The trigger was our own way of working: several agents in one checkout, each
+running `cargo test`. Cargo serialises the build behind its lock and then lets the test binaries
+run concurrently, so "two agents are busy" silently became "two processes share an output
+directory". It also means the symptom correlated with load without load being the cause, which is
+exactly the sort of coincidence that makes a suite get labelled flaky and then ignored.
+
+**What changed.** Each process writes to `target/snapshots/pid-<pid>/`, and on first use sweeps
+directories whose pid is gone from `/proc`, so the last run's renders stay around to look at and
+nothing accumulates. No `IEND` check and no wait-for-stable-size: those would have waited on files
+that are never partial, and would have hidden a genuinely corrupt PNG instead of reporting it.
+Three suites at once now pass 176/176 each. Still shared, and still able to clobber: the committed
+baselines under `tests/snapshots/`, which two concurrent runs in `update` mode would fight over.
+
 ## 2026-12-06 — cosmic-text shapes an ASCII word with its first letter's attributes
 
 **What we found.** The palette underlines the letters a query matched. For `chicx` against
