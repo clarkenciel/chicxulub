@@ -19,6 +19,29 @@ repeat them.
 
 ---
 
+## 2026-12-19 — A wheel event's size is ours to count; the server only counts events
+
+**What we found.** Scrolling Claude Code, or anything else that asked for the mouse, raced away
+on a trackpad. The client forwarded each wheel event unchanged, with its delta in pixels, and
+trusted the server to scale it. Measured, the server doesn't scale anything: `line` −1, `line`
+−3, `pixel` −1 and `pixel` −100 each become exactly one report to the program. A trackpad sends
+dozens of events of a few pixels each per swipe, so every few pixels became a full wheel notch,
+and the program then scrolled its own three-or-so lines for each one. The same probe found a
+second quiet gap: every report claimed the pointer was at cell 1,1, because `wheel` takes an
+undocumented `x`/`y` the client never sent.
+
+**Why it matters.** A field the schema calls a delta reads as a magnitude, and nothing in the
+protocol says otherwise. A schema shows a field's shape, not what the other end does with its
+value. Finding out took one probe that sent five sizes and counted what came out.
+
+**What changed.** The UI keeps a per-pane carry of wheel turn in notches, where a notch of pixels
+is as far as one wheel notch scrolls the client's own scrollback (`ROWS_PER_NOTCH` rows), and
+sends one one-notch `wheel` per whole notch, at the pointer's cell. A turn the other way drops the
+carry so a leftover never eats a reversal. The wheel now goes to any program holding the mouse,
+not only the alternate screen, since a program can ask for the mouse on the primary screen too; Shift
+keeps it for the scrollback. The probe's results are in
+[protocol-findings.md](./protocol-findings.md), under open question 3.
+
 ## 2026-12-06 — The snapshot suite was not flaky; two of them were racing in one directory
 
 **What we found.** The snapshot suite failed 23 of 176 on one run and passed the next, with no

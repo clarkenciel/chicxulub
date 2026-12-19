@@ -545,6 +545,8 @@ fn wheel(block_id: &str, pixels: f32) -> Message {
     Message::Wheel {
         block_id: block_id.to_owned(),
         delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: pixels },
+        cell: (0, 0),
+        shift: false,
     }
 }
 

@@ -271,6 +271,11 @@ pub struct App {
     /// pixels, from 0 up to one cell. The whole-line part of the scroll lives
     /// in the block's own grid, which is what pins it as output arrives.
     scroll: HashMap<String, f32>,
+    /// The part of a wheel turn not yet sent to each block's program, in
+    /// notches, sideways and down. The program is sent one report per whole
+    /// notch, so a trackpad's stream of small deltas adds up to a notch
+    /// rather than each being one.
+    wheel_carry: HashMap<String, (f32, f32)>,
     /// What each key does, and the sequence being typed. The keymap is the
     /// server's, built from this client's own actions and defaults, the
     /// configuration file, and the person's own shortcuts.
@@ -429,10 +434,14 @@ pub enum Message {
     /// Take the block's size from this client (`session.own_block`, `take`).
     OwnBlock(String),
     /// The wheel turned over a pane: local scrollback, or the program's own
-    /// scrolling while it holds the alternate screen.
+    /// scrolling while it holds the alternate screen or the mouse. `cell` is
+    /// the one under the pointer, and `shift` takes the wheel back from a
+    /// program that has the mouse, for the scrollback.
     Wheel {
         block_id: String,
         delta: ScrollDelta,
+        cell: (u32, u32),
+        shift: bool,
     },
     /// The pointer did something to a block's selection.
     Select { block_id: String, op: SelectOp },
@@ -599,6 +608,7 @@ impl App {
             status: "connecting…".to_owned(),
             connected: false,
             scroll: HashMap::new(),
+            wheel_carry: HashMap::new(),
             link_under: None,
             staged_link_hover: false,
             keys: Dispatcher::default(),
@@ -1070,7 +1080,9 @@ impl App {
                 self.send(Command::ResizeLayer { layer_id, bounds });
             }
             Message::OwnBlock(block_id) => self.send(Command::Own(block_id)),
-            Message::Wheel { block_id, delta } => self.wheel(&block_id, delta),
+            Message::Wheel { block_id, delta, cell, shift } => {
+                self.wheel(&block_id, delta, cell, shift);
+            }
             Message::FocusBlock(block_id) => {
                 // A click on another pane (or its header) ends a selection.
                 self.clear_selections_except(Some(&block_id));
@@ -3214,20 +3226,48 @@ impl App {
     /// scrollback, which is local and never reaches the server. On the
     /// alternate screen there is no scrollback to show and the wheel belongs
     /// to the program, so it goes to the server as a `wheel` block event.
-    fn wheel(&mut self, block_id: &str, delta: ScrollDelta) {
+    /// A wheel turn over a pane.
+    ///
+    /// A program that holds the alternate screen, or asked for the mouse, is
+    /// sent the turn; Shift keeps it for the scrollback where there is one.
+    /// The server sends the program one report per event whatever its size,
+    /// so the turn is counted out here in whole notches and sent as that
+    /// many one-notch events. A notch of pixels is as far as one notch of a
+    /// wheel scrolls the scrollback, so a trackpad moves a program and the
+    /// scrollback at the same pace.
+    fn wheel(&mut self, block_id: &str, delta: ScrollDelta, (x, y): (u32, u32), shift: bool) {
         let Some(block) = self.blocks.get(block_id) else { return };
-        if block.screen.alt_screen {
-            let (delta_x, delta_y, delta_mode) = wheel_event(delta);
-            self.send(Command::Wheel {
-                block_id: block_id.to_owned(),
-                delta_x,
-                delta_y,
-                delta_mode,
-            });
+        let screen = &block.screen;
+        let to_program = screen.alt_screen || (screen.mouse_reporting && !shift);
+        if !to_program {
+            let rows = screen.rows.max(1);
+            self.scroll_by(block_id, scroll_pixels(delta, rows, self.cell().1));
             return;
         }
-        let rows = block.screen.rows.max(1);
-        self.scroll_by(block_id, scroll_pixels(delta, rows, self.cell().1));
+        let cap = screen.rows.max(1) as i32;
+        let cell_h = self.cell().1;
+        let carry = self.wheel_carry.entry(block_id.to_owned()).or_default();
+        let (across, down) = take_notches(carry, wheel_notches(delta, cell_h), cap);
+        let one = |delta_x: f32, delta_y: f32| Command::Wheel {
+            block_id: block_id.to_owned(),
+            wheel: crate::proto::Wheel {
+                delta_x,
+                delta_y,
+                delta_mode: DeltaMode::Line,
+                x: Some(x),
+                y: Some(y),
+            },
+        };
+        let mut commands = Vec::new();
+        for _ in 0..down.unsigned_abs() {
+            commands.push(one(0.0, down.signum() as f32));
+        }
+        for _ in 0..across.unsigned_abs() {
+            commands.push(one(across.signum() as f32, 0.0));
+        }
+        for command in commands {
+            self.send(command);
+        }
     }
 
     /// Moves a block's view `up_px` pixels back through its scrollback.
@@ -3445,14 +3485,38 @@ fn scroll_pixels(delta: ScrollDelta, rows: usize, cell_h: f32) -> f32 {
     }
 }
 
-/// A wheel turn as Rex's `wheel` block event spells it: `delta_y` positive
-/// scrolls down and `delta_x` positive scrolls right, which is the opposite of
-/// iced's signs on both axes.
-fn wheel_event(delta: ScrollDelta) -> (f32, f32, DeltaMode) {
+/// A wheel turn in notches, as Rex's `wheel` block event signs it: down
+/// positive and right positive, the opposite of iced on both axes. A notch
+/// of pixels is as far as a wheel's notch scrolls the scrollback.
+fn wheel_notches(delta: ScrollDelta, cell_h: f32) -> (f32, f32) {
     match delta {
-        ScrollDelta::Lines { x, y } => (-x, -y, DeltaMode::Line),
-        ScrollDelta::Pixels { x, y } => (-x, -y, DeltaMode::Pixel),
+        ScrollDelta::Lines { x, y } => (-x, -y),
+        ScrollDelta::Pixels { x, y } => {
+            let notch = ROWS_PER_NOTCH * cell_h.max(1.0);
+            (-x / notch, -y / notch)
+        }
     }
+}
+
+/// Adds a turn to what was carried, and takes out the whole notches, at most
+/// `cap` each way. A turn the other way drops what was carried first, so
+/// half a notch left over going down never eats the start of going up.
+fn take_notches(carry: &mut (f32, f32), (x, y): (f32, f32), cap: i32) -> (i32, i32) {
+    let axis = |carried: &mut f32, add: f32| {
+        if !add.is_finite() {
+            return 0;
+        }
+        if add != 0.0 && carried.signum() != add.signum() {
+            *carried = 0.0;
+        }
+        *carried += add;
+        // A hair over, so a sum of small deltas that should land exactly on
+        // a notch is not lost to rounding just short of it.
+        let whole = (*carried + carried.signum() * 1e-4).trunc();
+        *carried -= whole;
+        (whole as i32).clamp(-cap, cap)
+    };
+    (axis(&mut carry.0, x), axis(&mut carry.1, y))
 }
 
 /// One cell in pixels. Public because a snapshot test has to know where a
@@ -4167,5 +4231,91 @@ mod tests {
         assert!(app.state_dirty);
         let _ = app.update(Message::CloseRequested);
         assert!(!app.state_dirty, "and does not keep asking to");
+    }
+
+    /// A block whose program has turned on SGR mouse reporting, on the
+    /// primary screen rather than the alternate one.
+    fn rig_with_mouse_program() -> Rig {
+        let mut rig = Rig::with_sessions();
+        let mut terminal = crate::terminal::Terminal::new(80, 24);
+        terminal.feed(b"\x1b[?1002h\x1b[?1006h");
+        let shared = Arc::new(backend::Shared::new(terminal));
+        rig.send(Message::Backend(backend::Event::Block { block_id: "b1".to_owned(), shared }));
+        rig.sent();
+        rig
+    }
+
+    fn wheels(sent: &[Command]) -> Vec<(f32, f32, Option<u32>, Option<u32>)> {
+        sent.iter()
+            .filter_map(|command| match command {
+                Command::Wheel { wheel, .. } => Some((wheel.delta_x, wheel.delta_y, wheel.x, wheel.y)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_trackpad_scrolls_a_mouse_program_a_notch_at_a_time_not_an_event_at_a_time() {
+        let mut rig = rig_with_mouse_program();
+        let (_, cell_h) = cell_size();
+        // A trackpad's swipe back: a stream of small deltas adding up to just
+        // under one notch's worth of scrollback.
+        let step = cell_h / 4.0;
+        let under = (ROWS_PER_NOTCH * 4.0) as usize - 1;
+        for _ in 0..under {
+            rig.send(Message::Wheel {
+                block_id: "b1".to_owned(),
+                delta: ScrollDelta::Pixels { x: 0.0, y: step },
+                cell: (4, 2),
+                shift: false,
+            });
+        }
+        assert_eq!(wheels(&rig.sent()), vec![], "not yet a notch: before this, {under} reports");
+
+        rig.send(Message::Wheel {
+            block_id: "b1".to_owned(),
+            delta: ScrollDelta::Pixels { x: 0.0, y: step },
+            cell: (4, 2),
+            shift: false,
+        });
+        assert_eq!(
+            wheels(&rig.sent()),
+            vec![(0.0, -1.0, Some(4), Some(2))],
+            "one notch up, at the pointer's cell"
+        );
+    }
+
+    #[test]
+    fn a_wheel_notch_is_one_report_and_shift_keeps_the_wheel_for_the_scrollback() {
+        let mut rig = rig_with_mouse_program();
+        rig.send(Message::Wheel {
+            block_id: "b1".to_owned(),
+            delta: ScrollDelta::Lines { x: 0.0, y: -3.0 },
+            cell: (0, 0),
+            shift: false,
+        });
+        assert_eq!(wheels(&rig.sent()).len(), 3, "three notches down are three reports");
+
+        rig.send(Message::Wheel {
+            block_id: "b1".to_owned(),
+            delta: ScrollDelta::Lines { x: 0.0, y: 1.0 },
+            cell: (0, 0),
+            shift: true,
+        });
+        assert_eq!(wheels(&rig.sent()), vec![], "Shift scrolls this client's own scrollback");
+    }
+
+    #[test]
+    fn a_turn_back_is_not_eaten_by_what_was_carried_the_other_way() {
+        let mut carry = (0.0, 0.0);
+        assert_eq!(take_notches(&mut carry, (0.0, 0.9), 10), (0, 0));
+        // Reversing starts again from nothing, so the turn up counts in full
+        // rather than first paying back the 0.9 down.
+        assert_eq!(take_notches(&mut carry, (0.0, -1.0), 10), (0, -1));
+        // Whole notches come out at once, up to the cap.
+        assert_eq!(take_notches(&mut carry, (0.0, 2.5), 10), (0, 2));
+        assert_eq!(take_notches(&mut carry, (0.0, 0.5), 10), (0, 1));
+        assert_eq!(take_notches(&mut carry, (0.0, 100.0), 10), (0, 10));
+        assert_eq!(take_notches(&mut carry, (f32::NAN, 0.0), 10), (0, 0));
     }
 }

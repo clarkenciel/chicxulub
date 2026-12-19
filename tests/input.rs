@@ -355,6 +355,8 @@ fn the_wheel_reaches_a_program_that_asked_for_the_mouse() {
             delta_x: 0.0,
             delta_y: -1.0,
             delta_mode: chicxulub::proto::DeltaMode::Line,
+            x: Some(4),
+            y: Some(2),
         });
         control
             .call(
@@ -371,9 +373,10 @@ fn the_wheel_reaches_a_program_that_asked_for_the_mouse() {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         loop {
             let text = screen_text(&control, &session_id, &block_id).await;
-            // SGR mouse: ESC [ < 64 ; col ; row M for a wheel turn up. `cat
+            // SGR mouse: ESC [ < 64 ; col ; row M for a wheel turn up, at the
+            // cell it was sent with, counted from 1. `cat
             // -v` prints the escape as `^[`.
-            if text.contains("^[[<64;") {
+            if text.contains("^[[<64;5;3M") {
                 println!("the wheel arrived as an SGR mouse report: {}", text.trim());
                 break;
             }

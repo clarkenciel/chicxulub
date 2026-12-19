@@ -271,9 +271,14 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
             // The wheel goes to the pane under the pointer, focused or not,
             // the way every other terminal does it.
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                let cell = cursor
+                    .position()
+                    .map_or((0, 0), |position| self.report_cell(position, bounds));
                 shell.publish(Message::Wheel {
                     block_id: self.block_id.clone(),
                     delta: *delta,
+                    cell,
+                    shift: state.modifiers.shift(),
                 });
                 shell.capture_event();
             }
@@ -309,6 +314,13 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
 }
 
 impl GridBody<'_> {
+    /// The cell a pointer position is over, as the program counts cells: from
+    /// 0 at the top-left of the screen, clamped to it.
+    fn report_cell(&self, position: Point, bounds: Rectangle) -> (u32, u32) {
+        let (col, row, _, _) = self.locate(position, bounds);
+        (col as u32, row.max(0) as u32)
+    }
+
     /// The link under the pointer, as its number in [`Cell::link`] and the
     /// link itself. Every cell of a link shares the number, so lighting that
     /// number lights the whole link.

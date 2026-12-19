@@ -182,6 +182,16 @@ each confirmed by sending a bad value and reading the error.
 | `delta_y` | How far to scroll up or down. Positive scrolls down |
 | `delta_mode` | The unit of the deltas: `pixel`, `line`, or `page`. An unknown value fails with `unknown wheel delta mode` |
 
+**One `wheel` event is one report, whatever its delta.** Measured against a program in SGR mouse
+mode: `line` −1, `line` −3, `pixel` −1, `pixel` −16 and `pixel` −100 each produced exactly one
+`ESC [ < 64 ; … M`. The magnitude is not read at all, so a client must count notches itself and
+send one event per notch: forwarding a trackpad's stream of small pixel deltas as-is makes every
+few pixels a full notch for the program.
+
+**`wheel` also takes `x` and `y`**, though no schema lists them: the cell under the pointer, from
+0, the same as `mouse`'s. Without them every report says the pointer is at the first cell. A
+`wheel` with `x: 5, y: 7` arrived as `ESC [ < 64 ; 6 ; 8 M`.
+
 **`paste`** is `{"text": "..."}`. **`focus`** is `{"action": "in"}` or `{"action": "out"}`.
 
 Every field is optional: `block.event` with an empty `payload` succeeds, and the server ignores

@@ -91,12 +91,23 @@ pub enum ClientBlockEvent {
 
 /// A wheel turn. `delta_y` positive scrolls down and `delta_x` positive
 /// scrolls right.
-#[derive(Debug, Clone, Copy, Serialize)]
+///
+/// The server sends the program **one** report per event, however large the
+/// delta, so a client that wants a turn of three notches sends three.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 pub struct Wheel {
     pub delta_x: f32,
     pub delta_y: f32,
     /// The unit the deltas are in.
     pub delta_mode: DeltaMode,
+    /// The cell under the pointer, from 0 at the block's top-left. Not in the
+    /// server's published schema, but read: without it every report says the
+    /// pointer was at the first cell, and a program with several scrollable
+    /// parts scrolls the wrong one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub x: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub y: Option<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]

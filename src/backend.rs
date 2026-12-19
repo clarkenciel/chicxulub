@@ -13,7 +13,7 @@ use crate::data::{
 use crate::keymap::{KeyEvent, Keymap};
 use crate::prompt::{self, Prompt};
 use crate::proto::{
-    self, BlockEvent, ClientBlockEvent, ClientInfo, DeltaMode, EventMessage, Wheel,
+    self, BlockEvent, ClientBlockEvent, ClientInfo, EventMessage, Wheel,
 };
 use crate::session::{SessionSummary, SessionView};
 use crate::stream::{RexMessage, TerminalItem, TerminalStream};
@@ -54,9 +54,10 @@ pub enum Command {
     /// sequence.
     Key { event: KeyEvent, prefix: Vec<String> },
     Paste(String),
-    /// The wheel, for a program holding the alternate screen. Scrollback is
-    /// the client's own business and never comes through here.
-    Wheel { block_id: String, delta_x: f32, delta_y: f32, delta_mode: DeltaMode },
+    /// The wheel, for the program in a block: one that holds the alternate
+    /// screen or asked for the mouse. Scrollback is the client's own business
+    /// and never comes through here. One command is one report to the program.
+    Wheel { block_id: String, wheel: Wheel },
     FocusBlock(String),
     FocusWindow(String),
     /// A pane's new size. Applied once this client owns the block.
@@ -1925,8 +1926,7 @@ impl Backend {
                 None => Ok(()),
             },
 
-            Command::Wheel { block_id, delta_x, delta_y, delta_mode } => {
-                let wheel = Wheel { delta_x, delta_y, delta_mode };
+            Command::Wheel { block_id, wheel } => {
                 self.block_event(&block_id, ClientBlockEvent::Wheel(wheel)).await
             }
 
@@ -2524,6 +2524,7 @@ fn names_session(payload: Option<&Value>, session_id: &str) -> bool {
         .and_then(Value::as_str);
     direct == Some(session_id) || nested == Some(session_id)
 }
+
 #[cfg(test)]
 mod tests {
     use super::*;
