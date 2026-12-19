@@ -196,6 +196,9 @@ few pixels a full notch for the program.
 and release (`ESC [ < 0 ; 5 ; 3 M`, `… 32 ; 7 ; 3 M`, `… 0 ; 7 ; 3 m` in mode 1002). A
 `modifiers` field is ignored.
 
+**A shell flavor's `cwd` option that names no directory is not an error**: the block starts, in
+the home directory. So passing a pane's directory to a new one is safe even when it has gone.
+
 **`paste`** is `{"text": "..."}`. **`focus`** is `{"action": "in"}` or `{"action": "out"}`.
 
 Every field is optional: `block.event` with an empty `payload` succeeds, and the server ignores

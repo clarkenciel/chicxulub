@@ -1259,6 +1259,7 @@ impl Backend {
                     Direction::Up => ("vertical", "before"),
                     Direction::Down | Direction::Auto => ("vertical", "after"),
                 };
+                let shell = self.shell_beside(focused.as_deref()).await;
                 self.control
                     .call(
                         "session.new_split",
@@ -1267,9 +1268,7 @@ impl Backend {
                             "anchor_id": focused,
                             "direction": axis,
                             "side": side,
-                            "layout": {
-                                "block": { "flavor": "com.superlogical.terminal.shell" }
-                            },
+                            "layout": shell,
                             "focus": true,
                         }),
                     )
@@ -1359,20 +1358,17 @@ impl Backend {
                 .await
                 .map(|_| ()),
 
-            Action::NewTab => self
-                .control
-                .call(
-                    "session.new_window",
-                    json!({
-                        "session_id": session_id,
-                        "layout": {
-                            "block": { "flavor": "com.superlogical.terminal.shell" }
-                        },
-                        "focus": true,
-                    }),
-                )
-                .await
-                .map(|_| ()),
+            // In the directory of the pane that had focus, as a split is.
+            Action::NewTab => {
+                let shell = self.shell_beside(focused.as_deref()).await;
+                self.control
+                    .call(
+                        "session.new_window",
+                        json!({ "session_id": session_id, "layout": shell, "focus": true }),
+                    )
+                    .await
+                    .map(|_| ())
+            }
 
             Action::CloseTab if self.view.windows.len() == 1 => self.close_session().await,
             Action::CloseTab => self
@@ -1474,6 +1470,42 @@ impl Backend {
             | Action::RenameSession
             | Action::ForwardKey => Ok(()),
         }
+    }
+
+    /// A `layout` of one new shell, started in the directory of the pane it
+    /// is opened from, when that is known.
+    async fn shell_beside(&self, block_id: Option<&str>) -> Value {
+        let mut block = json!({ "flavor": "com.superlogical.terminal.shell" });
+        if let Some(cwd) = match block_id {
+            Some(block_id) => self.pane_cwd(block_id).await,
+            None => None,
+        } {
+            block["options"] = json!({ "cwd": cwd });
+        }
+        json!({ "block": block })
+    }
+
+    /// Where a terminal pane's program is now, so a pane opened from it can
+    /// start there.
+    ///
+    /// The foreground process's directory, from the server's own look at the
+    /// process table, rather than the OSC 7 one the shell last reported: not
+    /// every shell reports one (zsh does not by default), and after an `ssh`
+    /// the report is the other machine's, a path that means nothing to a
+    /// shell started here. The shell itself stands in when there is no
+    /// foreground process to read. Best effort: a directory the server cannot
+    /// start in is no failure, it starts the shell at home instead.
+    async fn pane_cwd(&self, block_id: &str) -> Option<String> {
+        let block = self.view.windows.iter().find_map(|window| window.block(block_id))?;
+        if !block.is_terminal() {
+            return None;
+        }
+        let reply = self
+            .control
+            .call_block("com.superlogical.terminal.process", &self.session_id, block_id, json!({}))
+            .await
+            .ok()?;
+        process_cwd(&reply.payload)
     }
 
     /// Whether the panes are wider than they are tall, for an `auto` split.
@@ -2538,9 +2570,40 @@ fn names_session(payload: Option<&Value>, session_id: &str) -> bool {
     direct == Some(session_id) || nested == Some(session_id)
 }
 
+/// The directory in a `com.superlogical.terminal.process` reply: the
+/// foreground process's, or the terminal's own program's when there is no
+/// foreground process to read.
+fn process_cwd(reply: &Value) -> Option<String> {
+    ["foreground", "child"].into_iter().find_map(|which| {
+        reply
+            .get(which)?
+            .get("cwd")?
+            .as_str()
+            .filter(|cwd| !cwd.is_empty())
+            .map(str::to_owned)
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_pane_starts_where_the_foreground_process_is() {
+        let reply = json!({
+            "child": { "pid": 1, "name": "zsh", "cwd": "/home/me" },
+            "foreground": { "pid": 2, "name": "vim", "cwd": "/home/me/src" },
+        });
+        assert_eq!(process_cwd(&reply).as_deref(), Some("/home/me/src"));
+
+        // No foreground to read: the shell itself.
+        let reply = json!({ "child": { "pid": 1, "name": "zsh", "cwd": "/home/me" } });
+        assert_eq!(process_cwd(&reply).as_deref(), Some("/home/me"));
+
+        // Another user's process, whose directory can't be read.
+        let reply = json!({ "foreground": { "pid": 2, "name": "sudo" }, "child": null });
+        assert_eq!(process_cwd(&reply), None);
+    }
 
     fn pane_resize(before: &str, ratio: f32) -> Command {
         Command::ResizePane {
