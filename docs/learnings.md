@@ -26,9 +26,11 @@ on a trackpad. The client forwarded each wheel event unchanged, with its delta i
 trusted the server to scale it. Measured, the server doesn't scale anything: `line` −1, `line`
 −3, `pixel` −1 and `pixel` −100 each become exactly one report to the program. A trackpad sends
 dozens of events of a few pixels each per swipe, so every few pixels became a full wheel notch,
-and the program then scrolled its own three-or-so lines for each one. The same probe found a
-second quiet gap: every report claimed the pointer was at cell 1,1, because `wheel` takes an
-undocumented `x`/`y` the client never sent.
+and the program then scrolled its own three-or-so lines for each one. The same probe found two
+other quiet gaps: every report claimed the pointer was at cell 1,1, because `wheel` takes an
+undocumented `x`/`y` the client never sent, and clicks never reached a program that asked for the
+mouse at all. A grid comment said so ("sends no clicks on to the program yet"), and that is why
+selecting in Kakoune or Claude Code did nothing.
 
 **Why it matters.** A field the schema calls a delta reads as a magnitude, and nothing in the
 protocol says otherwise. A schema shows a field's shape, not what the other end does with its
@@ -39,7 +41,10 @@ is as far as one wheel notch scrolls the client's own scrollback (`ROWS_PER_NOTC
 sends one one-notch `wheel` per whole notch, at the pointer's cell. A turn the other way drops the
 carry so a leftover never eats a reversal. The wheel now goes to any program holding the mouse,
 not only the alternate screen, since a program can ask for the mouse on the primary screen too; Shift
-keeps it for the scrollback. The probe's results are in
+keeps it for the scrollback. Presses, drags and releases of the left and middle buttons go to the
+program as `mouse` events, following a drag past the pane's edge, and buttonless moves go only to
+a program in mode 1003. Shift still takes the pointer back for a selection of ours, and the right
+button stays the pane's menu. The probe's results are in
 [protocol-findings.md](./protocol-findings.md), under open question 3.
 
 ## 2026-12-06 — The snapshot suite was not flaky; two of them were racing in one directory

@@ -10,6 +10,7 @@
 
 use crate::terminal::{Cell, Link, MARK_CURRENT, MARK_MATCH, Rgb, Screen, SelectKind};
 use crate::theme::{self, TERMINAL};
+use crate::proto::{Buttons, Mouse, MouseAction, MouseButton};
 use crate::ui::Message;
 use iced::advanced::graphics::geometry::Renderer as _;
 use iced::advanced::renderer::Renderer as _;
@@ -102,6 +103,13 @@ struct State {
     modifiers: keyboard::Modifiers,
     dragging: bool,
     last_press: Option<(Instant, usize, i32, u8)>,
+    /// The buttons pressed over this grid and sent on to its program, still
+    /// held. While any is, the program has the pointer wherever it goes,
+    /// until the last comes up.
+    reporting: Buttons,
+    /// The cell of the last move sent to the program, so a move within one
+    /// cell is not sent again.
+    reported_cell: Option<(u32, u32)>,
 }
 
 /// Draws one block's grid, and turns a click or the wheel over it into
@@ -192,6 +200,33 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
         }
 
         let bounds = layout.bounds();
+        // A button the program was sent goes on being the program's past the
+        // pane's edge: its moves and its release go to the program, wherever
+        // the pointer is, until the last held button comes up.
+        if state.reporting.any() {
+            match event {
+                Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                    self.report_motion(state, *position, bounds, shell);
+                    shell.capture_event();
+                    return;
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(button)) => {
+                    if let Some(button) = reported_button(*button)
+                        && state.reporting.held(button)
+                    {
+                        state.reporting.set(button, false);
+                        let position = cursor.position().unwrap_or(Point::new(bounds.x, bounds.y));
+                        let cell = self.report_cell(position, bounds);
+                        state.reported_cell = Some(cell);
+                        self.report(shell, MouseAction::Release, Some(button), state.reporting, cell);
+                        shell.capture_event();
+                        return;
+                    }
+                }
+                _ => {}
+            }
+        }
+
         // A drag goes on past the pane's edge: the pointer is followed
         // wherever it is, until the button comes up.
         if state.dragging {
@@ -236,11 +271,14 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
                     shell.publish(Message::FocusBlock(self.block_id.clone()));
                     shell.capture_event();
                 }
-                // A program that asked for the mouse has it; Shift takes it
-                // back for a selection of ours. This client sends no clicks on
-                // to the program yet, so they end here.
-                let Some(screen) = self.screen else { return };
-                if screen.mouse_reporting && !state.modifiers.shift() {
+                // A program that asked for the mouse has it, the click that
+                // focused the pane included, as tmux and WezTerm do; Shift
+                // takes it back for a selection of ours.
+                if self.screen.is_none() {
+                    return;
+                }
+                if self.program_has_mouse(state) {
+                    self.report_press(state, cursor, bounds, MouseButton::Left, shell);
                     return;
                 }
                 let Some(position) = cursor.position() else { return };
@@ -282,6 +320,23 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
                 });
                 shell.capture_event();
             }
+            // The middle button is the program's when it has the mouse; this
+            // client does nothing with it otherwise. The right button stays
+            // the pane's menu either way, which is the only way to that menu.
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle))
+                if self.program_has_mouse(state) =>
+            {
+                self.report_press(state, cursor, bounds, MouseButton::Middle, shell);
+            }
+            // A move with nothing held, for a program that wants every move
+            // (mode 1003). One that wants only presses and drags is not sent
+            // them at all.
+            Event::Mouse(mouse::Event::CursorMoved { position })
+                if self.program_has_mouse(state)
+                    && self.screen.is_some_and(|screen| screen.mouse_motion) =>
+            {
+                self.report_motion(state, *position, bounds, shell);
+            }
             _ => {}
         }
     }
@@ -314,11 +369,63 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
 }
 
 impl GridBody<'_> {
+    /// Whether the pointer is the program's: it asked for mouse reports, and
+    /// Shift is not held to take the pointer back for a selection.
+    fn program_has_mouse(&self, state: &State) -> bool {
+        self.screen.is_some_and(|screen| screen.mouse_reporting) && !state.modifiers.shift()
+    }
+
     /// The cell a pointer position is over, as the program counts cells: from
     /// 0 at the top-left of the screen, clamped to it.
     fn report_cell(&self, position: Point, bounds: Rectangle) -> (u32, u32) {
         let (col, row, _, _) = self.locate(position, bounds);
         (col as u32, row.max(0) as u32)
+    }
+
+    fn report(
+        &self,
+        shell: &mut Shell<'_, Message>,
+        action: MouseAction,
+        button: Option<MouseButton>,
+        buttons: Buttons,
+        (x, y): (u32, u32),
+    ) {
+        shell.publish(Message::Mouse {
+            block_id: self.block_id.clone(),
+            mouse: Mouse { action, button, buttons, x, y },
+        });
+    }
+
+    fn report_press(
+        &self,
+        state: &mut State,
+        cursor: Cursor,
+        bounds: Rectangle,
+        button: MouseButton,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let Some(position) = cursor.position() else { return };
+        let cell = self.report_cell(position, bounds);
+        state.reporting.set(button, true);
+        state.reported_cell = Some(cell);
+        self.report(shell, MouseAction::Press, Some(button), state.reporting, cell);
+        shell.capture_event();
+    }
+
+    /// A move, sent only when it reaches another cell.
+    fn report_motion(
+        &self,
+        state: &mut State,
+        position: Point,
+        bounds: Rectangle,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let cell = self.report_cell(position, bounds);
+        if state.reported_cell == Some(cell) {
+            return;
+        }
+        state.reported_cell = Some(cell);
+        self.report(shell, MouseAction::Motion, None, state.reporting, cell);
     }
 
     /// The link under the pointer, as its number in [`Cell::link`] and the
@@ -632,6 +739,15 @@ fn draw_glyph(frame: &mut Frame, ch: char, x: f32, y: f32, cell_h: f32, color: C
         font: TERMINAL.font,
         ..Text::default()
     });
+}
+
+/// The buttons a program can be sent. The right one is the pane's menu.
+fn reported_button(button: mouse::Button) -> Option<MouseButton> {
+    match button {
+        mouse::Button::Left => Some(MouseButton::Left),
+        mouse::Button::Middle => Some(MouseButton::Middle),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

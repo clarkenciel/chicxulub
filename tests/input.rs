@@ -386,5 +386,47 @@ fn the_wheel_reaches_a_program_that_asked_for_the_mouse() {
             );
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
+
+        // A press and its release, as the grid sends them for an editor that
+        // asked for the mouse. A typo in a field would be ignored, not
+        // refused, so only the program's screen can say these are read.
+        use chicxulub::proto::{Buttons, Mouse, MouseAction, MouseButton};
+        let left = Buttons { left: true, ..Buttons::default() };
+        for mouse in [
+            Mouse { action: MouseAction::Press, button: Some(MouseButton::Left), buttons: left, x: 6, y: 3 },
+            Mouse {
+                action: MouseAction::Release,
+                button: Some(MouseButton::Left),
+                buttons: Buttons::default(),
+                x: 6,
+                y: 3,
+            },
+        ] {
+            control
+                .call(
+                    "block.event",
+                    json!({
+                        "session_id": session_id,
+                        "block_id": block_id,
+                        "event": chicxulub::proto::ClientBlockEvent::Mouse(mouse),
+                    }),
+                )
+                .await
+                .expect("block.event mouse");
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let text = screen_text(&control, &session_id, &block_id).await;
+            // SGR: button 0 at column 7, row 4; `M` for the press and `m` for
+            // the release.
+            if text.contains("^[[<0;7;4M^[[<0;7;4m") {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the press and release never reached the program:\n{text}"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     });
 }

@@ -13,7 +13,7 @@ use crate::data::{
 use crate::keymap::{KeyEvent, Keymap};
 use crate::prompt::{self, Prompt};
 use crate::proto::{
-    self, BlockEvent, ClientBlockEvent, ClientInfo, EventMessage, Wheel,
+    self, BlockEvent, ClientBlockEvent, ClientInfo, EventMessage, Mouse, MouseAction, Wheel,
 };
 use crate::session::{SessionSummary, SessionView};
 use crate::stream::{RexMessage, TerminalItem, TerminalStream};
@@ -58,6 +58,8 @@ pub enum Command {
     /// screen or asked for the mouse. Scrollback is the client's own business
     /// and never comes through here. One command is one report to the program.
     Wheel { block_id: String, wheel: Wheel },
+    /// The pointer, for a program that asked for mouse reports.
+    Mouse { block_id: String, mouse: Mouse },
     FocusBlock(String),
     FocusWindow(String),
     /// A pane's new size. Applied once this client owns the block.
@@ -319,6 +321,14 @@ fn coalesce(commands: Vec<Command>) -> Vec<Command> {
             Command::ResizePane { direction: d2, before: b2, after: a2, .. },
         ) => d1 == d2 && b1 == b2 && a1 == a2,
         (Command::ResizeLayer { layer_id: l1, .. }, Command::ResizeLayer { layer_id: l2, .. }) => l1 == l2,
+        // Where the pointer is now is all a program needs of a move: a later
+        // move, with the same buttons held, overtakes an earlier one.
+        (Command::Mouse { block_id: b1, mouse: m1 }, Command::Mouse { block_id: b2, mouse: m2 }) => {
+            b1 == b2
+                && m1.action == MouseAction::Motion
+                && m2.action == MouseAction::Motion
+                && m1.buttons == m2.buttons
+        }
         _ => false,
     };
     let mut kept = Vec::with_capacity(commands.len());
@@ -1928,6 +1938,9 @@ impl Backend {
 
             Command::Wheel { block_id, wheel } => {
                 self.block_event(&block_id, ClientBlockEvent::Wheel(wheel)).await
+            }
+            Command::Mouse { block_id, mouse } => {
+                self.block_event(&block_id, ClientBlockEvent::Mouse(mouse)).await
             }
 
             Command::FocusBlock(block_id) => self

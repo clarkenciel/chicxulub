@@ -443,6 +443,8 @@ pub enum Message {
         cell: (u32, u32),
         shift: bool,
     },
+    /// The pointer, for a program in a pane that asked for mouse reports.
+    Mouse { block_id: String, mouse: crate::proto::Mouse },
     /// The pointer did something to a block's selection.
     Select { block_id: String, op: SelectOp },
     /// A moment passed with a drag held past the pane's edge: scroll on.
@@ -1083,6 +1085,7 @@ impl App {
             Message::Wheel { block_id, delta, cell, shift } => {
                 self.wheel(&block_id, delta, cell, shift);
             }
+            Message::Mouse { block_id, mouse } => self.send(Command::Mouse { block_id, mouse }),
             Message::FocusBlock(block_id) => {
                 // A click on another pane (or its header) ends a selection.
                 self.clear_selections_except(Some(&block_id));
@@ -3541,6 +3544,7 @@ fn blank_screen() -> Screen {
         links: Vec::new(),
         alt_screen: false,
         mouse_reporting: false,
+        mouse_motion: false,
         selection: None,
         search: None,
     }
@@ -4317,5 +4321,19 @@ mod tests {
         assert_eq!(take_notches(&mut carry, (0.0, 0.5), 10), (0, 1));
         assert_eq!(take_notches(&mut carry, (0.0, 100.0), 10), (0, 10));
         assert_eq!(take_notches(&mut carry, (f32::NAN, 0.0), 10), (0, 0));
+    }
+
+    #[test]
+    fn a_pointer_event_goes_to_the_program_as_it_came() {
+        let mut rig = rig_with_mouse_program();
+        let mouse = crate::proto::Mouse {
+            action: crate::proto::MouseAction::Press,
+            button: Some(crate::proto::MouseButton::Left),
+            buttons: crate::proto::Buttons { left: true, ..Default::default() },
+            x: 3,
+            y: 1,
+        };
+        rig.send(Message::Mouse { block_id: "b1".to_owned(), mouse });
+        assert_eq!(rig.sent(), vec![Command::Mouse { block_id: "b1".to_owned(), mouse }]);
     }
 }

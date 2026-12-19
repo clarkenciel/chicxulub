@@ -97,6 +97,9 @@ pub struct Screen {
     /// True while the program has asked for mouse reports, in which case the
     /// mouse is the program's and a local selection takes Shift.
     pub mouse_reporting: bool,
+    /// True while the program wants the pointer's every move, not only
+    /// presses and drags (mode 1003).
+    pub mouse_motion: bool,
     /// The selected cells that show, in view coordinates.
     pub selection: Option<Span>,
     /// Which visible cells a search matched, when one is open.
@@ -742,6 +745,7 @@ impl Terminal {
             links,
             alt_screen: self.is_alt_screen(),
             mouse_reporting: self.term.mode().intersects(Mode::MOUSE_MODE),
+            mouse_motion: self.term.mode().contains(Mode::MOUSE_MOTION),
             selection,
             search: self.search_marks(rows.len(), cols, display_offset),
         }

@@ -192,6 +192,10 @@ few pixels a full notch for the program.
 0, the same as `mouse`'s. Without them every report says the pointer is at the first cell. A
 `wheel` with `x: 5, y: 7` arrived as `ESC [ < 64 ; 6 ; 8 M`.
 
+**`mouse` is encoded by the server for the program's own mode**, press, motion with `buttons` held
+and release (`ESC [ < 0 ; 5 ; 3 M`, `… 32 ; 7 ; 3 M`, `… 0 ; 7 ; 3 m` in mode 1002). A
+`modifiers` field is ignored.
+
 **`paste`** is `{"text": "..."}`. **`focus`** is `{"action": "in"}` or `{"action": "out"}`.
 
 Every field is optional: `block.event` with an empty `payload` succeeds, and the server ignores

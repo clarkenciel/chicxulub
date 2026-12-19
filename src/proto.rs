@@ -87,6 +87,7 @@ pub struct Request {
 pub enum ClientBlockEvent {
     Paste { text: String },
     Wheel(Wheel),
+    Mouse(Mouse),
 }
 
 /// A wheel turn. `delta_y` positive scrolls down and `delta_x` positive
@@ -108,6 +109,72 @@ pub struct Wheel {
     pub x: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub y: Option<u32>,
+}
+
+/// A press, a release, or a move of the pointer, for a program that asked
+/// for mouse reports. The server encodes it the way the program asked for,
+/// and drops what the program's mode doesn't want.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Mouse {
+    pub action: MouseAction,
+    /// The button that went down or came up. Left out for a move.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub button: Option<MouseButton>,
+    /// The buttons held *after* this event. A move with one held is a drag.
+    pub buttons: Buttons,
+    /// The cell, from 0 at the block's top-left.
+    pub x: u32,
+    pub y: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseAction {
+    Press,
+    Release,
+    Motion,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    Left,
+    Middle,
+    Right,
+}
+
+/// Which buttons are down, as the server wants it: a map holding `true` for
+/// each one, and nothing for the rest.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct Buttons {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub left: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub middle: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub right: bool,
+}
+
+impl Buttons {
+    pub fn any(&self) -> bool {
+        self.left || self.middle || self.right
+    }
+
+    pub fn held(&self, button: MouseButton) -> bool {
+        match button {
+            MouseButton::Left => self.left,
+            MouseButton::Middle => self.middle,
+            MouseButton::Right => self.right,
+        }
+    }
+
+    pub fn set(&mut self, button: MouseButton, down: bool) {
+        match button {
+            MouseButton::Left => self.left = down,
+            MouseButton::Middle => self.middle = down,
+            MouseButton::Right => self.right = down,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
