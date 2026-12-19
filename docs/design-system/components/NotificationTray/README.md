@@ -9,3 +9,4 @@ The bell in the title bar and the list behind it: every Notice that is still rel
 - Rows update in place with their notice (see Notice), so a retry count changes in the row rather than adding a row.
 - Escape or a click outside closes the panel. Nothing animates.
 - Empty: "Nothing needs you right now."
+- Known difference in the client: a row's hover colour stops while the pointer is over its action button.

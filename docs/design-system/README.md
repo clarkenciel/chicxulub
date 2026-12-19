@@ -15,7 +15,7 @@ Rex Terminal is a Linux desktop client for a Rex server, built in Rust with iced
 - **Sizes:** 10pt is 13.33px at 96 dpi. UI text rounds that to 13px (`body`, `pane-title`); the grid keeps 13.33px (`terminal`) and rounds the cell to whole device pixels at every scale, so fractional scaling (125%, 150%) never blurs text.
 - **Window chrome:** integrated by default. The app asks KWin for no server-side decoration and draws its own `TitleBar`, with the window controls in Plasma's default order (minimize, maximize, close) on the right. A setting switches to KWin's own decoration for people who use a decoration theme everywhere.
 - **Translucency and blur:** `window-ground` is translucent (85% dark, 90% light). Ask the compositor for blur behind it through `ext-background-effect-v1`, falling back to `org_kde_kwin_blur` on older KWin, and to the opaque `chrome` colour when neither is offered. Panes are always opaque: text never sits on blur.
-- **Icons:** there is no bundled icon set, so the app looks at home under any Plasma icon theme.
+- **Icons:** the client draws its controls from its own small Icons set (thick-line, `currentColor`), not the Plasma icon theme. The window buttons are the exception: they follow the system decoration. The app icon ships into `hicolor` with a symbolic tray glyph (see AppIcon).
 
 ## Color
 
@@ -86,12 +86,12 @@ Weights are 400 for text, 600 for titles, 700 for headings and bold terminal tex
 
 - **Spacing** is a 4px step: `space-1` 4 to `space-8` 32. `pane-gap` and `pane-inset` are both 8px: the gap shows the window ground between panes and doubles as the resize hit area; the inset keeps glyphs clear of the pane's corner.
 - **Radius:** `radius-pop` (4px) on every control, `radius-pane` (8px) on the boxes that hold content: panes, floating layers, the palette, prompts.
-- **Elevation:** hard offsets only, never blurs. `panel-shadow` under floating layers (stone in dark, ink in light); `accent-shadow` under the palette, prompts, context menus and the rail's tab selector; `panel-shadow` under notices too, with `danger` in its place for an error notice; `pop-shadow-sm` under the primary button; `pop-shadow-lg` under a pane or tab while it is dragged to a new place.
+- **Elevation:** hard offsets only, never blurs. `panel-shadow` under floating layers (stone in dark, ink in light); `accent-shadow` under the palette, prompts, context menus, the rail's tab selector and the session picker menu; `panel-shadow` under notices too, with `danger` in its place for an error notice; `pop-shadow-sm` under the primary button; `pop-shadow-lg` under a pane or tab while it is dragged to a new place.
 - **Layers:** tiled panes, then floating layers back to front, then a floating zoom, then notices, then the palette and prompts, then context menus. Every right-clickable thing has a ContextMenu whose items are keymap actions; see that card for what each target offers.
 
 ## Layout
 
-- The title bar runs across the top: session and host on the left, then the bell, the palette button and window controls. Sessions and tabs live in the VerticalTabs sidebar; there is no horizontal tab strip for now.
+- The title bar runs across the top: the host dot, the session picker and the selected session's tabs on the left (HorizontalTabs), then the bell, the palette button and window controls. A setting moves sessions and tabs to the VerticalTabs sidebar instead; only one of the two shows. **Open question:** which of the two is the default is not decided (see Open questions). The client today ships VerticalTabs only.
 - Notices float in the window's bottom-right corner over the panes; the layout never moves for them. The bell beside the palette button keeps every notice that is still relevant, dismissed or not.
 - The pane area fills the rest, `pane-gap` from every edge. Each block's rectangle is its layout `rect` × the pane area, minus half a gap on each shared edge, snapped to device pixels.
 - The command palette and prompts open centred near the top, `palette-width` wide.
@@ -107,7 +107,9 @@ Weights are 400 for text, 600 for titles, 700 for headings and bold terminal tex
 
 ## Components
 
-- **TitleBar** and **VerticalTabs**: the integrated title bar and the session sidebar.
+- **TitleBar**, **HorizontalTabs** and **VerticalTabs**: the integrated title bar, the session picker and tabs in it, and the session sidebar. Which is the default is an open question.
+- **Icons**: the one outline icon family for every control.
+- **PanelIcon**: the Plasma system tray item and its popup. Proposed, not built.
 - **VerticalTabs**: the window list as a sidebar, expanded (a tree of windows and panes) or collapsed (a rail of window numbers).
 - **Pane**, **SplitLayout**, **FloatingLayer**: blocks, how they tile and resize, and floating layers.
 - **StatusBadge**, **BlockedIcon** and **Notice**: what is happening, from quietest to loudest.
@@ -120,8 +122,28 @@ All of them are plain HTML and CSS in `components/bundle.css`, written as the re
 
 ## Iconography
 
-There is no icon font and no logo; the name is set in type. Programs get no icon: sidebar rows and pane headers name them in words. Typed glyphs do the rest: `+` new window, `×` close, `–` minimize, `□` maximize, `⌕` palette, `…` waiting. Only the split and zoom controls are drawn, as 14px stroked SVGs in `currentColor` at 1.5px.
+The client draws every control icon from one family, **Icons**: a 16-unit grid with 1.75 round-capped strokes in `currentColor`, at 16px everywhere (12px only for the VerticalTabs row actions). That covers plus, close, the fold chevrons, the sidebar toggle, split right and down, zoom, the bell and the `>_` palette. Never type a glyph in place of one (`+`, `×`, `⌕`). Two sets stand apart on purpose. The window buttons match the system decoration, and the status icons (WorkingIcon, BlockedIcon, the check, the error ×) are filled pops. Programs get no icon: sidebar rows and pane headers name them in words. The app itself has one mark, the AppIcon; in the UI the name is set in type.
 
 ## Voice
 
 Short, sentence case, and say what happens: "Split pane right", "Restore", "Size from laptop", "Connection lost. Reconnecting to studio…". Name keys the Linux way (ctrl, alt, shift, super). Name programs by their process name (nvim, cargo, fish), and people's devices by their client label. Palette rows teach the key by showing it beside the action.
+
+## Open questions
+
+Two decisions are still open. Until they are made, the cards describe the proposal and say it is open; nothing should be built that settles them by default.
+
+1. **Are horizontal tabs the default?** HorizontalTabs proposes sessions and tabs in the title bar by default, with VerticalTabs as a setting. The client today has VerticalTabs only.
+2. **Does closing the window keep the app running in the panel?** PanelIcon proposes that while the tray icon is on, closing the main window hides it and Quit in the tray menu ends the client. Today closing the window quits.
+
+## Learned from building it
+
+Rules the Rust client found it needed. Each one is in `docs/learnings.md` in the repository, with the evidence.
+
+- **A toast is for something that just happened.** A pane's notice floats into the corner only if the client saw that block in another state first. A block that was already blocked when the client started goes straight to the tray: the bell lights and the sidebar shows the status, but nothing toasts. So a restart never brings back a wall of notices, and no dismissal has to be stored.
+- **Other sessions' status needs every session's events.** The sidebar's promise, a blocked agent visible without switching, needs `event_scope: "all"` at bootstrap. Only the shown session opens data streams and grids.
+- **Name a pane from its processes, not from what it reported.** `title` and `pwd` hold only what a program said through OSC 0 and OSC 7, which a shell without integration never does. See Pane for the naming order.
+- **New panes start where you are.** A split, a new tab and a new floating pane start in the focused pane's directory: the foreground process's, not the OSC 7 one, which after an ssh is the other machine's.
+- **Hard offsets hold in iced.** A zero-blur iced shadow draws as a square step on wgpu and tiny-skia, so every elevated surface uses the container's own shadow. A snapshot test guards it.
+- **The desktop takes Super chords first.** KWin binds many Meta chords before any window sees them. See Kbd.
+- **Every surface that answers a key owns that key's release and repeats too**, or they leak to the terminal. Closing a menu with Escape, or running Rename… with Return, must not send the release on.
+- **The app's desktop id is `chicxulub` in this client**, not `rex-terminal`, so a third-party client doesn't claim the name an official Rex app would want. See AppIcon.
