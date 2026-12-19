@@ -10,11 +10,13 @@
     "components/CommandPalette/README.md",
     "components/ContextMenu/README.md",
     "components/FloatingLayer/README.md",
+    "components/HorizontalTabs/README.md",
     "components/Icons/README.md",
     "components/Kbd/README.md",
     "components/Notice/README.md",
     "components/NotificationTray/README.md",
     "components/Pane/README.md",
+    "components/PanelIcon/README.md",
     "components/Prompt/README.md",
     "components/SplitLayout/README.md",
     "components/StatusBadge/README.md",
@@ -67,9 +69,14 @@
       "summary": "A floating layer from session.view, drawn over the tiled layout at its bounds."
     },
     {
+      "name": "HorizontalTabs",
+      "group": "Chrome",
+      "summary": "The sessions and tabs in the title bar: a session picker at the left, then the selected session's tabs (its windows) along the rest of the row."
+    },
+    {
       "name": "Icons",
       "group": "Chrome",
-      "summary": "One icon family for everything the client draws itself: thick-line, round-capped outlines."
+      "summary": "The one icon family for every control the client draws: thick-line, round-capped outlines."
     },
     {
       "name": "Kbd",
@@ -90,6 +97,11 @@
       "name": "Pane",
       "group": "Panes",
       "summary": "One terminal block: a header row and the terminal grid."
+    },
+    {
+      "name": "PanelIcon",
+      "group": "Status",
+      "summary": "Rex Terminal's item in the Plasma system tray: a monochrome glyph that gets a yellow dot when something needs you."
     },
     {
       "name": "Prompt",
@@ -114,7 +126,7 @@
     {
       "name": "TitleBar",
       "group": "Chrome",
-      "summary": "The window's top row: session and host on the left, empty draggable space, then the notification bell, the palette button and the window controls on the right."
+      "summary": "The window's top row: the host dot, the session picker and the session's tabs on the left (HorizontalTabs), empty draggable space, then the notification bell, the…"
     },
     {
       "name": "VerticalTabs",

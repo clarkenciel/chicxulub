@@ -8,4 +8,6 @@ Fuzzy search over everything: every action the client can run, and every session
 - **Matching:** commands on title and keywords; sessions and windows on name; panes on title, working directory and running program.
 - **Selection:** as in Prompt: no box or ring, bold title, and the small `accent` arrow in a fixed 15px slot on the left (empty on other rows, so nothing shifts). No coloured side stripes.
 - **Enter:** runs a command through `client.action` (or the client's own handler); on a session, window or pane, switches to it and focuses it. Escape closes. Open it from the title bar's `>_` button or its binding.
-- Block methods without a `title` stay out of the list: they can be bound, not browsed.
+- Block methods without a `title` stay out of the list: they can be bound, not browsed. So does an action whose schema has required arguments, since a list can't supply them; declare a variant with them filled in instead (as Rex does with `pane.split.left`).
+- `client.keymap` doesn't repeat the actions the client sent, so merge its reply with the client's own catalogue.
+- In iced, lay each matched and unmatched run out as its own text: cosmic-text shapes a plain ASCII word with its first letter's attributes, so the bold would otherwise run to the end of the word.
