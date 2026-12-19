@@ -3688,8 +3688,8 @@ mod context_menu {
         let corner = p(AT.0, AT.1);
         let (width, height) = extent(&render, corner);
         assert!(width >= 219.5, "at least 220 wide, not {width}");
-        // 4 + seven items of 28 + three separators of 9 + 4.
-        assert_eq!(height, 231.0);
+        // 4 + nine items of 28 + three separators of 9 + 4.
+        assert_eq!(height, 287.0);
         // On `bg` right up to the edge: no border, and the pane's own ground
         // outside it.
         assert!(near(render.at(p(AT.0 + 0.25, AT.1 + 80.0)), T.bg), "the left edge is bg, not a line");
@@ -3980,8 +3980,8 @@ mod context_menu {
         let render = wired.render("context-menu-flip-bottom");
         assert!(near(render.at(p(at.x + 2.0, at.y - 2.0)), T.bg), "the card is above the pointer");
         assert!(near(render.at(p(at.x + 60.0, at.y + 2.0)), T.accent), "its shadow starts there");
-        assert!(near(render.at(p(at.x + 2.0, at.y - 225.0)), T.bg), "all 231 of it");
-        assert_eq!(render.at(p(at.x + 2.0, at.y - 240.0)), DARK);
+        assert!(near(render.at(p(at.x + 2.0, at.y - 281.0)), T.bg), "all 287 of it");
+        assert_eq!(render.at(p(at.x + 2.0, at.y - 296.0)), DARK);
 
         // And in the corner, both at once, with all of it in the window.
         let at = p(1020.0, 760.0);
@@ -4003,7 +4003,7 @@ mod context_menu {
         let _ = wired.render("context-menu-rc-pane");
         assert_eq!(
             labels(&wired),
-            ["Paste", "Select all", "Split right", "Split down", "Zoom pane", "Find\u{2026}", "Close pane"]
+            ["Paste", "Select all", "Split right", "Split down", "Zoom pane", "Float pane", "New floating pane", "Find\u{2026}", "Close pane"]
         );
         assert_eq!(wired.scene.app().menu().expect("open").target, Target::Pane("block:top".to_owned()));
 
@@ -4020,7 +4020,7 @@ mod context_menu {
 
         let _ = right_click(&mut wired, "context-menu-rc-header-click", p(frame.x + 60.0, frame.y + 18.0));
         let _ = wired.render("context-menu-rc-header");
-        assert_eq!(labels(&wired), ["Split right", "Split down", "Zoom pane", "Find\u{2026}", "Close pane"]);
+        assert_eq!(labels(&wired), ["Split right", "Split down", "Zoom pane", "Float pane", "New floating pane", "Find\u{2026}", "Close pane"]);
         assert_eq!(
             wired.scene.app().menu().expect("open").target,
             Target::PaneHeader("block:top".to_owned())
@@ -4102,13 +4102,15 @@ mod context_menu {
         }));
         // Over the notice in the corner.
         let at = p(1024.0 - 300.0, 768.0 - 100.0);
-        pane_menu(&mut wired, p(at.x - 100.0, at.y - 150.0));
+        // High enough that the whole card fits below the pointer, so it does
+        // not flip, and still reaches down over the notice.
+        pane_menu(&mut wired, p(at.x - 100.0, at.y - 220.0));
         let render = wired.render("context-menu-over-notice");
         // The card's own rows, where the notice would have been `raised`.
-        let corner = p(at.x - 100.0, at.y - 150.0);
+        let corner = p(at.x - 100.0, at.y - 220.0);
         assert!(near(render.at(p(corner.x + 2.0, corner.y + 80.0)), T.bg));
-        // In the card's bottom padding, where the notice is behind it.
-        assert!(near(render.at(p(corner.x + 30.0, corner.y + 162.0)), T.bg), "not the notice");
+        // Low in the card, where the notice is behind it.
+        assert!(near(render.at(p(corner.x + 30.0, corner.y + 232.0)), T.bg), "not the notice");
     }
 
     #[test]
@@ -4456,12 +4458,12 @@ mod selection {
         let mut wired = window(b"hello world");
         assert_eq!(
             pane_labels(&mut wired, "selection-menu-none"),
-            ["Paste", "Select all", "Split right", "Split down", "Zoom pane", "Find\u{2026}", "Close pane"]
+            ["Paste", "Select all", "Split right", "Split down", "Zoom pane", "Float pane", "New floating pane", "Find\u{2026}", "Close pane"]
         );
         drag(&mut wired, (0, 0), (4, 0));
         assert_eq!(
             pane_labels(&mut wired, "selection-menu-some"),
-            ["Copy", "Paste", "Select all", "Split right", "Split down", "Zoom pane", "Find\u{2026}", "Close pane"]
+            ["Copy", "Paste", "Select all", "Split right", "Split down", "Zoom pane", "Float pane", "New floating pane", "Find\u{2026}", "Close pane"]
         );
         // A press with no drag selects nothing, so there is nothing to copy.
         select(&mut wired, SelectOp::Start { kind: SelectKind::Simple, col: 2, row: 0, right: false });

@@ -8,7 +8,7 @@ The right-click menu. One look everywhere; what it lists depends on what was cli
 
 ## What each menu offers
 
-- **Pane (terminal area):** Copy (when there's a selection), Paste, Select all · Split right, Split down, Zoom pane · Find…, Reset terminal · Close pane.
+- **Pane (terminal area):** Copy (when there's a selection), Paste, Select all · Split right, Split down, Zoom pane, Float pane (Dock pane on a floating pane; neither on the layout's last pane), New floating pane · Find…, Reset terminal · Close pane.
 - **Link or path under the pointer:** Open link, Copy link, placed above the pane items when both apply.
 - **Pane header:** the pane items from Split right down, plus Rename….
 - **Session row (VerticalTabs, expanded or the rail):** New tab, Rename… · Move up, Move down · Close session.

@@ -15,7 +15,7 @@ use crate::prompt::{self, Prompt};
 use crate::proto::{
     self, BlockEvent, ClientBlockEvent, ClientInfo, EventMessage, Mouse, MouseAction, Wheel,
 };
-use crate::session::{SessionSummary, SessionView};
+use crate::session::{LayerKind, SessionSummary, SessionView, Window};
 use crate::stream::{RexMessage, TerminalItem, TerminalStream};
 use crate::terminal::{Palette, Terminal};
 use crate::transport::{Transport, UnixTransport};
@@ -1276,6 +1276,58 @@ impl Backend {
                     .map(|_| ())
             }
 
+            // A tiled pane floats, and a floating one docks: one key does
+            // both, as Rex for Mac's Float Pane does.
+            Action::FloatPane => {
+                let Some(block_id) = focused else { return Ok(()) };
+                let Some(window) = self.view.active_window() else { return Ok(()) };
+                let Some(layer) = window.layer_of(&block_id) else { return Ok(()) };
+                if layer.kind == LayerKind::Floating {
+                    return self.dock(&block_id).await;
+                }
+                // The last pane of the layout stays: a window whose layout is
+                // empty has nothing a floating pane could dock beside again.
+                if layer.blocks.len() < 2 {
+                    return Ok(());
+                }
+                let bounds = float_bounds(window);
+                self.control
+                    .call(
+                        "session.float_block",
+                        json!({
+                            "session_id": session_id,
+                            "block_id": block_id,
+                            "bounds": bounds,
+                        }),
+                    )
+                    .await
+                    .map(|_| ())
+            }
+
+            Action::DockPane => {
+                let Some(block_id) = focused else { return Ok(()) };
+                self.dock(&block_id).await
+            }
+
+            Action::NewFloatingPane => {
+                let Some(window) = self.view.active_window() else { return Ok(()) };
+                let bounds = float_bounds(window);
+                let shell = self.shell_beside(focused.as_deref()).await;
+                self.control
+                    .call(
+                        "session.new_layer",
+                        json!({
+                            "session_id": session_id,
+                            "window_id": window_id,
+                            "bounds": bounds,
+                            "layout": shell,
+                            "focus": true,
+                        }),
+                    )
+                    .await
+                    .map(|_| ())
+            }
+
             // `undoable`, because a person closed it: the server then holds
             // the block for about a minute so `client.undo_close` can bring
             // it back.
@@ -1508,6 +1560,44 @@ impl Backend {
         process_cwd(&reply.payload)
     }
 
+    /// Puts a floating block back into its window's layout, beside the
+    /// largest tiled pane, split the long way. A block that isn't floating,
+    /// or a layout with nothing in it to sit beside, is left alone.
+    async fn dock(&self, block_id: &str) -> Result<()> {
+        let Some(window) = self.view.windows.iter().find(|window| window.layer_of(block_id).is_some())
+        else {
+            return Ok(());
+        };
+        if window.layer_of(block_id).is_none_or(|layer| layer.kind != LayerKind::Floating) {
+            return Ok(());
+        }
+        let Some(tiled) = window.layers.iter().find(|layer| layer.kind == LayerKind::Tiled) else {
+            return Ok(());
+        };
+        let Some(layout) = &tiled.layout else { return Ok(()) };
+        let Some((anchor, _)) = layout
+            .leaves()
+            .into_iter()
+            .max_by(|(_, a), (_, b)| (a.w * a.h).total_cmp(&(b.w * b.h)))
+        else {
+            return Ok(());
+        };
+        let direction = if self.block_is_wide(anchor) { "horizontal" } else { "vertical" };
+        self.control
+            .call(
+                "session.move_block",
+                json!({
+                    "session_id": self.session_id,
+                    "block_id": block_id,
+                    "anchor_block_id": anchor,
+                    "direction": direction,
+                    "side": "after",
+                }),
+            )
+            .await
+            .map(|_| ())
+    }
+
     /// Whether the panes are wider than they are tall, for an `auto` split.
     ///
     /// The UI knows the real pixels; this only sees how many columns and rows
@@ -1517,7 +1607,13 @@ impl Backend {
             .view
             .active_window()
             .and_then(|window| window.focused_block_id.clone());
-        let Some(stream) = focused.and_then(|block_id| self.streams.get(&block_id)) else {
+        focused.is_none_or(|block_id| self.block_is_wide(&block_id))
+    }
+
+    /// Whether a block's pane is wider than it is tall, from the columns and
+    /// rows it was last given. True when that is not known.
+    fn block_is_wide(&self, block_id: &str) -> bool {
+        let Some(stream) = self.streams.get(block_id) else {
             return true;
         };
         let Ok(terminal) = stream.shared.terminal.lock() else { return true };
@@ -2570,6 +2666,22 @@ fn names_session(payload: Option<&Value>, session_id: &str) -> bool {
     direct == Some(session_id) || nested == Some(session_id)
 }
 
+/// Where a new floating layer goes, as `[x, y, w, h]` window fractions: the
+/// middle 70% of the window, each one after the first a step down and to the
+/// right of the last, so a second never hides the first exactly. The steps
+/// wrap before the layer would leave the window.
+fn float_bounds(window: &Window) -> [f64; 4] {
+    const SIZE: f64 = 0.7;
+    const STEP: f64 = 0.03;
+    const CENTRED: f64 = (1.0 - SIZE) / 2.0;
+    // How many steps fit between centred and the window's edge, with a hair
+    // of slack so float rounding doesn't lose the last one.
+    let room = ((1.0 - SIZE - CENTRED) / STEP + 1e-6).floor() as usize + 1;
+    let floating = window.layers.iter().filter(|layer| layer.kind == LayerKind::Floating).count();
+    let at = (CENTRED + STEP * (floating % room) as f64).min(1.0 - SIZE);
+    [at, at, SIZE, SIZE]
+}
+
 /// The directory in a `com.superlogical.terminal.process` reply: the
 /// foreground process's, or the terminal's own program's when there is no
 /// foreground process to read.
@@ -2603,6 +2715,29 @@ mod tests {
         // Another user's process, whose directory can't be read.
         let reply = json!({ "foreground": { "pid": 2, "name": "sudo" }, "child": null });
         assert_eq!(process_cwd(&reply), None);
+    }
+
+    #[test]
+    fn floating_layers_cascade_and_stay_inside_the_window() {
+        let window = |floats: usize| -> Window {
+            let mut layers = vec![json!({
+                "layer_id": "tiled", "kind": "tiled", "bounds": [0, 0, 1, 1],
+            })];
+            for n in 0..floats {
+                layers.push(json!({
+                    "layer_id": format!("float{n}"), "kind": "floating", "bounds": [0, 0, 0.5, 0.5],
+                }));
+            }
+            serde_json::from_value(json!({ "window_id": "w", "layers": layers })).unwrap()
+        };
+        let first = float_bounds(&window(0));
+        let second = float_bounds(&window(1));
+        assert_ne!(first[..2], second[..2], "a second float doesn't hide the first");
+        assert!(second[0] > first[0] && second[1] > first[1]);
+        for floats in 0..20 {
+            let [x, y, w, h] = float_bounds(&window(floats));
+            assert!(x >= 0.0 && y >= 0.0 && x + w <= 1.0 + 1e-9 && y + h <= 1.0 + 1e-9, "{floats}");
+        }
     }
 
     fn pane_resize(before: &str, ratio: f32) -> Command {

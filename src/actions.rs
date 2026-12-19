@@ -54,6 +54,15 @@ pub enum Action {
     Split(Direction),
     ClosePane,
     ZoomPane,
+    /// Lift the pane out of the layout into a floating layer of its own, or,
+    /// for a pane that already floats, put it back. Rex for Mac's Float Pane.
+    FloatPane,
+    /// Put a floating pane back into the window's layout, beside the largest
+    /// tiled pane. Does nothing to a pane that is not floating.
+    DockPane,
+    /// A new shell in a floating layer of its own, in the focused pane's
+    /// directory.
+    NewFloatingPane,
     FocusPane(Direction),
     /// Move the focused pane's border one step that way, as a drag on its gap
     /// would. `Auto` is not a way to move.
@@ -132,6 +141,9 @@ impl Action {
             "pane.split.auto" => Self::Split(Direction::Auto),
             "pane.close" => Self::ClosePane,
             "pane.zoom" => Self::ZoomPane,
+            "pane.float" => Self::FloatPane,
+            "pane.dock" => Self::DockPane,
+            "pane.new_floating" => Self::NewFloatingPane,
             "pane.focus" => Self::FocusPane(direction()?),
             "pane.focus.left" => Self::FocusPane(Direction::Left),
             "pane.focus.right" => Self::FocusPane(Direction::Right),
@@ -264,6 +276,18 @@ pub fn catalogue() -> Vec<Declared> {
         declare("pane.split.auto", "Split Pane Best Fit", "Pane"),
         declare("pane.close", "Close Pane", "Pane"),
         declare("pane.zoom", "Zoom Pane", "Pane"),
+        declare("pane.float", "Float Pane", "Pane").about(
+            "Lift this pane out of the layout into a window above it, or dock it again if it floats.",
+            "float floating layer overlay popup window detach dock anchor",
+        ),
+        declare("pane.dock", "Dock Pane", "Pane").about(
+            "Put this floating pane back into the layout, beside the largest pane.",
+            "dock anchor unfloat tile attach floating layer back",
+        ),
+        declare("pane.new_floating", "New Floating Pane", "Pane").about(
+            "Open a shell in a new floating window above the layout, in this pane's directory.",
+            "new floating pane overlay popup scratch layer shell",
+        ),
         declare_with(
             "pane.focus",
             "Focus Pane",
@@ -457,6 +481,8 @@ pub fn super_bindings() -> Vec<Bound> {
         bind("shift+cmd+down", "pane.split.down"),
         bind("cmd+enter", "pane.split.auto"),
         bind("shift+cmd+enter", "pane.zoom"),
+        // Rex for Mac's own key for Float Pane.
+        bind("alt+cmd+enter", "pane.float"),
         bind("cmd+w", "pane.close"),
         // Rex's own key for this is `cmd+w` alone, which KDE's overview takes,
         // so there is a second one that nothing else wants.

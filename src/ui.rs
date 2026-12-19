@@ -13,7 +13,7 @@ use crate::state;
 use crate::panes::{self, Panes, color, state_color};
 use crate::prompt::{Answer, Kind, Prompt};
 use crate::proto::DeltaMode;
-use crate::session::{SessionSummary, SessionView};
+use crate::session::{LayerKind, SessionSummary, SessionView};
 use crate::grid::SelectOp;
 use crate::terminal::{self, Screen, SelectKind, Terminal};
 use iced::keyboard::key::{Named, Physical};
@@ -2390,13 +2390,27 @@ impl App {
         };
         let groups = match &target {
             Target::Pane(id) | Target::PaneHeader(id) => {
-                self.view.as_deref()?.active_window()?.panes().iter().find(|pane| pane.block_id == *id)?;
+                let window = self.view.as_deref()?.active_window()?;
+                window.panes().iter().find(|pane| pane.block_id == *id)?;
                 let on = |action: Action| Message::PaneAction { block_id: id.clone(), action };
-                let layout = vec![
+                let mut layout = vec![
                     item("Split right", "pane.split.right", on(Action::Split(Direction::Right))),
                     item("Split down", "pane.split.down", on(Action::Split(Direction::Down))),
                     item("Zoom pane", "pane.zoom", on(Action::ZoomPane)),
                 ];
+                // A floating pane docks and a tiled one floats, unless it is
+                // the last of the layout: the server has no way to put a pane
+                // back into a layout that has emptied.
+                match window.layer_of(id) {
+                    Some(layer) if layer.kind == LayerKind::Floating => {
+                        layout.push(item("Dock pane", "pane.dock", on(Action::DockPane)));
+                    }
+                    Some(layer) if layer.blocks.len() > 1 => {
+                        layout.push(item("Float pane", "pane.float", on(Action::FloatPane)));
+                    }
+                    _ => {}
+                }
+                layout.push(item("New floating pane", "pane.new_floating", on(Action::NewFloatingPane)));
                 let find = vec![item("Find\u{2026}", "pane.find", Message::FindIn(id.clone()))];
                 let close = vec![item("Close pane", "pane.close", on(Action::ClosePane)).danger()];
                 match target {
@@ -4335,5 +4349,44 @@ mod tests {
         };
         rig.send(Message::Mouse { block_id: "b1".to_owned(), mouse });
         assert_eq!(rig.sent(), vec![Command::Mouse { block_id: "b1".to_owned(), mouse }]);
+    }
+
+    #[test]
+    fn the_pane_menu_floats_a_tiled_pane_and_docks_a_floating_one() {
+        let mut rig = Rig::with_sessions();
+        let block = |id: &str| serde_json::json!({"block_id": id, "creator_name": "com.superlogical.terminal"});
+        let view: SessionView = serde_json::from_value(serde_json::json!({
+            "session_id": "s1", "label": "main", "revision": 2, "active_window_id": "w1",
+            "windows": [{"window_id": "w1", "focused_block_id": "b1", "layers": [
+                {"layer_id": "l", "kind": "tiled", "bounds": [0, 0, 1, 1],
+                 "blocks": [block("b1"), block("b3")],
+                 "layout": {"rect": [0, 0, 1, 1], "split": {
+                     "split_id": "s", "direction": "horizontal", "ratio": 0.5,
+                     "before": {"rect": [0, 0, 0.5, 1], "block_id": "b1"},
+                     "after": {"rect": [0.5, 0, 0.5, 1], "block_id": "b3"}}}},
+                {"layer_id": "f", "kind": "floating", "bounds": [0.2, 0.2, 0.6, 0.6],
+                 "blocks": [block("b4")],
+                 "layout": {"rect": [0.2, 0.2, 0.6, 0.6], "block_id": "b4"}}]}],
+        }))
+        .unwrap();
+        rig.send(Message::Backend(backend::Event::View(Arc::new(view))));
+        let labels = |app: &App, block: &str| -> Vec<String> {
+            app.menu_for(Target::Pane(block.to_owned()), Point::ORIGIN, None)
+                .expect("a menu")
+                .rows
+                .into_iter()
+                .filter_map(|row| match row {
+                    menu::Row::Item(item) => Some(item.label),
+                    menu::Row::Separator => None,
+                })
+                .collect()
+        };
+        let tiled = labels(&rig.app, "b1");
+        assert!(tiled.iter().any(|label| label == "Float pane"), "{tiled:?}");
+        assert!(!tiled.iter().any(|label| label == "Dock pane"), "{tiled:?}");
+        assert!(tiled.iter().any(|label| label == "New floating pane"), "{tiled:?}");
+        let floating = labels(&rig.app, "b4");
+        assert!(floating.iter().any(|label| label == "Dock pane"), "{floating:?}");
+        assert!(!floating.iter().any(|label| label == "Float pane"), "{floating:?}");
     }
 }
