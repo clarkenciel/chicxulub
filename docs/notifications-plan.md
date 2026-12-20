@@ -109,8 +109,8 @@ person is looking at it. For the OS the question is whether the **window** is fo
 `window_focused` is not tracked today; `iced::window::Event::{Focused, Unfocused}` exist and the
 subscription already runs.
 
-`Error` has no in-app notice at all today (`Cause::Pane` is blocked-only). Adding it is a change to
-the in-app model first, not an OS-only path. Connection and restart notices are not worth
+`Error` is an in-app notice too (`Cause::Pane`, in `danger`), so the OS sink gets it for free
+from the same reconciliation, with no OS-only path. Connection and restart notices are not worth
 notifying about: they are visible on return and a restart recovers itself.
 
 ## Lifecycle
@@ -210,7 +210,7 @@ Steps 1–7 are about a day and a half and deliver everything except the window 
 2. After the spike: side-channel raise, or accept taskbar attention only.
 3. `transient` notifications, or persistent with a stateless action key.
 4. Notify while the window is focused: never (recommended) or opt-in.
-5. Whether `Error` becomes an in-app notice first.
+5. ~~Whether `Error` becomes an in-app notice first.~~ Done: it does.
 6. Whether to pursue not-running activation, or wait for Rex's `rex://` deep links.
 
 ## Verified on this machine (2026-12-06)

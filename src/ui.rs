@@ -772,9 +772,10 @@ impl App {
         // Gone blocks must not be remembered: the set would only grow.
         self.seen_calm.retain(|id| self.info.contains_key(id));
         for (block_id, info) in &self.info {
-            let Some((State::Blocked, status)) = crate::panes::rolled_up(info) else {
+            let Some((state, status)) = crate::panes::rolled_up(info).filter(|(state, _)| state.wants_attention())
+            else {
                 // Recorded on the pass where it is calm, so that the pass
-                // where it blocks can tell it was watched.
+                // where it blocks or fails can tell it was watched.
                 self.seen_calm.insert(block_id.clone());
                 continue;
             };
@@ -790,7 +791,7 @@ impl App {
                 block_id: block_id.clone(),
                 name: self.block_label(block_id).unwrap_or_else(|| "Terminal".to_owned()),
                 session,
-                blocked: true,
+                state,
                 status,
                 focused: focused.as_deref() == Some(block_id.as_str()),
                 news: self.seen_calm.contains(block_id),
@@ -1347,7 +1348,12 @@ impl App {
         }
         match &self.panel {
             Some(Panel::Palette { .. }) => match key {
-                Key::Named(Named::Enter) => self.submit_palette(),
+                // Taken, so that its release, which arrives with the palette
+                // closed, is not the program's either.
+                Key::Named(Named::Enter) => {
+                    self.taken.push(key.clone());
+                    self.submit_palette()
+                }
                 Key::Named(Named::ArrowDown) => self.update(Message::PaletteMoved(1)),
                 Key::Named(Named::ArrowUp) => self.update(Message::PaletteMoved(-1)),
                 // The field takes the rest, through iced's own focus.
@@ -1410,11 +1416,9 @@ impl App {
 
     /// Runs the palette entry with this id and closes the palette.
     fn run_palette_entry(&mut self, id: &str) -> Task<Message> {
-        // Return arrives here twice: once from the search field's own
-        // `on_submit`, and once from the key listener, which hears every key
-        // whether or not a widget took it first. Closing the palette is what
-        // tells the two apart — the second one finds it already closed, and a
-        // palette that isn't open runs nothing.
+        // A click on a row and Return in the field (by way of
+        // `submit_palette`) both come here. A palette that isn't open runs
+        // nothing.
         if !matches!(self.panel, Some(Panel::Palette { .. })) {
             return Task::none();
         }
@@ -2758,18 +2762,14 @@ impl App {
     fn palette_card(&self, query: &str, selected: usize) -> Element<'_, Message> {
         let tokens = components::tokens();
         let matches = self.matcher.rows();
-        // The highlighted row of an answer to the text that is typed. Until
-        // that answer is in, Return waits for it instead (see
-        // `submit_palette`), so the field submits nothing.
-        let chosen =
-            matches.get(selected).filter(|_| self.matcher.is_current()).map(|row| row.entry.id.clone());
-
-        let mut field = components::bare_input("Search actions, sessions and panes\u{2026}", query)
+        // No `on_submit`: Return reaches this field and the key listener
+        // both, and the key handler is the one that runs the entry (see
+        // `submit_palette`). The field's message is handled first, so with
+        // both, the palette would close on it and the listener's Return would
+        // then go on to the terminal, or to whatever the entry opened.
+        let field = components::bare_input("Search actions, sessions and panes\u{2026}", query)
             .on_input(Message::PaletteTyped)
             .id(PALETTE_FIELD);
-        if let Some(id) = chosen {
-            field = field.on_submit(Message::PaletteRan(id));
-        }
 
         let mut rows = column![];
         // Only once the answer is in: an empty list before it would flash
@@ -4025,6 +4025,27 @@ mod tests {
             ]
         );
         assert!(rig.app.panel.is_none(), "and the palette closes");
+    }
+
+    #[test]
+    fn return_runs_the_match_and_neither_its_press_nor_its_release_reaches_the_program() {
+        let mut rig = Rig::with_sessions();
+        rig.open();
+        rig.type_in("www");
+        rig.deliver();
+        rig.sent();
+        rig.enter();
+        rig.send(Message::KeyReleased {
+            physical: Physical::Code(iced::keyboard::key::Code::Enter),
+            key: Key::Named(Named::Enter),
+            modifiers: Modifiers::empty(),
+        });
+        let sent = rig.sent();
+        assert!(sent.contains(&Command::FocusBlock("b2".to_owned())), "the match runs: {sent:?}");
+        assert!(
+            !sent.iter().any(|command| matches!(command, Command::Key { .. })),
+            "Return was the palette's, not the terminal's: {sent:?}"
+        );
     }
 
     #[test]

@@ -25,6 +25,7 @@
 //!   first). Nothing reopens on its own otherwise.
 //! - [`Notices::clear`] removes it from the corner and the tray together.
 
+use crate::blockinfo::State;
 use crate::components::{self, Button};
 use crate::icons::{self, Glyph};
 use crate::menu::{self, Target};
@@ -44,8 +45,9 @@ pub enum Cause {
     Connection,
     /// One restart of the server, named by the new `instance_id`.
     Restart(String),
-    /// Something about one pane, named by its block id: today, that it is
-    /// blocked and waiting for the person (see [`Notices::sync_panes`]).
+    /// Something about one pane, named by its block id: that it is blocked
+    /// and waiting for the person, or that it reported an error (see
+    /// [`Notices::sync_panes`]).
     ///
     /// TODO: the design's "this pane may not match the server" needs a way to
     /// know the grid has drifted, which the client cannot tell today; do not
@@ -176,23 +178,24 @@ impl Notices {
 
     /// Brings the pane notices in line with what the panes are doing.
     ///
-    /// The tray holds exactly the panes that are blocked right now, so this is
-    /// a reconciliation rather than a stream of events: it is safe to call
-    /// after any change and does nothing when nothing changed. A pane is
-    /// *wanted* when it is blocked and not the one the person is looking at.
-    /// Every pane notice that is not wanted is cleared (unblocked, gone, or
-    /// arrived at), and a wanted one is posted only when it is new or its words
+    /// The tray holds exactly the panes that are blocked or in error right
+    /// now, so this is a reconciliation rather than a stream of events: it is
+    /// safe to call after any change and does nothing when nothing changed. A
+    /// pane is *wanted* when it wants the person and is not the one the person
+    /// is looking at. Every pane notice that is not wanted is cleared (calm
+    /// again, gone, or arrived at), and a wanted one is posted only when it is new or its words
     /// changed, so a repeated status neither churns nor reopens a dismissed
     /// notice.
     pub fn sync_panes(&mut self, panes: &[PaneState]) {
-        let wanted: Vec<&PaneState> = panes.iter().filter(|pane| pane.blocked && !pane.focused).collect();
+        let wanted: Vec<&PaneState> =
+            panes.iter().filter(|pane| pane.state.wants_attention() && !pane.focused).collect();
         self.items.retain(|notice| match &notice.cause {
             Cause::Pane(id) => wanted.iter().any(|pane| pane.block_id == *id),
             _ => true,
         });
         for pane in wanted {
             let cause = Cause::Pane(pane.block_id.clone());
-            let content = pane_blocked(pane);
+            let content = pane_notice(pane);
             if self.get(&cause).is_none_or(|notice| notice.content != content) {
                 if pane.news {
                     self.post(cause, content);
@@ -302,8 +305,8 @@ pub struct PaneState {
     /// The session's name, when the pane is not in the one on screen: without
     /// it there is no telling which "zsh" is meant.
     pub session: Option<String>,
-    /// Whether its rolled-up state is blocked.
-    pub blocked: bool,
+    /// Its rolled-up state. Only `Blocked` and `Error` raise a notice.
+    pub state: State,
     /// The status words, for the detail line.
     pub status: String,
     /// It is the focused pane of the session on screen, so the person is
@@ -319,11 +322,11 @@ pub struct PaneState {
     pub reachable: bool,
 }
 
-/// A pane is waiting for the person. `Default`, not `Danger`: it is a question,
-/// not an error, and red is for errors.
-pub fn pane_blocked(pane: &PaneState) -> Content {
+/// A pane wants the person. Blocked is `Default`, not `Danger`: it is a
+/// question, not an error, and red is for errors. An error is `Danger`.
+pub fn pane_notice(pane: &PaneState) -> Content {
     Content {
-        kind: Kind::Default,
+        kind: if pane.state == State::Error { Kind::Danger } else { Kind::Default },
         lead: pane.name.clone(),
         text: pane.session.as_ref().map(|session| format!("in {session}")).unwrap_or_default(),
         detail: pane.status.clone(),
@@ -628,7 +631,7 @@ mod tests {
             block_id: id.to_owned(),
             name: format!("zsh {id}"),
             session: None,
-            blocked: true,
+            state: State::Blocked,
             status: "Blocked \u{b7} question".to_owned(),
             focused: false,
             news: true,
@@ -659,6 +662,23 @@ mod tests {
     }
 
     #[test]
+    fn a_pane_in_error_raises_a_danger_notice_until_it_recovers() {
+        let mut notices = Notices::default();
+        let mut failed = pane("a");
+        failed.state = State::Error;
+        failed.status = "Error \u{b7} API error".to_owned();
+        notices.sync_panes(&[failed]);
+        let notice = notices.get(&pane_cause("a")).expect("an error is reported");
+        assert_eq!(notice.content.kind, Kind::Danger);
+        assert_eq!(notice.content.detail, "Error \u{b7} API error");
+        assert!(notice.shown && notice.expanded);
+        let mut working = pane("a");
+        working.state = State::Working;
+        notices.sync_panes(&[working]);
+        assert!(notices.is_empty(), "and goes once the program is working again");
+    }
+
+    #[test]
     fn a_pane_that_cannot_be_found_gets_no_action() {
         let mut notices = Notices::default();
         let mut lost = pane("a");
@@ -672,7 +692,7 @@ mod tests {
         let mut notices = Notices::default();
         notices.sync_panes(&[pane("a"), pane("b")]);
         let mut done = pane("a");
-        done.blocked = false;
+        done.state = State::Working;
         notices.sync_panes(&[done, pane("b")]);
         assert_eq!(tray_causes(&notices), [pane_cause("b")]);
         // The block is gone altogether.
@@ -781,7 +801,7 @@ mod tests {
         notices.sync_panes(&[pane("a")]);
         notices.dismiss(&pane_cause("a"));
         let mut working = pane("a");
-        working.blocked = false;
+        working.state = State::Working;
         notices.sync_panes(&[working]);
         assert!(notices.is_empty());
         notices.sync_panes(&[pane("a")]);

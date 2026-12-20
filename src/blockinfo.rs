@@ -398,6 +398,12 @@ impl State {
         }
     }
 
+    /// Whether a pane in this state wants the person, which is what raises a
+    /// notice for it: it is waiting for them, or it failed.
+    pub fn wants_attention(self) -> bool {
+        matches!(self, State::Blocked | State::Error)
+    }
+
     pub fn label(self) -> &'static str {
         match self {
             State::Idle => "idle",
