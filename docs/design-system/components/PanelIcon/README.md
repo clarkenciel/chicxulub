@@ -42,9 +42,9 @@ Some Zellij items are left out on purpose. Plasma's Do Not Disturb and per-app n
 - **Closing:** esc, the × button, another click on the icon, or losing focus closes the popup, as with Plasma's own popups. Only one popup is open at a time. Nothing animates.
 - **Empty:** "Nothing needs you right now.", the same words as the bell's tray.
 
-## Closing the main window (open question)
+## Closing the main window
 
-Whether closing the window keeps the app running in the panel is not decided. Today closing the window quits the client. The proposal: while the panel icon is on, closing the main window hides it, and the client keeps running in the panel. The icon, the inbox and the sessions stay live. Quit in the menu ends the client. A setting turns the icon off, and closing the window then quits as it does today.
+Decided (danny, 2026-12-19): while the panel icon is on, closing the main window hides it, and the client keeps running in the panel. The icon, the inbox and the sessions stay live. Quit in the menu ends the client. A setting turns the icon off, and closing the window then quits as it does today.
 
 ## How it fits the NotificationTray
 

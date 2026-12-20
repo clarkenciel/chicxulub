@@ -1,8 +1,6 @@
 # HorizontalTabs
 
-The sessions and tabs in the title bar: a session picker at the left, then the selected session's tabs (its windows) along the rest of the row. Proposed as the default layout, with VerticalTabs as the alternative chosen in settings; only one of the two shows at a time. Proposed: not built.
-
-- **Open question:** whether horizontal tabs are the default is not decided. Until it is, the client keeps VerticalTabs, the only tab layout it has today.
+The sessions and tabs in the title bar: a session picker at the left, then the selected session's tabs (its windows) along the rest of the row. The default layout, with VerticalTabs as the alternative chosen in settings; only one of the two shows at a time. Decided, not built yet: until it is, the client keeps VerticalTabs, the only tab layout it has today.
 
 - **Provide:** the sessions in order, each session's name and window count, the selected session's windows in order, each window's label (the server's label, else its focused pane's process name) and the Program Status of every pane.
 - **Order in the row:** the host dot, the session picker, a 20px `line` divider, the tabs, the + new-tab button, then the title bar's own end (bell, palette button, window controls). Empty space between the last tab and the bell is title bar space: drag moves the window, double-click maximizes, right-click opens KWin's window menu.
