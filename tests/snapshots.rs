@@ -1826,7 +1826,16 @@ const AGENTS: &str = "session:ag";
 /// another pane in that window is blocked; its second window is working. So
 /// the session row says blocked, and the first window row says done.
 fn side_scene() -> Scene {
-    let mut scene = Scene::new()
+    side_scene_in(Scene::new())
+}
+
+/// The same four sessions, in the title bar.
+fn tabs_scene() -> Scene {
+    side_scene_in(Scene::horizontal())
+}
+
+fn side_scene_in(scene: Scene) -> Scene {
+    let mut scene = scene
         .sessions(
             &[(CURRENT, "work"), (AGENTS, "Agents"), ("session:se", "Servers"), ("session:sh", "Shell")],
             CURRENT,
@@ -2403,6 +2412,186 @@ fn the_host_blocks_first_line_is_the_active_sessions_name() {
         scene.act("host-first-line-other", |ui| ui.find("Agents").unwrap().bounds())
     };
     assert!(first.y < 36.0, "and it follows the active session: {first:?}");
+}
+
+// ---------------------------------------------------------------------------
+// HorizontalTabs: sessions and tabs in the title bar, the default
+// ---------------------------------------------------------------------------
+
+mod horizontal_tabs {
+    use super::*;
+    use chicxulub::backend::Command;
+    use chicxulub::menu::Target;
+    use snapshot::Wired;
+
+    const BAR: f32 = 44.0;
+
+    /// The picker's box: after the 8px padding, the 24px dot and a gap.
+    fn picker() -> Rectangle {
+        Rectangle { x: 36.0, y: 4.0, width: 200.0, height: 36.0 }
+    }
+
+    /// A tab's label's row, widened to the whole tab, which ends at most
+    /// `tab-max-width` further on.
+    fn tab_of(label: Rectangle) -> Rectangle {
+        Rectangle { x: label.x - 12.0, y: 6.0, width: 200.0, height: 32.0 }
+    }
+
+    #[test]
+    fn the_default_layout_puts_the_tabs_in_a_44px_title_bar_over_the_panes() {
+        let ground = snapshot::window_ground();
+        let render = tabs_scene().render("htabs-layout");
+        // No sidebar: the panes start 8px from the left, under the bar.
+        assert_filled(&render, Rectangle { x: 0.0, y: 200.0, width: 8.0, height: 200.0 }, ground, "the left margin");
+        assert!(!near(render.at(Point::new(8.5, 300.0)), ground), "the frame starts at x = 8{}", render.sketch());
+        assert!(!near(render.at(Point::new(500.0, BAR + 0.5)), ground), "and at y = 44");
+        assert_filled(&render, Rectangle { x: 600.0, y: 0.0, width: 200.0, height: 4.0 }, ground, "the bar's top");
+        assert_filled(&render, Rectangle { x: WINDOW.width - 8.0, y: 200.0, width: 8.0, height: 100.0 }, ground, "the right margin");
+    }
+
+    #[test]
+    fn the_bar_names_the_session_and_its_windows_and_no_other_session() {
+        let (_, _, (session, one, two, agents)) = tabs_scene().act("htabs-names", |ui| {
+            (
+                ui.find("work").map(|found| found.bounds()),
+                ui.find("one").map(|found| found.bounds()),
+                ui.find("two").map(|found| found.bounds()),
+                ui.find("Agents").is_ok(),
+            )
+        });
+        let (session, one, two) = (session.unwrap(), one.unwrap(), two.unwrap());
+        assert!(session.x >= picker().x && session.y < BAR, "the session names the picker: {session:?}");
+        assert!(one.x > session.x + session.width, "the tabs follow the picker");
+        assert!(two.x > one.x + one.width, "in their order");
+        assert!(one.y < BAR && two.y < BAR, "in the title bar");
+        assert!(!agents, "the other sessions wait in the picker's menu");
+    }
+
+    #[test]
+    fn the_active_tab_is_raised_in_fg_and_the_others_are_chrome_muted() {
+        let t = tokens();
+        let (render, _, (one, two)) = tabs_scene().act("htabs-active", |ui| {
+            (ui.find("one").unwrap().bounds(), ui.find("two").unwrap().bounds())
+        });
+        assert!(render.contains(one, t.fg) && !render.contains(one, t.chrome_muted), "the active label is fg");
+        assert!(render.contains(two, t.chrome_muted) && !render.contains(two, t.fg), "another is muted");
+        // `raised` just left of the active label, inside its tab; the ground
+        // behind an inactive one.
+        let before = |label: Rectangle| Point::new(label.x - 6.0, label.y + label.height / 2.0);
+        assert!(near(render.at(before(one)), t.raised), "the active tab is raised");
+        assert!(near(render.at(before(two)), snapshot::window_ground()), "an inactive one has no box");
+    }
+
+    /// A tab carries its window's status; the picker carries the most urgent
+    /// status of the *other* sessions, and nothing for the shown one.
+    #[test]
+    fn the_picker_shows_the_status_elsewhere_and_each_tab_its_own() {
+        let t = tokens();
+        let scene = tabs_scene();
+        let (render, _, two) = scene.act("htabs-status-calm", |ui| ui.find("two").unwrap().bounds());
+        assert!(!render.contains(picker(), t.status_blocked), "a blocked pane here is not news elsewhere");
+        assert!(render.contains(tab_of(two), t.status_working), "the second window is working");
+
+        let scene = scene.info("block:l", reporting("blocked", serde_json::json!({"kind": "question"})));
+        let render = scene.render("htabs-status-elsewhere");
+        assert!(render.contains(picker(), t.status_blocked), "Agents is blocked, and the picker says so");
+    }
+
+    #[test]
+    fn the_picker_opens_a_menu_of_every_session_and_enter_switches() {
+        let mut wired = Wired::new(tabs_scene());
+        let (_, messages, ()) = wired.scene.act("htabs-picker-click", |ui| {
+            ui.point_at(Point::new(picker().x + 20.0, 22.0));
+            let _ = ui.simulate(iced_test::simulator::click());
+        });
+        let opened = messages.iter().find(|message| {
+            matches!(message, Message::Menu(chicxulub::menu::Msg::Open { target: Target::Picker, .. }))
+        });
+        let opened = opened.cloned().expect("a click on the picker asks for its menu");
+        wired.scene.send_message(opened);
+        let menu = wired.scene.app().menu().expect("the picker's menu is open");
+        assert_eq!(menu.at.x, picker().x, "its left edge is the picker's");
+        let (render, _, found) = wired.scene.act("htabs-picker-open", |ui| {
+            ["Agents", "Servers", "Shell", "New session", "2 tabs", "1 tab"].map(|text| ui.find(text).is_ok())
+        });
+        assert!(found.iter().all(|found| *found), "every session, its tab count and New session: {found:?}{}", render.sketch());
+
+        // Down, down: past the current session to Agents.
+        use iced::keyboard::{Modifiers, key::Code, key::Named};
+        wired.drain();
+        wired.press_named(Code::ArrowDown, Named::ArrowDown, Modifiers::empty());
+        wired.press_named(Code::ArrowDown, Named::ArrowDown, Modifiers::empty());
+        wired.press_named(Code::Enter, Named::Enter, Modifiers::empty());
+        assert_eq!(wired.drain(), vec![Command::SelectSession(AGENTS.to_owned())]);
+        assert!(wired.scene.app().menu().is_none(), "and the menu closes");
+    }
+
+    #[test]
+    fn a_tab_shows_its_close_button_when_active_or_hovered_and_it_closes_that_window() {
+        let ground = snapshot::window_ground();
+        let mut wired = Wired::new(tabs_scene());
+        let (calm, _, two) = wired.scene.act("htabs-close-calm", |ui| ui.find("two").unwrap().bounds());
+        // "two" is short, so its tab is held at its 96px minimum: the label's
+        // 12px padding and 1px border, then 96 on, less the 4px padding and
+        // the 20px slot, is where the close button goes.
+        let slot = Rectangle { x: two.x - 13.0 + 96.0 - 1.0 - 4.0 - 20.0, y: 12.0, width: 20.0, height: 20.0 };
+        let calm_ink = calm.ink(slot, ground);
+        wired.scene.send_message(Message::HoverTab("window:two".to_owned()));
+        let hovered = wired.scene.render("htabs-close-hovered");
+        let hovered_ink = hovered.ink(slot, ground);
+        assert!(calm_ink < 0.001, "an inactive tab's close slot is empty: {calm_ink}");
+        assert!(hovered_ink > calm_ink, "the pointer shows it{}", hovered.sketch());
+
+        wired.drain();
+        wired.scene.send_message(Message::CloseWindow("window:two".to_owned()));
+        assert_eq!(wired.drain(), vec![Command::CloseWindow("window:two".to_owned())]);
+    }
+
+    /// Too many tabs for the row: the ones that do not fit fold into "+N",
+    /// which carries their most urgent status, and the active one stays.
+    #[test]
+    fn tabs_that_do_not_fit_fold_into_a_more_button_and_the_active_one_stays() {
+        let t = tokens();
+        let names: Vec<String> = (0..14).map(|n| format!("window number {n:02}")).collect();
+        let windows: Vec<String> = names
+            .iter()
+            .enumerate()
+            .map(|(n, name)| window_json(&format!("window:{n}"), name, &format!("block:{n}"), &[&format!("block:{n}")]))
+            .collect();
+        let mut scene = Scene::horizontal()
+            .sessions(&[(CURRENT, "work")], CURRENT)
+            .resized(WINDOW)
+            .view(tree_view(CURRENT, "work", "window:12", &windows))
+            .info("block:9", reporting("blocked", serde_json::json!({"kind": "question"})));
+        scene.send(backend::Event::Status(backend::Status::Online));
+        let (render, _, (first, active, last)) = scene.act("htabs-overflow", |ui| {
+            (
+                ui.find("window number 00").is_ok(),
+                ui.find("window number 12").map(|found| found.bounds()),
+                ui.find("window number 13").is_ok(),
+            )
+        });
+        assert!(first, "the first tab stays");
+        let active = active.expect("the active tab is kept in the row");
+        assert!(active.y < BAR);
+        assert!(!last, "a tab past the room is folded away");
+        // The folded ones hold a blocked window, so the "+N" button shows it,
+        // after the active tab and before the + button.
+        let after = Rectangle { x: active.x + active.width, y: 4.0, width: 200.0, height: 36.0 };
+        assert!(render.contains(after, t.status_blocked), "the fold shows the blocked tab it holds{}", render.sketch());
+    }
+
+    #[test]
+    fn the_tab_layout_switches_to_the_sidebar_and_back() {
+        let mut scene = tabs_scene();
+        scene.send_message(Message::Perform(chicxulub::actions::Action::ToggleTabLayout));
+        let (_, _, host) = scene.act("htabs-switched", |ui| ui.find("Agents").map(|found| found.bounds()));
+        let host = host.expect("the sidebar lists every session");
+        assert!(host.x < ui::SIDEBAR_WIDTH && host.y > BAR, "in the sidebar: {host:?}");
+        scene.send_message(Message::Perform(chicxulub::actions::Action::ToggleTabLayout));
+        let (_, _, agents) = scene.act("htabs-switched-back", |ui| ui.find("Agents").is_ok());
+        assert!(!agents, "and back to the title bar");
+    }
 }
 
 // ---------------------------------------------------------------------------

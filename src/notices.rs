@@ -551,7 +551,9 @@ fn tray_row<'a>(notice: &Notice) -> Element<'a, Message> {
 /// What the tray says when it holds nothing.
 pub const EMPTY: &str = "Nothing needs you right now.";
 
-pub fn tray<'a>(notices: &Notices) -> Element<'a, Message> {
+/// The tray under the bell, in a window whose bell sits in a row
+/// `bar_height` tall: the title bar, or the control strip over the panes.
+pub fn tray<'a>(notices: &Notices, bar_height: f32) -> Element<'a, Message> {
     let tokens = tokens();
     let head = container(components::styled("Notifications", PANE_TITLE, rgb(tokens.fg)))
         .width(Length::Fill)
@@ -583,7 +585,9 @@ pub fn tray<'a>(notices: &Notices) -> Element<'a, Message> {
 
     let placed = container(panel)
         .padding(Padding {
-            top: crate::sidebar::CONTROL_HEIGHT - TRAY_TUCK,
+            // The bell is centred in its row, so a taller row moves it down by
+            // half the difference, and the tray with it.
+            top: bar_height - TRAY_TUCK - (bar_height - crate::sidebar::CONTROL_HEIGHT) / 2.0,
             right: space::S2,
             ..Padding::ZERO
         })

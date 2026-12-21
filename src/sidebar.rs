@@ -85,16 +85,16 @@ fn fly_bridge_rect(index: usize) -> Rectangle {
     Rectangle { x: right, y: item.y, width: FLY_LEFT - right, height: item.height }
 }
 
-fn tokens() -> Tokens {
+pub(crate) fn tokens() -> Tokens {
     Tokens::dark()
 }
 
-fn rgb(value: crate::terminal::Rgb) -> Color {
+pub(crate) fn rgb(value: crate::terminal::Rgb) -> Color {
     theme::color(value)
 }
 
 /// The UI font at a CSS weight.
-fn font(weight: u16) -> Font {
+pub(crate) fn font(weight: u16) -> Font {
     Font {
         weight: match weight {
             600 => Weight::Semibold,
@@ -151,7 +151,7 @@ pub(crate) fn session_state(view: &SessionView, info: &HashMap<String, Arc<Block
         .max_by_key(|state| urgency(*state))
 }
 
-fn word(state: State) -> &'static str {
+pub(crate) fn word(state: State) -> &'static str {
     match state {
         State::Blocked => "Blocked",
         State::Error => "Error",
@@ -189,7 +189,7 @@ pub fn rail_letters(sessions: &[SessionSummary], index: usize) -> String {
 /// A name that fills the room it is given and is cut off by it. (iced's text
 /// has no ellipsis; the same `TODO` as a pane's title.) It takes the colour
 /// of whatever holds it, so a button's hover colour reaches it.
-fn label<'a>(name: String, size: f32, line: f32, weight: u16) -> Element<'a, Message> {
+pub(crate) fn label<'a>(name: String, size: f32, line: f32, weight: u16) -> Element<'a, Message> {
     container(
         text(name)
             .size(size)
@@ -202,7 +202,7 @@ fn label<'a>(name: String, size: f32, line: f32, weight: u16) -> Element<'a, Mes
     .into()
 }
 
-fn small<'a>(content: String, color: Color) -> Element<'a, Message> {
+pub(crate) fn small<'a>(content: String, color: Color) -> Element<'a, Message> {
     text(content)
         .size(SMALL.size)
         .line_height(Pixels(SMALL.line_height))
@@ -213,7 +213,7 @@ fn small<'a>(content: String, color: Color) -> Element<'a, Message> {
 }
 
 /// A tooltip in the design's own look.
-fn tip<'a>(
+pub(crate) fn tip<'a>(
     content: impl Into<Element<'a, Message>>,
     words: String,
     position: tooltip::Position,
@@ -240,7 +240,7 @@ fn tip<'a>(
 
 /// A status icon, or a blank of the same size when there is none, so what
 /// follows it never moves.
-fn status<'a>(state: Option<State>, blank: bool) -> Element<'a, Message> {
+pub(crate) fn status<'a>(state: Option<State>, blank: bool) -> Element<'a, Message> {
     match state.and_then(|state| icons::status_badge::<Message>(state, &tokens())) {
         Some(icon) => icon,
         None if blank => Space::new().width(16.0).height(16.0).into(),
@@ -250,7 +250,7 @@ fn status<'a>(state: Option<State>, blank: bool) -> Element<'a, Message> {
 
 /// A square control that draws a glyph in `rest` and in `hover` while the
 /// pointer is over it, with `raised` behind it then.
-fn icon_button<'a>(
+pub(crate) fn icon_button<'a>(
     side: f32,
     glyph: Glyph,
     size: f32,
@@ -280,7 +280,7 @@ fn icon_button<'a>(
 /// The host dot: solid `fg` while attached, a `danger` ring while the
 /// connection is lost. Both sit in a box of the ring's size so the text beside
 /// them does not shift when it flips.
-fn dot_face<'a>(connected: bool) -> Element<'a, Message> {
+pub(crate) fn dot_face<'a>(connected: bool) -> Element<'a, Message> {
     let tokens = tokens();
     let (inner, ring) = if connected { (8.0, 0.0) } else { (6.0, 2.0) };
     let outer = inner + 2.0 * ring;
@@ -368,7 +368,7 @@ fn host_block<'a>(
 
 /// How a button's text looks: `active` is `fg`, anything else `chrome_muted`
 /// until the pointer arrives. `fill` is what shows behind it on hover.
-fn row_style(
+pub(crate) fn row_style(
     active: bool,
     fill: bool,
 ) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
@@ -803,6 +803,36 @@ pub(crate) fn control_strip<'a>(
     integrated: bool,
     has_notices: bool,
 ) -> Element<'a, Message> {
+    let strip = row![Space::new().width(Length::Fill), end_controls(palette_key, integrated, has_notices)]
+        .spacing(space::S1)
+        .align_y(Alignment::Center)
+        .height(CONTROL_HEIGHT);
+    // The buttons capture their own presses, so only the empty space (and
+    // the gaps) start a move.
+    drag_handle(strip, integrated)
+}
+
+/// A window control's button, and the room each takes in its row with the
+/// 2px either side of it.
+const WINDOW_CONTROL: f32 = 24.0;
+const WINDOW_CONTROL_BOX: f32 = WINDOW_CONTROL + 4.0;
+/// The bell's and the palette button's side.
+const END_BUTTON: f32 = 28.0;
+
+/// How wide [`end_controls`] is: the bell and the palette button and, with
+/// our own frame, the three window controls, `space-1` apart.
+pub(crate) fn end_width(integrated: bool) -> f32 {
+    let buttons = 2.0 * END_BUTTON + space::S1;
+    if integrated { buttons + 3.0 * (space::S1 + WINDOW_CONTROL_BOX) } else { buttons }
+}
+
+/// The end of the title bar in either tab layout: the bell, the palette
+/// button and, with our own frame, the window controls.
+pub(crate) fn end_controls<'a>(
+    palette_key: Option<&str>,
+    integrated: bool,
+    has_notices: bool,
+) -> Element<'a, Message> {
     let tokens = tokens();
 
     let words = match palette_key {
@@ -811,7 +841,7 @@ pub(crate) fn control_strip<'a>(
     };
     let palette = tip(
         icon_button(
-            28.0,
+            END_BUTTON,
             Glyph::Palette,
             16.0,
             rgb(tokens.chrome_muted),
@@ -825,13 +855,13 @@ pub(crate) fn control_strip<'a>(
     let control = |glyph: Glyph, message: Message, close: bool| -> Element<'a, Message> {
         let on_hover = if close { tokens.bg } else { tokens.fg };
         let button = button(Swap {
-            side: 24.0,
+            side: WINDOW_CONTROL,
             rest: icons::glyph(glyph, 14.0, rgb(tokens.fg)),
             hover: icons::glyph(glyph, 14.0, rgb(on_hover)),
         })
         .padding(0.0)
-        .width(24.0)
-        .height(24.0)
+        .width(WINDOW_CONTROL)
+        .height(WINDOW_CONTROL)
         .style(move |_, status| {
             let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
             let fill = match (hovered, close) {
@@ -850,21 +880,16 @@ pub(crate) fn control_strip<'a>(
         container(button).padding(Padding::from([0.0, 2.0])).into()
     };
 
-    let mut strip = row![Space::new().width(Length::Fill)]
+    let mut strip = row![bell_button(has_notices), palette]
         .spacing(space::S1)
-        .align_y(Alignment::Center)
-        .height(CONTROL_HEIGHT);
-    strip = strip.push(bell_button(has_notices)).push(palette);
-    if !integrated {
-        return strip.into();
+        .align_y(Alignment::Center);
+    if integrated {
+        strip = strip
+            .push(control(Glyph::Minimize, Message::WindowMinimize, false))
+            .push(control(Glyph::Maximize, Message::WindowMaximize, false))
+            .push(control(Glyph::Close, Message::WindowClose, true));
     }
-    strip = strip
-        .push(control(Glyph::Minimize, Message::WindowMinimize, false))
-        .push(control(Glyph::Maximize, Message::WindowMaximize, false))
-        .push(control(Glyph::Close, Message::WindowClose, true));
-    // The buttons capture their own presses, so only the empty space (and
-    // the gaps) start a move.
-    drag_handle(strip, true)
+    container(strip).width(end_width(integrated)).into()
 }
 
 /// The bell: a `rt-winctl` button, 28 square, `raised` behind it under the

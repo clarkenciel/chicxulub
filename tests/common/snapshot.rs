@@ -67,12 +67,25 @@ pub struct Scene {
 }
 
 impl Scene {
+    /// A scene with sessions and tabs in the VerticalTabs sidebar. Most of the
+    /// suite was written against that layout and measures from it (see
+    /// [`canvas_bounds`]), so it is what a scene starts in; the title bar's
+    /// own tests ask for [`Scene::horizontal`].
     pub fn new() -> Self {
+        Self::with_layout(true)
+    }
+
+    /// A scene in the default layout: sessions and tabs in the title bar.
+    pub fn horizontal() -> Self {
+        Self::with_layout(false)
+    }
+
+    fn with_layout(vertical_tabs: bool) -> Self {
         // No backend ever connects, so nothing listens for the commands the UI
         // sends; the endpoint is only ever handed to the subscription.
         let (jobs_tx, jobs) = std::sync::mpsc::channel();
         let mut scene = Self {
-            app: App::new("unix:///nonexistent/snapshot.sock".to_owned()),
+            app: App::new("unix:///nonexistent/snapshot.sock".to_owned()).with_vertical_tabs(vertical_tabs),
             jobs,
             worker: chicxulub::matcher::Worker::default(),
         };

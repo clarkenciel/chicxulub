@@ -24,6 +24,7 @@ pub mod proto;
 pub mod session;
 pub mod state;
 pub mod sidebar;
+pub mod tabs;
 pub mod stream;
 pub mod terminal;
 pub mod theme;

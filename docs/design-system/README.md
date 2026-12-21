@@ -91,7 +91,7 @@ Weights are 400 for text, 600 for titles, 700 for headings and bold terminal tex
 
 ## Layout
 
-- The title bar runs across the top: the host dot, the session picker and the selected session's tabs on the left (HorizontalTabs), then the bell, the palette button and window controls. A setting moves sessions and tabs to the VerticalTabs sidebar instead; only one of the two shows. HorizontalTabs is the default once it is built; until then the client ships VerticalTabs only.
+- The title bar runs across the top: the host dot, the session picker and the selected session's tabs on the left (HorizontalTabs), then the bell, the palette button and window controls. A setting moves sessions and tabs to the VerticalTabs sidebar instead; only one of the two shows. HorizontalTabs is the default.
 - Notices float in the window's bottom-right corner over the panes; the layout never moves for them. The bell beside the palette button keeps every notice that is still relevant, dismissed or not.
 - The pane area fills the rest, `pane-gap` from every edge. Each block's rectangle is its layout `rect` × the pane area, minus half a gap on each shared edge, snapped to device pixels.
 - The command palette and prompts open centred near the top, `palette-width` wide.
@@ -107,7 +107,7 @@ Weights are 400 for text, 600 for titles, 700 for headings and bold terminal tex
 
 ## Components
 
-- **TitleBar**, **HorizontalTabs** and **VerticalTabs**: the integrated title bar, the session picker and tabs in it (the default once built), and the session sidebar (a setting).
+- **TitleBar**, **HorizontalTabs** and **VerticalTabs**: the integrated title bar, the session picker and tabs in it (the default), and the session sidebar (a setting).
 - **Icons**: the one outline icon family for every control.
 - **PanelIcon**: the Plasma system tray item and its popup. Proposed, not built.
 - **VerticalTabs**: the window list as a sidebar, expanded (a tree of windows and panes) or collapsed (a rail of window numbers).
@@ -130,9 +130,9 @@ Short, sentence case, and say what happens: "Split pane right", "Restore", "Size
 
 ## Decisions
 
-Both decided by danny on 2026-12-19. Neither is built yet.
+Both decided by danny on 2026-12-19. The first is built; the second waits on PanelIcon.
 
-1. **Horizontal tabs are the default** once implemented: sessions and tabs in the title bar, with VerticalTabs as a setting. The client today has VerticalTabs only.
+1. **Horizontal tabs are the default**: sessions and tabs in the title bar, with VerticalTabs as a setting. Built.
 2. **Closing the window keeps the app running in the panel** while the tray icon is on; Quit in the tray menu ends the client. Today closing the window quits.
 
 ## Learned from building it

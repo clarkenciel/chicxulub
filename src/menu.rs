@@ -9,7 +9,9 @@
 //! keymap has for it, so it matches the palette. A row for a thing that does
 //! not exist yet is left out rather than drawn dead.
 
+use crate::blockinfo::State;
 use crate::components::{self, kbd, kbd_faded};
+use crate::icons::{self, Glyph};
 use crate::notices::Cause;
 use crate::theme::{self, BODY, Theme as Tokens, metrics, space};
 use crate::ui::Message;
@@ -38,8 +40,14 @@ pub enum Target {
     PaneHeader(String),
     /// A session's row in the sidebar, expanded or on the rail.
     Session(String),
-    /// A window's row under its session.
+    /// A window's row under its session, or its tab in the title bar.
     Window { session_id: String, window_id: String },
+    /// The title bar's session picker (HorizontalTabs): every session, then
+    /// New session.
+    Picker,
+    /// The title bar's "+N" button: the tabs of the shown session that did not
+    /// fit, by window id, in their order.
+    MoreTabs(Vec<String>),
     /// A notice, in the corner or the tray.
     Notice(Cause),
 }
@@ -54,11 +62,60 @@ pub struct Item {
     /// The one destructive item, in `danger`.
     pub danger: bool,
     pub run: Message,
+    /// A word after the label in `small` `muted`, such as a session's tab
+    /// count in the picker.
+    pub detail: Option<String>,
+    /// A fixed 16px status slot at the end, holding this status or nothing.
+    /// `None` leaves the slot out altogether.
+    pub status: Option<Option<State>>,
+    /// The label in bold, as the picker marks the current session.
+    pub bold: bool,
+    /// A glyph before the label, as New session has its +.
+    pub glyph: Option<Glyph>,
+    /// What a right-click on the row opens instead, as a session's row in the
+    /// picker opens that session's own menu.
+    pub context: Option<Target>,
 }
 
 impl Item {
     pub fn new(label: impl Into<String>, run: Message) -> Self {
-        Self { label: label.into(), keys: Vec::new(), enabled: true, danger: false, run }
+        Self {
+            label: label.into(),
+            keys: Vec::new(),
+            enabled: true,
+            danger: false,
+            run,
+            detail: None,
+            status: None,
+            bold: false,
+            glyph: None,
+            context: None,
+        }
+    }
+
+    pub fn detail(mut self, detail: impl Into<String>) -> Self {
+        self.detail = Some(detail.into());
+        self
+    }
+
+    pub fn status(mut self, status: Option<State>) -> Self {
+        self.status = Some(status);
+        self
+    }
+
+    pub fn bold(mut self, bold: bool) -> Self {
+        self.bold = bold;
+        self
+    }
+
+    pub fn glyph(mut self, glyph: Glyph) -> Self {
+        self.glyph = Some(glyph);
+        self
+    }
+
+    pub fn context(mut self, target: Target) -> Self {
+        self.context = Some(target);
+        self
     }
 
     pub fn keys(mut self, keys: Vec<String>) -> Self {
@@ -97,9 +154,18 @@ pub struct Menu {
     /// A line over the rows saying what they act on: for a link, where it
     /// really goes. Muted, wrapped to the menu's width, and not an item.
     pub caption: Option<String>,
+    /// The card's narrowest, padding included: [`MIN_WIDTH`] unless a menu
+    /// asks for more, as the session picker's does.
+    pub min_width: f32,
 }
 
 impl Menu {
+    /// Holds the card to at least this width.
+    pub fn min_width(mut self, width: f32) -> Self {
+        self.min_width = width;
+        self
+    }
+
     /// Puts a line of muted text over the rows.
     pub fn caption(mut self, caption: impl Into<String>) -> Self {
         self.caption = Some(caption.into());
@@ -116,7 +182,7 @@ impl Menu {
             }
             rows.extend(group.into_iter().map(Row::Item));
         }
-        Self { target, at, rows, selected: None, caption: None }
+        Self { target, at, rows, selected: None, caption: None, min_width: MIN_WIDTH }
     }
 
     pub fn is_empty(&self) -> bool {
@@ -215,10 +281,35 @@ fn separator<'a>() -> Element<'a, Message> {
 /// What is inside an item: the label, which fills when `fill` (with a 16px
 /// margin after it, and never wrapping), then its key chips.
 fn content<'a>(item: &Item, ink: Color, fill: bool) -> iced::widget::Row<'a, Message> {
-    let label = container(components::styled(item.label.clone(), BODY, ink))
-        .width(if fill { Length::Fill } else { Length::Shrink })
-        .padding(Padding { right: LABEL_MARGIN, ..Padding::ZERO });
-    let mut line = row![label].spacing(space::S1).align_y(Alignment::Center);
+    let tokens = tokens();
+    let style = if item.bold {
+        theme::TextStyle { font: iced::Font { weight: iced::font::Weight::Bold, ..BODY.font }, ..BODY }
+    } else {
+        BODY
+    };
+    // A row with more after its label keeps the picker's narrower margin.
+    let margin = if item.detail.is_some() || item.status.is_some() { space::S2 } else { LABEL_MARGIN };
+    let label = container(
+        components::styled(item.label.clone(), style, ink).wrapping(iced::widget::text::Wrapping::None),
+    )
+    .width(if fill { Length::Fill } else { Length::Shrink })
+    .padding(Padding { right: margin, ..Padding::ZERO })
+    .clip(fill);
+    let mut line = row![].spacing(space::S1).align_y(Alignment::Center);
+    if let Some(glyph) = item.glyph {
+        line = line.push(icons::glyph(glyph, icons::GRID, ink));
+    }
+    line = line.push(label);
+    if let Some(detail) = &item.detail {
+        line = line.push(
+            container(components::styled(detail.clone(), theme::SMALL, rgb(tokens.muted)))
+                .padding(Padding { right: space::S1, ..Padding::ZERO }),
+        );
+    }
+    if let Some(state) = item.status {
+        let icon = state.and_then(|state| icons::status_badge::<Message>(state, &tokens));
+        line = line.push(container(icon.unwrap_or_else(|| Space::new().into())).width(16.0).height(16.0));
+    }
     for key in &item.keys {
         line = line.push(if item.enabled {
             kbd(key.clone())
@@ -291,7 +382,7 @@ fn item_view<'a>(at: usize, item: &Item, selected: bool) -> Element<'a, Message>
 
     let line = content(item, ink, true).height(Length::Fill);
 
-    button(line)
+    let row = button(line)
         .width(Length::Fill)
         .height(Length::Fixed(ITEM_HEIGHT))
         .padding(Padding::from([0.0, space::S2]))
@@ -310,8 +401,13 @@ fn item_view<'a>(at: usize, item: &Item, selected: bool) -> Element<'a, Message>
                 },
                 ..button::Style::default()
             }
-        })
-        .into()
+        });
+    // A row that stands for something with a menu of its own opens that menu
+    // on a right-click, in place of this one.
+    match &item.context {
+        Some(target) => context(row, target.clone()),
+        None => row.into(),
+    }
 }
 
 /// The menu itself, with nothing round it: `.rt-menu`.
@@ -319,7 +415,7 @@ pub fn card<'a>(menu: &Menu) -> Element<'a, Message> {
     let tokens = tokens();
     let mut rows = column![
         // Holds the box to its minimum: the padding takes 4 off each side.
-        Space::new().width(Length::Fixed(MIN_WIDTH - 2.0 * space::S1))
+        Space::new().width(Length::Fixed(menu.min_width - 2.0 * space::S1))
     ];
     if let Some(caption) = &menu.caption {
         // Wraps at the card's width, which the items alone decide: the

@@ -68,6 +68,10 @@ pub enum Command {
     SelectSession(String),
     /// A new tab in this session, which need not be the one being shown.
     NewTabIn(String),
+    /// Close this window of the session being shown, which need not be the
+    /// window being shown: a tab's own close button. The last window closes
+    /// the session, as closing the shown tab does.
+    CloseWindow(String),
     /// Rebuild a block's grid from the server's own screen.
     Resync(String),
     /// Move the border between two blocks (`session.resize_pane`): the share
@@ -1185,6 +1189,7 @@ impl Backend {
                 | Action::TogglePalette
                 | Action::Settings
                 | Action::ToggleSidebar
+                | Action::ToggleTabLayout
                 | Action::FoldSession
                 | Action::RenameSession
                 | Action::ForwardKey,
@@ -1518,6 +1523,7 @@ impl Backend {
             | Action::TogglePalette
             | Action::Settings
             | Action::ToggleSidebar
+            | Action::ToggleTabLayout
             | Action::FoldSession
             | Action::RenameSession
             | Action::ForwardKey => Ok(()),
@@ -2096,6 +2102,20 @@ impl Backend {
                 }
                 result
             }
+
+            Command::CloseWindow(_) if self.view.windows.len() == 1 => self.close_session().await,
+            Command::CloseWindow(window_id) => self
+                .control
+                .call(
+                    "session.close_window",
+                    json!({
+                        "session_id": self.session_id,
+                        "window_id": window_id,
+                        "undoable": true,
+                    }),
+                )
+                .await
+                .map(|_| ()),
 
             Command::NewTabIn(session_id) => self
                 .control

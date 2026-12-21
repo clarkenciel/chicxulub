@@ -3,7 +3,9 @@
 //! This is state, not configuration: nothing in it is something a person
 //! writes, so it lives under `$XDG_STATE_HOME` and not in a config directory,
 //! and no setting is ever read from it. It holds what the palette needs to
-//! open on what was last used, and the sidebar's shape.
+//! open on what was last used, and the shape the tabs were last left in: in
+//! the title bar or the sidebar, and the sidebar as the tree or the rail. Both
+//! are switched by actions, never written in a file.
 //!
 //! Persistence must never be able to stop the client launching. Reading
 //! therefore cannot fail: a file that is missing, unreadable, truncated or
@@ -35,6 +37,10 @@ pub struct State {
     pub recent_actions: Vec<String>,
     /// Whether the sidebar was the rail when the client last closed.
     pub sidebar_collapsed: bool,
+    /// Whether sessions and tabs are in the VerticalTabs sidebar rather than
+    /// in the title bar (HorizontalTabs, the default). A file from before the
+    /// choice existed has neither, and so opens on the default.
+    pub vertical_tabs: bool,
 }
 
 /// Moves `id` to the front of `list`, and cuts the list to [`CAP`]. Says
@@ -220,6 +226,7 @@ mod tests {
             recent_panes: vec!["block:b".to_owned(), "block:a".to_owned()],
             recent_actions: vec!["pane.close".to_owned()],
             sidebar_collapsed: true,
+            vertical_tabs: false,
         }
     }
 
@@ -432,6 +439,7 @@ mod tests {
             recent_panes: vec!["block:p0".to_owned(), "block:p1".to_owned()],
             recent_actions: vec!["a0".to_owned(), "a1".to_owned(), "a2".to_owned()],
             sidebar_collapsed: false,
+            vertical_tabs: false,
         };
         let recency = state.recency();
         let order = |id: &str| recency[id];

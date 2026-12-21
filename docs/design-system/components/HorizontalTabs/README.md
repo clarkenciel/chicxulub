@@ -1,6 +1,6 @@
 # HorizontalTabs
 
-The sessions and tabs in the title bar: a session picker at the left, then the selected session's tabs (its windows) along the rest of the row. The default layout, with VerticalTabs as the alternative chosen in settings; only one of the two shows at a time. Decided, not built yet: until it is, the client keeps VerticalTabs, the only tab layout it has today.
+The sessions and tabs in the title bar: a session picker at the left, then the selected session's tabs (its windows) along the rest of the row. The default layout, with VerticalTabs as the alternative chosen in settings; only one of the two shows at a time. The client switches between them with Toggle Vertical Tabs (`client.tabs.vertical`) and remembers the choice per client.
 
 - **Provide:** the sessions in order, each session's name and window count, the selected session's windows in order, each window's label (the server's label, else its focused pane's process name) and the Program Status of every pane.
 - **Order in the row:** the host dot, the session picker, a 20px `line` divider, the tabs, the + new-tab button, then the title bar's own end (bell, palette button, window controls). Empty space between the last tab and the bell is title bar space: drag moves the window, double-click maximizes, right-click opens KWin's window menu.
@@ -16,3 +16,5 @@ The sessions and tabs in the title bar: a session picker at the left, then the s
 - **Narrow windows:** the picker drops its host line first, then truncates the session name; tabs overflow as above. The picker and the end controls never shrink.
 - **System chrome (setting):** with KWin's own title bar, this row sits under it at `titlebar-height` with the window controls left out.
 - Status icons follow StatusBadge. Urgency order is blocked, error, working, done. Nothing animates: a status changes by redrawing.
+
+**In this client** (chicxulub), not yet built: the shortcut-modifier chips (VerticalTabs lacks them too), dragging a tab to reorder it or onto the picker, and a server binding for double-click on empty tab space (it always maximizes). iced's text has no ellipsis, so a long label is clipped. The tab sizes and the "+N" fold are worked out from measured text before layout, since iced cannot drop a child that does not fit.

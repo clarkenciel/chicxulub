@@ -65,9 +65,10 @@ enum Command {
         /// notices 1.5s in: `notice` (a restart), `danger` (connection lost),
         /// `notices` (both) or `tray` (both, the tray open), or a right-click
         /// menu 1.5s in: `menu:pane`, `menu:pane-edge`, `menu:header`,
-        /// `menu:session`, `menu:rail`, `menu:window` or `menu:notice`, or a
-        /// selection in the focused pane 1.5s in: `select:drag`, `select:word`,
-        /// `select:line`, `select:all` or `select:menu` (a drag, with the pane's
+        /// `menu:session`, `menu:picker`, `menu:rail`, `menu:window` or
+        /// `menu:notice`, or a selection in the focused pane 1.5s in:
+        /// `select:drag`, `select:word`, `select:line`, `select:all` or
+        /// `select:menu` (a drag, with the pane's
         /// menu open over it), or what a drag asks of the server, 1.5s in:
         /// `drag:pane`, `drag:pane:RATIO`, `drag:layer` or `drag:key`, or
         /// a search in the focused pane 1.5s in: `find:QUERY`, with `:next` or

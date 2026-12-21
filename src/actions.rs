@@ -106,6 +106,10 @@ pub enum Action {
     /// Switch the sidebar between the tree and the rail. The UI's own: the
     /// state is remembered per client, and the server never hears of it.
     ToggleSidebar,
+    /// Move sessions and tabs between the title bar (HorizontalTabs, the
+    /// default) and the sidebar (VerticalTabs). The UI's own, and remembered
+    /// per client like the sidebar's shape.
+    ToggleTabLayout,
     /// Fold the shown session's windows away in the sidebar, or unfold them.
     FoldSession,
     /// Send the key that ran this to the server, for a Lua function bound to
@@ -183,6 +187,7 @@ impl Action {
             "client.palette.toggle" => Self::TogglePalette,
             "client.settings" => Self::Settings,
             "client.sidebar.toggle" => Self::ToggleSidebar,
+            "client.tabs.vertical" => Self::ToggleTabLayout,
             "session.fold" => Self::FoldSession,
             "client.key.forward" => Self::ForwardKey,
             _ => return None,
@@ -394,6 +399,10 @@ pub fn catalogue() -> Vec<Declared> {
         declare("client.sidebar.toggle", "Toggle Sidebar", "View").about(
             "Switch the session list between the tree and the narrow rail.",
             "sidebar rail collapse expand sessions tabs panel hide show",
+        ),
+        declare("client.tabs.vertical", "Toggle Vertical Tabs", "View").about(
+            "Move sessions and tabs between the title bar and a sidebar.",
+            "vertical horizontal tabs sidebar title bar layout sessions",
         ),
         declare("session.fold", "Fold Session", "Session").about(
             "Hide the shown session's windows in the sidebar, or show them again.",

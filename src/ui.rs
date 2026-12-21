@@ -21,6 +21,7 @@ use iced::keyboard::{Key, Modifiers};
 use iced::mouse::ScrollDelta;
 use iced::widget::{column, row};
 use crate::sidebar::{self, Side};
+use crate::tabs;
 use std::collections::HashSet;
 use serde_json::Value;
 use iced::{Element, Length, Point, Size, Subscription, Task};
@@ -295,8 +296,13 @@ pub struct App {
     /// The window's size, in pixels. The pane area is what the sidebar and the
     /// control strip leave of it.
     window: Size,
+    /// Whether sessions and tabs are in the VerticalTabs sidebar, rather than
+    /// in the title bar (HorizontalTabs, the default). Kept per client.
+    vertical_tabs: bool,
     /// Whether the sidebar is the tree (true) or the rail. Kept per client.
     sidebar_open: bool,
+    /// The title bar tab the pointer is over, which shows its close button.
+    tab_hover: Option<String>,
     /// Sessions whose windows are folded away in the tree.
     folded: HashSet<String>,
     /// The latest view of every session, so the tree can list the windows of
@@ -506,6 +512,12 @@ pub enum Message {
     /// The same for the fly-out panel itself.
     HoverFly(String),
     UnhoverFly(String),
+    /// The pointer entered or left a tab in the title bar.
+    HoverTab(String),
+    UnhoverTab(String),
+    /// Close this window of the shown session: a tab's own close button, or a
+    /// middle-click on the tab.
+    CloseWindow(String),
     /// The window controls and our own window frame.
     WindowMinimize,
     WindowMaximize,
@@ -617,7 +629,9 @@ impl App {
             prompt: None,
             panel: None,
             window: Size::new(0.0, 0.0),
+            vertical_tabs: false,
             sidebar_open: true,
+            tab_hover: None,
             folded: HashSet::new(),
             views: HashMap::new(),
             rail_hover: None,
@@ -656,6 +670,7 @@ impl App {
     /// opens the app as the person left things; it just never saves.
     pub fn with_state(mut self, location: Option<state::Location>, state: state::State) -> Self {
         self.sidebar_open = !state.sidebar_collapsed;
+        self.vertical_tabs = state.vertical_tabs;
         self.state = state;
         self.state_location = location;
         self
@@ -671,6 +686,13 @@ impl App {
     /// the server's sessions.
     pub fn requesting(mut self, session: Option<String>) -> Self {
         self.requested = session;
+        self
+    }
+
+    /// Put sessions and tabs in the VerticalTabs sidebar instead of the title
+    /// bar, as the person's own choice would.
+    pub fn with_vertical_tabs(mut self, vertical: bool) -> Self {
+        self.vertical_tabs = vertical;
         self
     }
 
@@ -1116,6 +1138,13 @@ impl App {
                 self.fly_hover = None;
             }
             Message::Perform(action) => return self.act(action),
+            Message::HoverTab(window_id) => self.tab_hover = Some(window_id),
+            Message::UnhoverTab(window_id) => {
+                if self.tab_hover.as_deref() == Some(window_id.as_str()) {
+                    self.tab_hover = None;
+                }
+            }
+            Message::CloseWindow(window_id) => self.send(Command::CloseWindow(window_id)),
             Message::HoverRail(session_id) => self.rail_hover = Some(session_id),
             Message::UnhoverRail(session_id) => {
                 if self.rail_hover.as_deref() == Some(session_id.as_str()) {
@@ -1858,6 +1887,16 @@ impl App {
                 // The pane area is a different width now.
                 self.push_sizes();
             }
+            Action::ToggleTabLayout => {
+                self.vertical_tabs = !self.vertical_tabs;
+                self.state.vertical_tabs = self.vertical_tabs;
+                self.state_dirty = true;
+                self.rail_hover = None;
+                self.fly_hover = None;
+                self.tab_hover = None;
+                // The pane area is a different shape now.
+                self.push_sizes();
+            }
             Action::FoldSession => {
                 let current = self.current_session.clone();
                 if !self.folded.remove(&current) {
@@ -2036,7 +2075,7 @@ impl App {
         let Some(rect) = self.pane_rect(&open.block_id) else {
             return Some(components::floating(components::dialog_sized(card, tokens.panel_shadow, width)));
         };
-        let side = if self.sidebar_open { sidebar::WIDTH } else { sidebar::RAIL_WIDTH };
+        let origin = self.panes_origin();
         let width = width.min((rect.width - 2.0 * theme::space::S2).max(0.0));
         let left = rect.width - width - theme::space::S2;
         let height = components::SEARCH_HEIGHT + components::FOOTER_HEIGHT;
@@ -2048,7 +2087,7 @@ impl App {
         } else {
             rect.y + theme::metrics::PANE_HEADER_HEIGHT + theme::space::S2
         };
-        let at = Point::new(side + rect.x + left, sidebar::CONTROL_HEIGHT + y);
+        let at = Point::new(origin.x + rect.x + left, origin.y + y);
         Some(
             iced::widget::container(components::dialog_sized(card, tokens.panel_shadow, width))
                 .padding(iced::Padding { top: at.y, left: at.x.max(0.0), ..iced::Padding::ZERO })
@@ -2362,7 +2401,7 @@ impl App {
     /// Where a pane's own menu goes when a key asked for it: just inside the
     /// pane's grid.
     fn pane_corner(&self, block_id: &str) -> Point {
-        let side = if self.sidebar_open { sidebar::WIDTH } else { sidebar::RAIL_WIDTH };
+        let origin = self.panes_origin();
         let rect = self
             .view
             .as_deref()
@@ -2371,8 +2410,8 @@ impl App {
             .map(|pane| panes::pane_rect(pane.rect, self.pane_area(), self.scale));
         let rect = rect.unwrap_or_default();
         Point::new(
-            side + rect.x + 3.0 * theme::space::S2,
-            sidebar::CONTROL_HEIGHT + rect.y + theme::metrics::PANE_HEADER_HEIGHT + theme::space::S2,
+            origin.x + rect.x + 3.0 * theme::space::S2,
+            origin.y + rect.y + theme::metrics::PANE_HEADER_HEIGHT + theme::space::S2,
         )
     }
 
@@ -2478,6 +2517,11 @@ impl App {
                 };
                 vec![focus, close]
             }
+            Target::Picker => {
+                let groups = tabs::picker_items(&self.sessions, &self.current_session, &self.views, &self.info);
+                return Some(Menu::new(target, at, groups).min_width(tabs::MENU_MIN_WIDTH));
+            }
+            Target::MoreTabs(ids) => tabs::more_items(ids, &self.current_session, &self.views, &self.info),
             Target::Notice(cause) => {
                 let notice = self.notices.get(cause)?;
                 let first: Vec<menu::Item> = notice
@@ -2511,7 +2555,8 @@ impl App {
 
     /// `--open menu:…`: a menu on the real window, where a screenshot can see
     /// it. The kinds are `pane`, `pane-edge` (at the bottom right, to see it
-    /// flip), `header`, `session`, `rail` (the sidebar collapsed first),
+    /// flip), `header`, `session`, `picker` (the title bar's session menu),
+    /// `rail` (the sidebar collapsed first),
     /// `window` and `notice`.
     fn open_demo_menu(&mut self, kind: &str) {
         let focused = self.focused_block().map(str::to_owned);
@@ -2541,6 +2586,8 @@ impl App {
                 None => return,
             },
             "session" => (Target::Session(session), Point::new(96.0, 76.0)),
+            // The title bar's session picker, where clicking it puts its menu.
+            "picker" => (Target::Picker, Point::new(tabs::PICKER_X, tabs::MENU_Y)),
             "rail" => {
                 if self.sidebar_open {
                     let _ = self.act(Action::ToggleSidebar);
@@ -2658,8 +2705,52 @@ impl App {
         let ground = if integrated { theme.window_ground_color() } else { theme.chrome_color() };
         let corner = if integrated { crate::theme::metrics::RADIUS_PANE } else { 0.0 };
         let gap = crate::theme::space::S2;
+        let palette_key = self.palette_key();
+        let has_notices = !self.notices.is_empty();
+        fn on_ground(content: Element<'_, Message>, ground: iced::Color, corner: f32) -> Element<'_, Message> {
+            iced::widget::container(content)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(move |_| iced::widget::container::Style {
+                    background: Some(iced::Background::Color(ground)),
+                    border: iced::Border { radius: corner.into(), ..Default::default() },
+                    ..Default::default()
+                })
+                .into()
+        }
+        let fill = |content| on_ground(content, ground, corner);
+
+        // The default: sessions and tabs in the title bar, the panes under it
+        // with the gap on every side but the top.
+        if !self.vertical_tabs {
+            let open = self.menu.as_ref().map(|menu| &menu.target);
+            let bar = tabs::Bar {
+                sessions: &self.sessions,
+                current: &self.current_session,
+                views: &self.views,
+                info: &self.info,
+                host: &self.host,
+                clients: self.client_labels.len(),
+                connected: self.connected,
+                status: &self.status,
+                width: self.window.width,
+                integrated,
+                palette_key: palette_key.clone(),
+                has_notices,
+                hover: self.tab_hover.as_deref(),
+                picker_open: matches!(open, Some(Target::Picker)),
+                more_open: matches!(open, Some(Target::MoreTabs(_))),
+            };
+            let panes = iced::widget::container(Element::from(panes.view()))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(iced::Padding { top: 0.0, right: gap, bottom: gap, left: gap });
+            let window = fill(column![bar.view(), panes].into());
+            return self.overlay(window, integrated);
+        }
+
         let main = column![
-            sidebar::control_strip(self.palette_key().as_deref(), integrated, !self.notices.is_empty()),
+            sidebar::control_strip(palette_key.as_deref(), integrated, has_notices),
             Element::from(panes.view()),
         ]
         .width(Length::Fill)
@@ -2685,23 +2776,20 @@ impl App {
         };
         let sidebar = if self.sidebar_open { side.expanded() } else { side.rail() };
 
-        let window = iced::widget::container(row![sidebar, main])
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .style(move |_| iced::widget::container::Style {
-                background: Some(iced::Background::Color(ground)),
-                border: iced::Border {
-                    radius: corner.into(),
-                    ..Default::default()
-                },
-                ..Default::default()
-            });
+        let window = fill(row![sidebar, main].into());
         // Collapsed, hovering a session floats its windows over the panes
         // without moving them.
         let screen: Element<'_, Message> = match side.fly() {
             Some(fly) => iced::widget::stack![window, fly].into(),
-            None => window.into(),
+            None => window,
         };
+        self.overlay(screen, integrated)
+    }
+
+    /// Everything that lies over the window in either tab layout, back to
+    /// front: the resize edges, notices, the tray, the menu, then a question
+    /// or a panel.
+    fn overlay<'a>(&'a self, screen: Element<'a, Message>, integrated: bool) -> Element<'a, Message> {
         // Frameless means the resize edges are ours too.
         let screen: Element<'_, Message> = if integrated {
             iced::widget::stack![screen, resize_edges()].into()
@@ -2716,7 +2804,7 @@ impl App {
             None => screen,
         };
         let screen: Element<'_, Message> = if self.tray_open {
-            iced::widget::stack![screen, notices::tray(&self.notices)].into()
+            iced::widget::stack![screen, notices::tray(&self.notices, self.bar_height())].into()
         } else {
             screen
         };
@@ -2741,7 +2829,7 @@ impl App {
         }
         match self.panel_view() {
             Some(panel) => iced::widget::stack![screen, panel].into(),
-            None => screen.into(),
+            None => screen,
         }
     }
 
@@ -3349,11 +3437,30 @@ impl App {
     /// padding.
     fn pane_area(&self) -> Size {
         let pad = crate::theme::space::S2;
-        let side = if self.sidebar_open { sidebar::WIDTH } else { sidebar::RAIL_WIDTH };
+        let origin = self.panes_origin();
         Size::new(
-            (self.window.width - side - pad).max(0.0),
-            (self.window.height - sidebar::CONTROL_HEIGHT - pad).max(0.0),
+            (self.window.width - origin.x - pad).max(0.0),
+            (self.window.height - origin.y - pad).max(0.0),
         )
+    }
+
+    /// Where the pane area starts in the window. With the tabs in the title
+    /// bar it is under the bar and `pane-gap` in from the left; with them in
+    /// the sidebar it is beside the sidebar, whose own padding is the gap, and
+    /// under the control strip.
+    fn panes_origin(&self) -> Point {
+        if self.vertical_tabs {
+            let side = if self.sidebar_open { sidebar::WIDTH } else { sidebar::RAIL_WIDTH };
+            Point::new(side, sidebar::CONTROL_HEIGHT)
+        } else {
+            Point::new(crate::theme::space::S2, crate::theme::metrics::TITLEBAR_HEIGHT)
+        }
+    }
+
+    /// How tall the row the bell is in: the title bar, or the control strip
+    /// over the panes.
+    fn bar_height(&self) -> f32 {
+        self.panes_origin().y
     }
 
     /// Tells the server how big each visible pane is, as the blocks' owner.
@@ -4205,6 +4312,31 @@ mod tests {
         assert_eq!(remembered.recent_actions, vec!["pane.zoom"]);
         let restarted = App::new("unix:///none".to_owned()).with_state(location(&path, true), remembered);
         assert!(!restarted.sidebar_open, "the sidebar comes back as it was left");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Tabs are in the title bar unless the person moved them to the sidebar,
+    /// and that choice is kept; the panes start under whichever holds them.
+    #[test]
+    fn the_tab_layout_defaults_to_the_title_bar_and_is_remembered() {
+        let dir = std::env::temp_dir().join(format!("chicxulub-ui-{}-tab-layout", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("chicxulub").join("state.json");
+        let location = Some(state::Location { path: path.clone(), writable: true });
+
+        let mut app = App::new("unix:///none".to_owned()).with_state(location.clone(), state::State::default());
+        assert!(!app.vertical_tabs, "the title bar by default");
+        assert_eq!(app.panes_origin(), Point::new(theme::space::S2, theme::metrics::TITLEBAR_HEIGHT));
+
+        let _ = app.update(Message::Perform(Action::ToggleTabLayout));
+        assert!(app.vertical_tabs);
+        assert_eq!(app.panes_origin(), Point::new(sidebar::WIDTH, sidebar::CONTROL_HEIGHT));
+        let _ = app.update(Message::CloseRequested);
+
+        let remembered = state::load(&path);
+        assert!(remembered.vertical_tabs);
+        let restarted = App::new("unix:///none".to_owned()).with_state(location, remembered);
+        assert!(restarted.vertical_tabs, "the sidebar comes back");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
