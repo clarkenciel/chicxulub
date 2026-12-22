@@ -16,7 +16,7 @@ use chicxulub::actions::{Action, Direction};
 use chicxulub::backend::{self, Command, Event};
 use chicxulub::control::{ControlClient, ControlConnection};
 use chicxulub::proto::ClientInfo;
-use chicxulub::session::{LayerKind, SessionView, Window};
+use chicxulub::session::{self, LayerKind, SessionView, Side, Window};
 use chicxulub::transport::UnixTransport;
 use iced::futures::StreamExt;
 use iced::futures::channel::mpsc;
@@ -162,6 +162,68 @@ fn a_split_and_a_new_tab_open_where_the_focused_pane_is() {
             Some(dir.to_str().unwrap()),
             "the new tab's directory"
         );
+    });
+}
+
+#[test]
+#[ignore = "needs a rex binary; run with --ignored"]
+fn a_moved_pane_lands_where_its_outline_was() {
+    let Some(server) = TestServer::start() else {
+        panic!("no rex binary: set $REX_BIN or put rex on PATH");
+    };
+    server.rex(&["new", "move", "--json", "--", "sleep", "900"]);
+
+    let runtime = tokio::runtime::Runtime::new().expect("a tokio runtime");
+    runtime.block_on(async {
+        let (output, events) = mpsc::channel::<Event>(256);
+        let endpoint = server.endpoint.clone();
+        tokio::spawn(async move { backend::run(endpoint, None, output).await });
+        let mut app = Harness { events, commands: None, view: None };
+        app.wait_until("the session", |app| {
+            app.commands.is_some() && app.window().is_some_and(|window| tiled(window).len() == 1)
+        })
+        .await;
+        for (count, direction) in [(2, Direction::Right), (3, Direction::Down)] {
+            app.act(Action::Split(direction));
+            app.wait_until("the split", |app| app.window().is_some_and(|window| tiled(window).len() == count))
+                .await;
+        }
+
+        // The first pane onto each side of the last, whatever the moves
+        // before it have made of the layout.
+        let blocks = tiled(app.window().unwrap());
+        let (moved, anchor) = (blocks[0].clone(), blocks[2].clone());
+        for (direction, side) in [
+            (session::Direction::Vertical, Side::After),
+            (session::Direction::Horizontal, Side::Before),
+            (session::Direction::Vertical, Side::Before),
+            (session::Direction::Horizontal, Side::After),
+        ] {
+            let expected = app
+                .window()
+                .unwrap()
+                .rect_after_move(&moved, &anchor, direction, side)
+                .expect("somewhere to land");
+            app.commands
+                .as_ref()
+                .unwrap()
+                .send(Command::MovePane { block_id: moved.clone(), anchor: anchor.clone(), direction, side })
+                .expect("backend alive");
+            app.wait_until("the pane to land where it was shown", |app| {
+                app.window().is_some_and(|window| {
+                    window.sits_beside(&moved, &anchor, direction, side)
+                        && window.panes().iter().any(|pane| {
+                            let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
+                            pane.block_id == moved
+                                && near(pane.rect.x, expected.x)
+                                && near(pane.rect.y, expected.y)
+                                && near(pane.rect.w, expected.w)
+                                && near(pane.rect.h, expected.h)
+                        })
+                })
+            })
+            .await;
+        }
     });
 }
 

@@ -7,6 +7,7 @@ One terminal block: a header row and the terminal grid.
 - **New panes** (split right, split down, new tab, new floating pane) start in this pane's directory: the foreground process's, not the OSC 7 one. A directory that has gone is safe to pass; the shell starts at home.
 - **Focused:** a 2px `fg` ring (border plus 1px shadow) and `fg` header text. Unfocused panes keep a 1px `line` border and `muted` header text. Never dim the terminal text itself: it must keep its own contrast.
 - **Controls:** split right, split down, zoom, close; a floating pane adds minimize before close (see FloatingLayer). They show on hover and on the focused pane only, so the header stays quiet.
+- **Header as a handle:** dragging a tiled pane's header moves the pane (see SplitLayout); a floating pane's header moves its layer (see FloatingLayer). A click still only focuses.
 - **Owner note:** when another client owns the block, its size follows that client. Say so with a dashed `rt-owner` chip: "Size from laptop". Clicking it calls `session.own_block` with `mode: "take"`.
 - **Zoomed:** the pane fills the window; its border turns double so it never looks like a single-pane window.
 - The grid sits `pane-inset` inside the border so the `radius-pane` corner never clips a glyph.

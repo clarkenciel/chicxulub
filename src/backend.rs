@@ -85,6 +85,13 @@ pub enum Command {
     /// Move a floating layer (`session.resize_layer`), to `[x, y, w, h]`
     /// fractions of the window.
     ResizeLayer { layer_id: String, bounds: [f64; 4] },
+    /// Move a pane into a new, even split with another (`session.move_block`).
+    MovePane {
+        block_id: String,
+        anchor: String,
+        direction: crate::session::Direction,
+        side: crate::session::Side,
+    },
     /// One of this client's own actions, bound to a key.
     Act(Action),
     /// One of this client's own actions, applied to this block instead of the
@@ -1660,7 +1667,30 @@ impl Backend {
         else {
             return Ok(());
         };
-        let direction = if self.block_is_wide(anchor) { "horizontal" } else { "vertical" };
+        let direction = if self.block_is_wide(anchor) {
+            crate::session::Direction::Horizontal
+        } else {
+            crate::session::Direction::Vertical
+        };
+        self.move_pane(block_id, anchor, direction, crate::session::Side::After).await
+    }
+
+    /// Moves a block into a new, even split with `anchor`, on `side` of it.
+    async fn move_pane(
+        &self,
+        block_id: &str,
+        anchor: &str,
+        direction: crate::session::Direction,
+        side: crate::session::Side,
+    ) -> Result<()> {
+        let direction = match direction {
+            crate::session::Direction::Horizontal => "horizontal",
+            crate::session::Direction::Vertical => "vertical",
+        };
+        let side = match side {
+            crate::session::Side::Before => "before",
+            crate::session::Side::After => "after",
+        };
         self.control
             .call(
                 "session.move_block",
@@ -1669,7 +1699,7 @@ impl Backend {
                     "block_id": block_id,
                     "anchor_block_id": anchor,
                     "direction": direction,
-                    "side": "after",
+                    "side": side,
                 }),
             )
             .await
@@ -2435,6 +2465,10 @@ impl Backend {
                 )
                 .await
                 .map(|_| ()),
+
+            Command::MovePane { block_id, anchor, direction, side } => {
+                self.move_pane(&block_id, &anchor, direction, side).await
+            }
 
             Command::Resize { block_id, cols, rows, cell_width_px, cell_height_px } => {
                 // Resize our own grid at once so the view doesn't lag; the

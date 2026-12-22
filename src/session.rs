@@ -30,6 +30,21 @@ impl Rect {
     pub fn scale(&self, width: f32, height: f32) -> (f32, f32, f32, f32) {
         (self.x * width, self.y * height, self.w * width, self.h * height)
     }
+
+    /// The two halves a split makes of this rectangle, the before one first
+    /// and with `ratio` of it.
+    pub fn split(&self, direction: Direction, ratio: f32) -> (Rect, Rect) {
+        match direction {
+            Direction::Horizontal => {
+                let w = self.w * ratio;
+                (Rect { w, ..*self }, Rect { x: self.x + w, w: self.w - w, ..*self })
+            }
+            Direction::Vertical => {
+                let h = self.h * ratio;
+                (Rect { h, ..*self }, Rect { y: self.y + h, h: self.h - h, ..*self })
+            }
+        }
+    }
 }
 
 /// `null` where the reference says "array of objects or null".
@@ -177,6 +192,15 @@ pub enum Direction {
     Horizontal,
     /// One above the other.
     Vertical,
+}
+
+/// Which half of a split a block takes, as `session.move_block` names it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Side {
+    /// The left or top half.
+    Before,
+    /// The right or bottom half.
+    After,
 }
 
 // `layout` is `{rect, block_id}` or `{rect, split}`, so it is read through a
@@ -336,6 +360,33 @@ impl Node {
         }
     }
 
+    fn is_block(&self, block_id: &str) -> bool {
+        matches!(&self.kind, NodeKind::Block(id) if id == block_id)
+    }
+
+    /// Where `block_id` would sit if this node filled `rect` and `gone` had
+    /// left it: the half beside `gone` takes the whole of their split, and
+    /// every other split keeps its ratio.
+    fn rect_without(&self, gone: &str, block_id: &str, rect: Rect) -> Option<Rect> {
+        match &self.kind {
+            NodeKind::Block(id) => (id == block_id).then_some(rect),
+            NodeKind::Split(split) if split.before.is_block(gone) => {
+                split.after.rect_without(gone, block_id, rect)
+            }
+            NodeKind::Split(split) if split.after.is_block(gone) => {
+                split.before.rect_without(gone, block_id, rect)
+            }
+            NodeKind::Split(split) => {
+                let (before, after) = rect.split(split.direction, split.ratio);
+                split
+                    .before
+                    .rect_without(gone, block_id, before)
+                    .or_else(|| split.after.rect_without(gone, block_id, after))
+            }
+            NodeKind::Empty => None,
+        }
+    }
+
     fn borders(&self, front: usize, out: &mut Vec<Border>) {
         if let NodeKind::Split(split) = &self.kind {
             out.extend(Border::of(self, split, front));
@@ -400,6 +451,64 @@ impl Window {
             return Some((border, ratio));
         }
         None
+    }
+
+    /// Whether a tiled pane can be moved by dragging it: it is in the layout,
+    /// not zoomed, and not the last one there. The last one stays for the
+    /// reason Float Pane leaves it: a layout with nothing in it has nothing a
+    /// pane could be put back beside.
+    pub fn can_drag(&self, block_id: &str) -> bool {
+        self.tiled_zoomed_block_id.is_none()
+            && self.layers.iter().any(|layer| {
+                layer.kind == LayerKind::Tiled
+                    && layer
+                        .layout
+                        .as_ref()
+                        .map(Node::leaves)
+                        .is_some_and(|leaves| leaves.len() > 1 && leaves.iter().any(|(id, _)| *id == block_id))
+            })
+    }
+
+    /// Whether `block_id` already has that half of a split with `anchor`, so
+    /// that moving it there would only reset the split's ratio.
+    pub fn sits_beside(&self, block_id: &str, anchor: &str, direction: Direction, side: Side) -> bool {
+        self.layers.iter().filter_map(|layer| layer.layout.as_ref()).any(|layout| {
+            let mut above = Vec::new();
+            layout.splits_above(block_id, &mut above)
+                && above.last().is_some_and(|(_, split)| {
+                    let (own, other) = match side {
+                        Side::Before => (&split.before, &split.after),
+                        Side::After => (&split.after, &split.before),
+                    };
+                    split.direction == direction && own.is_block(block_id) && other.is_block(anchor)
+                })
+        })
+    }
+
+    /// Where `session.move_block` would put `block_id`: half of `anchor`, as
+    /// `anchor` will be once the block has left its own place. The server
+    /// does the real arithmetic; this is only for showing it beforehand.
+    pub fn rect_after_move(
+        &self,
+        block_id: &str,
+        anchor: &str,
+        direction: Direction,
+        side: Side,
+    ) -> Option<Rect> {
+        if block_id == anchor {
+            return None;
+        }
+        let room = self
+            .layers
+            .iter()
+            .filter(|layer| !layer.is_minimized())
+            .filter_map(|layer| layer.layout.as_ref())
+            .find_map(|layout| layout.rect_without(block_id, anchor, layout.rect))?;
+        let (before, after) = room.split(direction, 0.5);
+        Some(match side {
+            Side::Before => before,
+            Side::After => after,
+        })
     }
 
     /// The panes to draw, back to front.
@@ -630,6 +739,56 @@ mod tests {
         assert_eq!(floats.len(), 1);
         assert_eq!(floats[0].layer_id, "layer:float");
         assert_eq!(floats[0].panes, 3..4);
+    }
+
+    #[test]
+    fn a_moved_pane_gets_half_of_its_anchor_as_it_will_be() {
+        let window = nested();
+        let rect = |x, y, w, h| Some(Rect { x, y, w, h });
+        // `c` leaves, so `b` has the whole right half to share.
+        assert_eq!(
+            window.rect_after_move("c", "b", Direction::Horizontal, Side::Before),
+            rect(0.5, 0.0, 0.25, 1.0)
+        );
+        // `a` leaves, so the right half fills the window and `b` its top quarter.
+        assert_eq!(
+            window.rect_after_move("a", "b", Direction::Vertical, Side::After),
+            rect(0.0, 0.125, 1.0, 0.125)
+        );
+        // `b` leaving doesn't change `a`.
+        assert_eq!(
+            window.rect_after_move("b", "a", Direction::Vertical, Side::Before),
+            rect(0.0, 0.0, 0.5, 0.5)
+        );
+        // Into a floating layer, whose rectangle is its own.
+        let Some(into) = window.rect_after_move("a", "d", Direction::Horizontal, Side::After) else { panic!() };
+        assert!((into.x - 0.4).abs() < 1e-6 && (into.w - 0.2).abs() < 1e-6, "{into:?}");
+        assert_eq!(window.rect_after_move("a", "a", Direction::Horizontal, Side::After), None);
+    }
+
+    #[test]
+    fn a_pane_is_beside_only_its_own_sibling_on_its_own_side() {
+        let window = nested();
+        assert!(window.sits_beside("b", "c", Direction::Vertical, Side::Before));
+        assert!(window.sits_beside("c", "b", Direction::Vertical, Side::After));
+        assert!(!window.sits_beside("b", "c", Direction::Vertical, Side::After));
+        assert!(!window.sits_beside("b", "c", Direction::Horizontal, Side::Before));
+        // `a` is beside the split of `b` and `c`, and not beside `b` itself.
+        assert!(!window.sits_beside("a", "b", Direction::Horizontal, Side::Before));
+    }
+
+    #[test]
+    fn only_a_tiled_pane_with_company_can_be_dragged() {
+        let mut window = nested();
+        assert!(window.can_drag("a") && window.can_drag("c"));
+        assert!(!window.can_drag("d"), "a floating pane's header moves its layer");
+        window.tiled_zoomed_block_id = Some("a".to_owned());
+        assert!(!window.can_drag("a"));
+        window.tiled_zoomed_block_id = None;
+        let layout = window.layers[0].layout.as_mut().unwrap();
+        let NodeKind::Split(split) = &layout.kind else { panic!() };
+        *layout = split.before.clone();
+        assert!(!window.can_drag("a"), "the last pane of the layout stays");
     }
 
     #[test]

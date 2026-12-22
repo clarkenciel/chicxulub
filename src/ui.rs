@@ -295,6 +295,8 @@ pub struct App {
     link_under: Option<(String, String)>,
     /// `--open link:…`: draw the focused pane's first link hovered.
     staged_link_hover: bool,
+    /// A pane is being dragged to a new place, so Escape calls that off.
+    dragging_pane: bool,
     /// The window's size, in pixels. The pane area is what the sidebar and the
     /// control strip leave of it.
     window: Size,
@@ -457,6 +459,15 @@ pub enum Message {
     },
     /// A floating layer was let go of, at these bounds.
     ResizeLayer { layer_id: String, bounds: [f64; 4] },
+    /// A pane is being dragged by its header, or no longer is.
+    DraggingPane(bool),
+    /// A dragged pane was dropped on `side` of `anchor`.
+    MovePane {
+        block_id: String,
+        anchor: String,
+        direction: crate::session::Direction,
+        side: crate::session::Side,
+    },
     /// A minimized layer's shelf entry was clicked: bring it back, raised and
     /// focused.
     RestoreLayer(String),
@@ -665,6 +676,7 @@ impl App {
             wheel_carry: HashMap::new(),
             link_under: None,
             staged_link_hover: false,
+            dragging_pane: false,
             keys: Dispatcher::default(),
             prompt: None,
             panel: None,
@@ -1053,6 +1065,15 @@ impl App {
                     }
                     self.taken.retain(|held| *held != key);
                 }
+                // Escape calls off a pane's drag. The pane area does that part
+                // itself, on the same key; here it is only kept from the
+                // program. Once per drag, so that a drag whose end was never
+                // reported can't hold on to the key.
+                if self.dragging_pane && matches!(key, Key::Named(Named::Escape)) {
+                    self.dragging_pane = false;
+                    self.taken.push(key);
+                    return Task::none();
+                }
                 // A menu takes the keyboard while it is open, and every key
                 // is its: none reaches the keymap or the terminal.
                 if self.menu.is_some() && self.prompt.is_none() && self.panel.is_none() {
@@ -1187,6 +1208,10 @@ impl App {
             }
             Message::ResizeLayer { layer_id, bounds } => {
                 self.send(Command::ResizeLayer { layer_id, bounds });
+            }
+            Message::DraggingPane(dragging) => self.dragging_pane = dragging,
+            Message::MovePane { block_id, anchor, direction, side } => {
+                self.send(Command::MovePane { block_id, anchor, direction, side });
             }
             Message::RestoreLayer(layer_id) => self.send(Command::RestoreLayer(layer_id)),
             Message::RestoreAllLayers => self.send(Command::RestoreAll),

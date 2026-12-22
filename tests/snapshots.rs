@@ -5040,7 +5040,7 @@ mod dragging {
         );
         assert_eq!(shapes[0], Interaction::Move);
         assert_ne!(shapes[1], Interaction::Move, "a control is a button");
-        assert_ne!(shapes[2], Interaction::Move, "a tiled pane's header moves nothing");
+        assert_eq!(shapes[2], Interaction::Grab, "a tiled pane is picked up, not slid");
     }
 
     #[test]
@@ -5105,6 +5105,211 @@ mod dragging {
             messages.iter().all(|message| !matches!(message, Message::ResizeLayer { .. })),
             "and nothing is asked yet"
         );
+    }
+}
+
+/// Moving a tiled pane by its header.
+mod moving_panes {
+    use super::*;
+    use chicxulub::backend::Command;
+    use chicxulub::session::{Direction, Side};
+    use iced::keyboard::Modifiers;
+    use iced::keyboard::key::{Code, Named};
+    use iced::mouse::Interaction;
+    use snapshot::{Pointer, Wired};
+
+    const T: theme::Theme = theme::Theme::dark();
+
+    /// Left, and right split top over bottom.
+    fn view() -> SessionView {
+        serde_json::from_str(
+            r#"{"revision":3,"session_id":"session:move","label":"move","active_window_id":"window:w",
+             "windows":[{"window_id":"window:w","label":"one","focused_block_id":"block:left",
+               "layers":[
+                {"layer_id":"layer:tiled","kind":"tiled","bounds":[0,0,1,1],
+                 "layout":{"rect":[0,0,1,1],"split":{"split_id":"split:1","direction":"horizontal","ratio":0.5,
+                   "before":{"rect":[0,0,0.5,1],"block_id":"block:left"},
+                   "after":{"rect":[0.5,0,0.5,1],"split":{"split_id":"split:2","direction":"vertical","ratio":0.5,
+                     "before":{"rect":[0.5,0,0.5,0.5],"block_id":"block:top"},
+                     "after":{"rect":[0.5,0.5,0.5,0.5],"block_id":"block:bottom"}}}}},
+                 "blocks":[{"block_id":"block:left"},{"block_id":"block:top"},{"block_id":"block:bottom"}]}]}]}"#,
+        )
+        .expect("a view to move panes in")
+    }
+
+    fn wired() -> Wired {
+        let view = view();
+        let mut scene = Scene::new()
+            .sessions(&[("session:move", "move")], "session:move")
+            .resized(WINDOW)
+            .view(view.clone());
+        for id in ["block:left", "block:top", "block:bottom"] {
+            let text = format!("{id}$ cargo test\r\nrunning 42 tests\r\n").repeat(12);
+            scene = scene.block(id, Grid::filling(bounds_of(&view, id)).background(DARK).feed(text));
+        }
+        let mut wired = Wired::new(scene);
+        wired.scene.send(backend::Event::Status(backend::Status::Online));
+        let _ = wired.drain();
+        wired
+    }
+
+    fn pane(id: &str) -> Rectangle {
+        snapshot::pane_bounds(&pane_of(&view(), id), WINDOW)
+    }
+
+    /// A point on a pane's header, clear of its controls.
+    fn header(id: &str) -> Point {
+        let at = pane(id);
+        Point::new(at.x + 40.0, at.y + 2.0 + theme::metrics::PANE_HEADER_HEIGHT / 2.0)
+    }
+
+    /// A point `x`, `y` of the way across and down a pane.
+    fn within(id: &str, x: f32, y: f32) -> Point {
+        let at = pane(id);
+        Point::new(at.x + at.width * x, at.y + at.height * y)
+    }
+
+    fn drive(wired: &mut Wired, act: impl FnOnce(&mut Pointer<'_>)) -> Vec<Command> {
+        let messages = {
+            let mut pointer = Pointer::new(&wired.scene);
+            act(&mut pointer);
+            pointer.take()
+        };
+        for message in messages {
+            wired.scene.send_message(message);
+        }
+        wired.drain()
+    }
+
+    fn moves(sent: &[Command]) -> Vec<&Command> {
+        sent.iter().filter(|command| matches!(command, Command::MovePane { .. })).collect()
+    }
+
+    #[test]
+    fn a_pane_dropped_on_another_splits_it_once_on_release() {
+        let mut wired = wired();
+        let sent = drive(&mut wired, |pointer| {
+            assert_eq!(pointer.move_to(header("block:left")), Interaction::Grab);
+            pointer.press();
+            assert_eq!(pointer.move_to(within("block:top", 0.5, 0.5)), Interaction::Grabbing);
+            pointer.move_to(within("block:bottom", 0.5, 0.9));
+            assert!(!pointer.messages.iter().any(|m| matches!(m, Message::MovePane { .. })), "asked mid-drag");
+            pointer.release();
+        });
+        assert_eq!(
+            moves(&sent),
+            [&Command::MovePane {
+                block_id: "block:left".into(),
+                anchor: "block:bottom".into(),
+                direction: Direction::Vertical,
+                side: Side::After,
+            }]
+        );
+    }
+
+    #[test]
+    fn a_click_on_a_header_still_only_focuses_it() {
+        let mut wired = wired();
+        let sent = drive(&mut wired, |pointer| {
+            let at = header("block:top");
+            pointer.move_to(at);
+            pointer.press();
+            // A hand is never quite still.
+            pointer.move_to(Point::new(at.x + 2.0, at.y + 1.0));
+            pointer.release();
+        });
+        assert_eq!(sent, [Command::FocusBlock("block:top".into())]);
+    }
+
+    #[test]
+    fn a_drop_that_changes_nothing_asks_for_nothing() {
+        for to in [
+            // Itself, the side of its sibling it is already on, and nowhere.
+            within("block:top", 0.5, 0.8),
+            within("block:bottom", 0.5, 0.1),
+            Point::new(300.0, -20.0),
+        ] {
+            let mut wired = wired();
+            let sent = drive(&mut wired, |pointer| {
+                pointer.move_to(header("block:top"));
+                pointer.press();
+                pointer.move_to(to);
+                pointer.release();
+            });
+            assert!(moves(&sent).is_empty(), "{to:?}: {sent:?}");
+        }
+    }
+
+    #[test]
+    fn escape_calls_the_drag_off_and_never_reaches_the_program() {
+        let mut wired = wired();
+        let sent = drive(&mut wired, |pointer| {
+            pointer.move_to(header("block:left"));
+            pointer.press();
+            pointer.move_to(within("block:bottom", 0.5, 0.9));
+            pointer.escape();
+            pointer.move_to(within("block:bottom", 0.5, 0.8));
+            pointer.release();
+        });
+        assert!(moves(&sent).is_empty(), "{sent:?}");
+
+        // The app hears the same key apart from the widgets, mid-drag.
+        wired.scene.send_message(Message::DraggingPane(true));
+        let escape = |wired: &mut Wired| {
+            wired.press_named(Code::Escape, Named::Escape, Modifiers::empty());
+            wired.drain()
+        };
+        assert!(escape(&mut wired).is_empty(), "this one ended the drag");
+        assert!(!escape(&mut wired).is_empty(), "the next is the program's");
+    }
+
+    #[test]
+    fn the_outline_is_where_the_pane_then_goes_and_covers_nothing() {
+        let wired = wired();
+        let still = wired.scene.render("move-pane-still");
+        let drag = |name: &str, to: Point| {
+            wired
+                .scene
+                .act(name, |ui| {
+                    use iced::mouse::{Button, Event};
+                    ui.point_at(header("block:left"));
+                    let _ = ui.simulate([iced::Event::Mouse(Event::ButtonPressed(Button::Left))]);
+                    ui.point_at(to);
+                    let _ = ui.simulate([iced::Event::Mouse(Event::CursorMoved { position: to })]);
+                })
+                .0
+        };
+        let during = drag("move-pane-outline", within("block:bottom", 0.9, 0.5));
+
+        // With `left` gone the right half fills the window, so the right of
+        // `bottom` is the bottom-right quarter of it.
+        let area = snapshot::canvas_bounds(WINDOW);
+        let half = theme::metrics::PANE_GAP / 2.0;
+        let left = area.x + area.width / 2.0 + half;
+        let top = area.y + area.height / 2.0 + half;
+        let (right, bottom) = (area.x + area.width, area.y + area.height);
+        let line = |x, y, width, height| Rectangle { x, y, width, height };
+        for (edge, what) in [
+            (line(left, top + 20.0, 2.0, 60.0), "left"),
+            (line(right - 2.0, top + 20.0, 2.0, 60.0), "right"),
+            (line(left + 20.0, top, 60.0, 2.0), "top"),
+            (line(left + 20.0, bottom - 2.0, 60.0, 2.0), "bottom"),
+        ] {
+            snapshot::assert_filled(&during, edge, T.fg, what);
+        }
+        // The drag's hard shadow falls outside it.
+        snapshot::assert_filled(
+            &during,
+            line(left + 20.0, bottom + 1.0, 60.0, 2.0),
+            T.pop_shadow_lg.color,
+            "the shadow",
+        );
+        // Inside, every pixel is as it was.
+        let inside = line(left + 10.0, top + 10.0, right - left - 20.0, bottom - top - 20.0);
+        assert_eq!(during.colors(inside), still.colors(inside));
+
+        // One more, across panes, to look at.
+        let _ = drag("move-pane-outline-across", within("block:top", 0.5, 0.1));
     }
 }
 

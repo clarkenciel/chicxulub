@@ -992,9 +992,28 @@ impl<'a> Pointer<'a> {
         self.send(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left))
     }
 
+    /// Presses Escape, as the widgets see it.
+    pub fn escape(&mut self) {
+        use iced::keyboard::{self, key};
+        let key = keyboard::Key::Named(key::Named::Escape);
+        self.send_event(iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            modified_key: key.clone(),
+            key,
+            physical_key: key::Physical::Code(key::Code::Escape),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::empty(),
+            text: None,
+            repeat: false,
+        }));
+    }
+
     fn send(&mut self, event: iced::mouse::Event) -> iced::mouse::Interaction {
+        self.send_event(iced::Event::Mouse(event))
+    }
+
+    fn send_event(&mut self, event: iced::Event) -> iced::mouse::Interaction {
         let (state, _) = self.ui.update(
-            &[iced::Event::Mouse(event)],
+            &[event],
             self.cursor,
             &mut self.renderer,
             &mut iced::advanced::clipboard::Null,

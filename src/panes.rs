@@ -7,7 +7,7 @@
 //! widget is the grid, which clips; see `src/grid.rs`.
 //!
 //! The gap between panes is the window ground showing through, and nothing is
-//! ever drawn in it.
+//! drawn in it but the outline of where a dragged pane would land.
 
 use crate::actions::{Action, Direction};
 use crate::blockinfo::{BlockInfo, State, StatusRecord};
@@ -140,7 +140,8 @@ pub fn grid_area(rect: Rectangle, zoomed: bool) -> Size {
 
 
 // ---------------------------------------------------------------------------
-// Dragging: the gap between panes, and a floating layer's header
+// Dragging: the gap between panes, a floating layer's header, and a tiled
+// pane's
 // ---------------------------------------------------------------------------
 
 /// The least a pane may be dragged down to, so that a drag can never shrink
@@ -204,13 +205,13 @@ pub fn ratio_at(border: &session::Border, area: Size, pointer: Point, grab: f32)
     ((at - grab - start) / length).clamp(least, 1.0 - least)
 }
 
-/// The part of a floating pane's header a press moves the layer by: all of
-/// it but the controls on the right, which are buttons.
-pub fn header_handle(pane: Rectangle) -> Rectangle {
+/// The part of a pane's header a press drags it by: all of it but the
+/// controls on the right, `controls` wide, which are buttons.
+pub fn header_handle(pane: Rectangle, controls: f32) -> Rectangle {
     Rectangle {
         x: pane.x + FRAME,
         y: pane.y + FRAME,
-        width: (pane.width - 2.0 * FRAME - space::S1 - FLOATING_CONTROLS_WIDTH).max(0.0),
+        width: (pane.width - 2.0 * FRAME - space::S1 - controls).max(0.0),
         height: metrics::PANE_HEADER_HEIGHT,
     }
 }
@@ -257,7 +258,7 @@ pub fn grip_at<'a>(
     for float in floats.iter().rev() {
         let handle = panes[float.panes.clone()]
             .iter()
-            .any(|pane| header_handle(*pane).contains(point));
+            .any(|pane| header_handle(*pane, FLOATING_CONTROLS_WIDTH).contains(point));
         if handle && !covered(float.panes.end) {
             return Some(Grip::Header(float));
         }
@@ -269,6 +270,110 @@ pub fn grip_at<'a>(
             gap_rect(border, area, scale).is_some_and(|gap| gap.contains(point)) && !covered(border.front)
         })
         .map(Grip::Gap)
+}
+
+/// How far the pointer goes with a tiled pane's header held before it is a
+/// drag and not a click on the header.
+const DRAG_THRESHOLD: f32 = 6.0;
+
+/// The tiled pane whose header lies under `point`, if it can be dragged.
+/// `rects` is where each of `panes` is laid out, in the area's coordinates.
+pub fn handle_at<'a>(
+    window: &session::Window,
+    panes: &'a [Pane],
+    rects: &[Rectangle],
+    point: Point,
+) -> Option<&'a str> {
+    let index = rects.iter().rposition(|rect| rect.contains(point))?;
+    let pane = panes.get(index)?;
+    (header_handle(rects[index], CONTROLS_WIDTH).contains(point) && window.can_drag(&pane.block_id))
+        .then_some(pane.block_id.as_str())
+}
+
+/// Where a dragged pane would land.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Landing {
+    /// Its rectangle there, in fractions of the window.
+    pub rect: session::Rect,
+    /// The pane it would split, how, and which half it would take. `None`
+    /// where it already is.
+    pub beside: Option<(String, session::Direction, session::Side)>,
+}
+
+/// Where `block_id` lands if it is dropped at `point`: the half of the pane
+/// under the pointer on the side of the edge the pointer is nearest to, as a
+/// share of that pane's size. Over a gap, the pane nearest the pointer counts.
+/// `None` outside the area, or when the pane can't be dragged any more.
+pub fn landing_at(
+    window: &session::Window,
+    panes: &[Pane],
+    rects: &[Rectangle],
+    block_id: &str,
+    point: Point,
+    area: Size,
+) -> Option<Landing> {
+    if !Rectangle::with_size(area).contains(point) || !window.can_drag(block_id) {
+        return None;
+    }
+    let stay = || {
+        let pane = panes.iter().find(|pane| pane.block_id == block_id)?;
+        Some(Landing { rect: pane.rect, beside: None })
+    };
+    // Front to back, so of two panes under the pointer the front one counts.
+    let (pane, at) = panes
+        .iter()
+        .zip(rects)
+        .rev()
+        .min_by(|(_, a), (_, b)| a.distance(point).total_cmp(&b.distance(point)))?;
+    if pane.block_id == block_id {
+        return stay();
+    }
+    let across = (point.x - at.center_x()) / at.width.max(1.0);
+    let down = (point.y - at.center_y()) / at.height.max(1.0);
+    let (direction, offset) = if across.abs() >= down.abs() {
+        (session::Direction::Horizontal, across)
+    } else {
+        (session::Direction::Vertical, down)
+    };
+    let side = if offset < 0.0 { session::Side::Before } else { session::Side::After };
+    if window.sits_beside(block_id, &pane.block_id, direction, side) {
+        return stay();
+    }
+    Some(Landing {
+        rect: window.rect_after_move(block_id, &pane.block_id, direction, side)?,
+        beside: Some((pane.block_id.clone(), direction, side)),
+    })
+}
+
+/// The outline of where a dragged pane would land: the `fg` ring a pane has
+/// and the hard shadow that marks a drag, with nothing inside, since terminal
+/// text is never covered or tinted.
+fn draw_landing(renderer: &mut Renderer, at: Rectangle, viewport: Rectangle) {
+    let tokens = tokens();
+    let shadow = tokens.pop_shadow_lg;
+    let [dx, dy] = shadow.offset;
+    let quad = |bounds, border| renderer::Quad { bounds, border, ..renderer::Quad::default() };
+    let radius = metrics::RADIUS_PANE.into();
+    // A shadow is drawn whole and would show through the empty middle, so
+    // only the two strips of it past the outline are.
+    let strips = [
+        Rectangle { x: at.x + at.width, y: at.y, width: dx, height: at.height + dy },
+        Rectangle { x: at.x, y: at.y + at.height, width: at.width, height: dy },
+    ];
+    for strip in strips.iter().filter_map(|strip| strip.intersection(&viewport)) {
+        renderer.with_layer(strip, |renderer| {
+            renderer.fill_quad(
+                quad(at + Vector::new(dx, dy), Border { radius, ..Border::default() }),
+                rgb(shadow.color),
+            );
+        });
+    }
+    renderer.with_layer(viewport, |renderer| {
+        renderer.fill_quad(
+            quad(at, Border { color: rgb(tokens.fg), width: 2.0, radius }),
+            Color::TRANSPARENT,
+        );
+    });
 }
 
 /// How a grip looks under the pointer.
@@ -287,9 +392,11 @@ fn grip_cursor(grip: &Grip<'_>) -> mouse::Interaction {
 // ---------------------------------------------------------------------------
 
 /// Puts each child at its pane's rectangle, and takes hold of what no child
-/// owns: the gaps between panes, and a floating layer's header.
+/// owns: the gaps between panes, and the headers.
 struct SplitLayout<'a> {
-    rects: Vec<session::Rect>,
+    window: Option<&'a session::Window>,
+    /// One for each child.
+    panes: Vec<Pane>,
     children: Vec<Element<'a, Message>>,
     scale: f32,
     borders: Vec<session::Border>,
@@ -311,6 +418,19 @@ enum Drag {
     /// A floating layer, by its header. `by` is how far it has been dragged,
     /// in pixels, already kept inside the window.
     Header { layer_id: String, bounds: session::Rect, from: Point, by: Vector },
+    /// A tiled pane, by its header, with the pointer now at `at`.
+    Pane { block_id: String, from: Point, at: Point, phase: Phase },
+}
+
+/// How far along the drag of a tiled pane is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Held, and so far only a click.
+    Pressed,
+    /// Being moved, with the outline showing.
+    Moving,
+    /// Called off with Escape, and waiting for the button to come up.
+    CalledOff,
 }
 
 /// A layer let go of, still where the pointer left it until the server's view
@@ -375,6 +495,65 @@ impl<'a> SplitLayout<'a> {
         grip_at(&self.borders, &self.floats, &Self::laid_out(layout), point, area.size(), self.scale)
     }
 
+    /// The tiled pane whose header the pointer is on.
+    fn handle(&self, layout: Layout<'_>, cursor: Cursor) -> Option<&str> {
+        let point = cursor.position_in(layout.bounds())?;
+        handle_at(self.window?, &self.panes, &Self::laid_out(layout), point)
+    }
+
+    /// Where the pane being dragged would land.
+    fn landing(&self, state: &Hold, layout: Layout<'_>) -> Option<Landing> {
+        let Some(Drag::Pane { block_id, at, phase: Phase::Moving, .. }) = &state.drag else { return None };
+        landing_at(self.window?, &self.panes, &Self::laid_out(layout), block_id, *at, layout.bounds().size())
+    }
+
+    /// An event for a tiled pane held by its header. Whether it is spent.
+    fn drag_pane(
+        &self,
+        state: &mut Hold,
+        event: &Event,
+        layout: Layout<'_>,
+        shell: &mut Shell<'_, Message>,
+    ) -> bool {
+        let landing = self.landing(state, layout);
+        let Some(Drag::Pane { block_id, from, at, phase }) = &mut state.drag else { return false };
+        match event {
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                let origin = layout.bounds().position();
+                *at = Point::new(position.x - origin.x, position.y - origin.y);
+                if *phase == Phase::Pressed && from.distance(*at) >= DRAG_THRESHOLD {
+                    *phase = Phase::Moving;
+                    shell.publish(Message::DraggingPane(true));
+                }
+                if *phase == Phase::Moving {
+                    shell.request_redraw();
+                }
+                *phase != Phase::Pressed
+            }
+            Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                ..
+            }) if *phase == Phase::Moving => {
+                *phase = Phase::CalledOff;
+                shell.request_redraw();
+                true
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                let clicked = *phase == Phase::Pressed;
+                if !clicked {
+                    shell.publish(Message::DraggingPane(false));
+                }
+                if let Some((anchor, direction, side)) = landing.and_then(|landing| landing.beside) {
+                    shell.publish(Message::MovePane { block_id: block_id.clone(), anchor, direction, side });
+                }
+                state.drag = None;
+                shell.request_redraw();
+                !clicked
+            }
+            _ => false,
+        }
+    }
+
     /// A pointer event that is a drag's to take. Whether the event is spent.
     fn drag(
         &self,
@@ -384,6 +563,9 @@ impl<'a> SplitLayout<'a> {
         cursor: Cursor,
         shell: &mut Shell<'_, Message>,
     ) -> bool {
+        if matches!(state.drag, Some(Drag::Pane { .. })) {
+            return self.drag_pane(state, event, layout, shell);
+        }
         let area = layout.bounds();
         let size = area.size();
         match event {
@@ -414,7 +596,18 @@ impl<'a> SplitLayout<'a> {
                         });
                         false
                     }
-                    None => false,
+                    // As above: this may yet be only a click.
+                    None => {
+                        if let Some(block_id) = self.handle(layout, cursor) {
+                            state.drag = Some(Drag::Pane {
+                                block_id: block_id.to_owned(),
+                                from: point,
+                                at: point,
+                                phase: Phase::Pressed,
+                            });
+                        }
+                        false
+                    }
                 }
             }
             Event::Mouse(mouse::Event::CursorMoved { position }) if state.drag.is_some() => {
@@ -503,7 +696,7 @@ impl<'a> SplitLayout<'a> {
                     shell.publish(Message::ResizeLayer { layer_id: layer_id.clone(), bounds });
                 }
             }
-            None => {}
+            Some(Drag::Pane { .. }) | None => {}
         }
     }
 }
@@ -535,7 +728,7 @@ impl<'a> Widget<Message, Theme, Renderer> for SplitLayout<'a> {
         // server, is drawn where the pointer left it.
         let state = tree.state.downcast_mut::<Hold>();
         state.settle(&self.floats);
-        let mut shift = vec![Vector::ZERO; self.rects.len()];
+        let mut shift = vec![Vector::ZERO; self.panes.len()];
         for float in &self.floats {
             let by = state.shift_of(&float.layer_id);
             for pane in float.panes.clone() {
@@ -548,10 +741,10 @@ impl<'a> Widget<Message, Theme, Renderer> for SplitLayout<'a> {
             .children
             .iter_mut()
             .zip(&mut tree.children)
-            .zip(&self.rects)
+            .zip(&self.panes)
             .zip(shift)
-            .map(|(((child, tree), rect), shift)| {
-                let at = pane_rect(*rect, area, self.scale);
+            .map(|(((child, tree), pane), shift)| {
+                let at = pane_rect(pane.rect, area, self.scale);
                 let limits = layout::Limits::new(at.size(), at.size());
                 child
                     .as_widget_mut()
@@ -639,7 +832,8 @@ impl<'a> Widget<Message, Theme, Renderer> for SplitLayout<'a> {
             }
             Some(Drag::Gap { .. }) => return mouse::Interaction::ResizingVertically,
             Some(Drag::Header { .. }) => return mouse::Interaction::Move,
-            None => {}
+            Some(Drag::Pane { phase: Phase::Moving, .. }) => return mouse::Interaction::Grabbing,
+            Some(Drag::Pane { .. }) | None => {}
         }
         let origin = cursor;
         for ((child, tree), layout) in self
@@ -658,7 +852,11 @@ impl<'a> Widget<Message, Theme, Renderer> for SplitLayout<'a> {
                 cursor = cursor.levitate();
             }
         }
-        self.grip(layout, origin).map_or(mouse::Interaction::None, |grip| grip_cursor(&grip))
+        match self.grip(layout, origin) {
+            Some(grip) => grip_cursor(&grip),
+            None if self.handle(layout, origin).is_some() => mouse::Interaction::Grab,
+            None => mouse::Interaction::None,
+        }
     }
 
     fn draw(
@@ -671,6 +869,7 @@ impl<'a> Widget<Message, Theme, Renderer> for SplitLayout<'a> {
         cursor: Cursor,
         viewport: &Rectangle,
     ) {
+        let window = *viewport;
         let Some(viewport) = layout.bounds().intersection(viewport) else { return };
         // Which pane the pointer is really over: the front-most one holding
         // it. The panes behind it draw without a cursor, so none of them
@@ -700,6 +899,14 @@ impl<'a> Widget<Message, Theme, Renderer> for SplitLayout<'a> {
             renderer.with_layer(viewport, |renderer| {
                 child.as_widget().draw(tree, renderer, theme, style, layout, cursor, &viewport);
             });
+        }
+
+        if let Some(landing) = self.landing(tree.state.downcast_ref::<Hold>(), layout) {
+            let area = layout.bounds();
+            let at = pane_rect(landing.rect, area.size(), self.scale) + (area.position() - Point::ORIGIN);
+            // The window's own viewport: at the area's edge the shadow falls
+            // in the padding around it.
+            draw_landing(renderer, at, window);
         }
     }
 
@@ -830,7 +1037,6 @@ impl<'a> Panes<'a> {
                 .into();
         }
 
-        let rects = panes.iter().map(|pane| pane.rect).collect();
         let children = panes
             .iter()
             .map(|pane| {
@@ -842,7 +1048,7 @@ impl<'a> Panes<'a> {
             })
             .collect();
         let (borders, floats) = window.map(|window| window.arrangement()).unwrap_or_default();
-        SplitLayout { rects, children, scale: self.scale, borders, floats }.into()
+        SplitLayout { window, panes, children, scale: self.scale, borders, floats }.into()
     }
 
     /// One pane: its frame, header and grid.
@@ -1208,7 +1414,8 @@ fn controls_row<'a>(block_id: &str, visible: bool, minimize: bool) -> Element<'a
     controls.into()
 }
 
-/// The width the four controls take, hidden or not.
+/// The width the four controls take, hidden or not. A tiled pane's header is a
+/// drag handle up to here.
 pub const CONTROLS_WIDTH: f32 = 4.0 * CONTROL + 3.0 * CONTROL_GAP;
 /// A floating pane's five, with Minimize. Its header is a drag handle up to
 /// here, even on the one pane that can't be minimized and so shows four.
@@ -1399,6 +1606,36 @@ mod tests {
         assert!(at(float.x + float.width - 20.0, header_y).is_none());
         assert!(at(float.x + 40.0, float.y + 60.0).is_none());
         assert!(at(20.0, 16.0).is_none());
+    }
+
+    #[test]
+    fn a_pane_lands_on_the_side_of_the_edge_nearest_the_pointer() {
+        use session::{Direction, Side};
+        let window = nested();
+        let panes = window.panes();
+        let rects: Vec<Rectangle> = panes.iter().map(|p| pane_rect(p.rect, AREA, 1.0)).collect();
+        let at = |block: &str, x, y| landing_at(&window, &panes, &rects, block, Point::new(x, y), AREA);
+        let beside = |block: &str, x, y| at(block, x, y).expect("somewhere to land").beside;
+
+        // `b` over each edge of `a`, clear of the floating layer.
+        assert_eq!(beside("b", 10.0, 300.0), Some(("a".into(), Direction::Horizontal, Side::Before)));
+        assert_eq!(beside("b", 250.0, 10.0), Some(("a".into(), Direction::Vertical, Side::Before)));
+        assert_eq!(beside("b", 250.0, 590.0), Some(("a".into(), Direction::Vertical, Side::After)));
+        assert_eq!(beside("b", 490.0, 400.0), Some(("a".into(), Direction::Horizontal, Side::After)));
+        // The floating pane is in front, so over it, it is the one to split.
+        assert_eq!(beside("b", 210.0, 270.0), Some(("d".into(), Direction::Horizontal, Side::Before)));
+        // Over a gap, the nearer pane counts: there is no dead strip.
+        assert_eq!(beside("b", 497.0, 500.0).map(|to| to.0), Some("a".to_owned()));
+
+        // Over itself, or on the side of its sibling it already has, it stays.
+        let own = panes[1].rect;
+        assert_eq!(at("b", 800.0, 50.0), Some(Landing { rect: own, beside: None }));
+        assert_eq!(at("b", 750.0, 170.0), Some(Landing { rect: own, beside: None }));
+        // Outside the panes there is nowhere.
+        assert_eq!(at("b", -5.0, 50.0), None);
+        assert_eq!(at("b", 50.0, 700.0), None);
+        // A floating pane isn't moved this way.
+        assert_eq!(at("d", 10.0, 300.0), None);
     }
 
     #[test]
