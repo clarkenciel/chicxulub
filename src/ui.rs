@@ -21,6 +21,7 @@ use iced::keyboard::{Key, Modifiers};
 use iced::mouse::ScrollDelta;
 use iced::widget::{column, row};
 use crate::sidebar::{self, Side};
+use crate::shelf;
 use crate::tabs;
 use std::collections::HashSet;
 use serde_json::Value;
@@ -456,6 +457,11 @@ pub enum Message {
     },
     /// A floating layer was let go of, at these bounds.
     ResizeLayer { layer_id: String, bounds: [f64; 4] },
+    /// A minimized layer's shelf entry was clicked: bring it back, raised and
+    /// focused.
+    RestoreLayer(String),
+    /// Restore all panes, from a shelf entry's menu.
+    RestoreAllLayers,
     /// One of a pane's own controls: an action on that pane, whether or not
     /// it has focus.
     PaneAction { block_id: String, action: Action },
@@ -1182,6 +1188,8 @@ impl App {
             Message::ResizeLayer { layer_id, bounds } => {
                 self.send(Command::ResizeLayer { layer_id, bounds });
             }
+            Message::RestoreLayer(layer_id) => self.send(Command::RestoreLayer(layer_id)),
+            Message::RestoreAllLayers => self.send(Command::RestoreAll),
             Message::OwnBlock(block_id) => self.send(Command::Own(block_id)),
             Message::Wheel { block_id, delta, cell, shift } => {
                 self.wheel(&block_id, delta, cell, shift);
@@ -2921,6 +2929,15 @@ impl App {
                 match window.layer_of(id) {
                     Some(layer) if layer.kind == LayerKind::Floating => {
                         layout.push(item("Dock pane", "pane.dock", on(Action::DockPane)));
+                        // Not on the last pane showing, which the server
+                        // would refuse to hide.
+                        if window.can_minimize(&layer.layer_id) {
+                            layout.push(item(
+                                "Minimize pane",
+                                "pane.minimize_floating",
+                                on(Action::MinimizeFloating),
+                            ));
+                        }
                     }
                     Some(layer) if layer.blocks.len() > 1 => {
                         layout.push(item("Float pane", "pane.float", on(Action::FloatPane)));
@@ -2996,6 +3013,22 @@ impl App {
                 return Some(Menu::new(target, at, groups).min_width(tabs::MENU_MIN_WIDTH));
             }
             Target::MoreTabs(ids) => tabs::more_items(ids, &self.current_session, &self.views, &self.info),
+            // The design's Rename… is left out: panes have no names of
+            // their own to give yet, as the pane header's menu has none.
+            Target::Minimized(layer_id) => {
+                let entries = self.shelf_entries();
+                let entry = entries.iter().find(|entry| entry.layer_id == *layer_id)?;
+                let on = |action: Action| Message::PaneAction { block_id: entry.block_id.clone(), action };
+                vec![
+                    vec![
+                        item("Restore pane", "", Message::RestoreLayer(layer_id.clone())),
+                        item("Dock pane", "pane.dock", on(Action::DockPane)),
+                        item("Restore all panes", "", Message::RestoreAllLayers),
+                    ],
+                    vec![item("Close pane", "pane.close", on(Action::ClosePane)).danger()],
+                ]
+            }
+            Target::MoreMinimized(ids) => shelf::more_items(&self.shelf_entries(), ids),
             Target::Notice(cause) => {
                 let notice = self.notices.get(cause)?;
                 let first: Vec<menu::Item> = notice
@@ -3232,7 +3265,7 @@ impl App {
                 picker_open: matches!(open, Some(Target::Picker)),
                 more_open: matches!(open, Some(Target::MoreTabs(_))),
             };
-            let panes = iced::widget::container(Element::from(panes.view()))
+            let panes = iced::widget::container(self.with_shelf(panes.view()))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .padding(iced::Padding { top: 0.0, right: gap, bottom: gap, left: gap });
@@ -3242,7 +3275,8 @@ impl App {
 
         let main = column![
             sidebar::control_strip(palette_key.as_deref(), integrated, has_notices),
-            Element::from(panes.view()),
+            // Under the panes only, never the sidebar.
+            self.with_shelf(panes.view()),
         ]
         .width(Length::Fill)
         .height(Length::Fill)
@@ -3277,6 +3311,19 @@ impl App {
         self.overlay(screen, integrated)
     }
 
+    /// The pane area, with the shelf under it `pane-gap` below when anything
+    /// is minimized: the panes keep the rest, as [`Self::pane_area`] says.
+    fn with_shelf<'a>(&'a self, panes: Element<'a, Message>) -> Element<'a, Message> {
+        match self.shelf_view() {
+            Some(shelf) => column![panes, shelf]
+                .spacing(crate::theme::metrics::PANE_GAP)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .into(),
+            None => panes,
+        }
+    }
+
     /// Everything that lies over the window in either tab layout, back to
     /// front: the resize edges, notices, the tray, the menu, then a question
     /// or a panel.
@@ -3290,7 +3337,7 @@ impl App {
 
         // Notices float in the corner over the panes, and the tray drops from
         // the bell over those. Both lie under a question or a panel.
-        let screen: Element<'_, Message> = match notices::corner(&self.notices) {
+        let screen: Element<'_, Message> = match notices::corner(&self.notices, if self.shelf_shows() { shelf::TAKES } else { 0.0 }) {
             Some(corner) => iced::widget::stack![screen, corner].into(),
             None => screen,
         };
@@ -3432,6 +3479,16 @@ impl App {
                     .map(|window| sidebar::window_name(window, &self.info))
                     .unwrap_or_default();
                 row.label = components::place_pane(&self.session_name(session_id), &window);
+                // Enter restores it, through the same focus as any pane.
+                let minimized = self
+                    .views
+                    .get(session_id)
+                    .and_then(|view| view.window(window_id))
+                    .and_then(|window| window.layer_of(block_id))
+                    .is_some_and(|layer| layer.is_minimized());
+                if minimized {
+                    row.label = format!("minimized \u{b7} {}", row.label);
+                }
                 row.sub = entry.directory.clone();
                 row.sub_emphasis = ranges_of(&found.marks(Field::Directory));
                 row.status = self
@@ -3945,10 +4002,48 @@ impl App {
     fn pane_area(&self) -> Size {
         let pad = crate::theme::space::S2;
         let origin = self.panes_origin();
+        let shelf = if self.shelf_shows() { shelf::TAKES } else { 0.0 };
         Size::new(
             (self.window.width - origin.x - pad).max(0.0),
-            (self.window.height - origin.y - pad).max(0.0),
+            (self.window.height - origin.y - pad - shelf).max(0.0),
         )
+    }
+
+    /// The minimized layers of the window being shown, as the shelf lists
+    /// them.
+    fn shelf_entries(&self) -> Vec<shelf::Entry> {
+        self.view
+            .as_deref()
+            .and_then(|view| view.active_window())
+            .map(|window| shelf::entries(window, &self.info))
+            .unwrap_or_default()
+    }
+
+    /// Whether the shelf is under the panes: only while the window being shown
+    /// has something minimized. It never shows empty.
+    fn shelf_shows(&self) -> bool {
+        self.view
+            .as_deref()
+            .and_then(|view| view.active_window())
+            .is_some_and(|window| window.minimized().any(|layer| !layer.blocks.is_empty()))
+    }
+
+    /// The shelf, when it shows, for the bottom of the pane column.
+    fn shelf_view(&self) -> Option<Element<'_, Message>> {
+        if !self.shelf_shows() {
+            return None;
+        }
+        let area = self.pane_area();
+        let origin = self.panes_origin();
+        let top = origin.y + area.height + crate::theme::metrics::PANE_GAP;
+        let more_open = matches!(self.menu.as_ref().map(|menu| &menu.target), Some(Target::MoreMinimized(_)));
+        let row = shelf::Shelf {
+            entries: self.shelf_entries(),
+            width: area.width,
+            origin: Point::new(origin.x, top),
+            more_open,
+        };
+        Some(row.view())
     }
 
     /// Where the pane area starts in the window. With the tabs in the title

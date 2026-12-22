@@ -113,7 +113,7 @@ Weights are 400 for text, 600 for titles, 700 for headings and bold terminal tex
 - **PanelIcon**: the Plasma system tray item and its popup. Built, except typing into the preview.
 - **VerticalTabs**: the window list as a sidebar, expanded (a tree of windows and panes) or collapsed (a rail of window numbers).
 - **Pane**, **SplitLayout**, **FloatingLayer**: blocks, how they tile and resize, and floating layers.
-- **MinimizedShelf**: the row under the panes that holds minimized floating layers. Decided, not built.
+- **MinimizedShelf**: the row under the panes that holds minimized floating layers. Built, except moving along it with the keyboard and Rename….
 - **StatusBadge**, **BlockedIcon** and **Notice**: what is happening, from quietest to loudest.
 - **CommandPalette** and **Prompt**: actions from `client.keymap` and questions from Lua actions.
 - **Button** and **Kbd**.
@@ -132,11 +132,11 @@ Short, sentence case, and say what happens: "Split pane right", "Restore", "Size
 
 ## Decisions
 
-Decided by danny, the first two on 2026-12-19 and the third on 2026-12-21. The first two are built.
+Decided by danny, the first two on 2026-12-19 and the third on 2026-12-21. All three are built.
 
 1. **Horizontal tabs are the default**: sessions and tabs in the title bar, with VerticalTabs as a setting. Built.
 2. **Closing the window keeps the app running in the panel** while the tray icon is on; Quit in the tray menu ends the client. Built: Toggle Panel Icon turns the icon off, and closing then quits.
-3. **Minimized floating panes wait on a shelf under the panes** (MinimizedShelf), chosen over a title bar button and entries beside the tab. The cost accepted with it: the terminals give up 34px while anything is minimized. Not built yet.
+3. **Minimized floating panes wait on a shelf under the panes** (MinimizedShelf), chosen over a title bar button and entries beside the tab. The cost accepted with it: the terminals give up 34px while anything is minimized. Built, except moving along the shelf with the keyboard and the entry menu's Rename…, since panes have no names of their own yet.
 
 ## Learned from building it
 

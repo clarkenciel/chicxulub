@@ -610,7 +610,9 @@ pub fn notice_view<'a>(notice: &Notice) -> Element<'a, Message> {
 /// over whatever is under it. `None` when none is, so nothing is laid over the
 /// window at all. It takes no space and catches no pointer outside the
 /// notices themselves.
-pub fn corner<'a>(notices: &Notices) -> Option<Element<'a, Message>> {
+/// `above` is how far up from the window's bottom edge the corner starts:
+/// the shelf's height when it shows, so notices sit over it, never on it.
+pub fn corner<'a>(notices: &Notices, above: f32) -> Option<Element<'a, Message>> {
     let mut toasts = column![].spacing(space::S3).align_x(Alignment::End);
     let mut any = false;
     for notice in notices.corner() {
@@ -619,7 +621,7 @@ pub fn corner<'a>(notices: &Notices) -> Option<Element<'a, Message>> {
     }
     any.then(|| {
         container(toasts)
-            .padding(space::S4)
+            .padding(Padding { bottom: space::S4 + above, ..Padding::new(space::S4) })
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(Alignment::End)

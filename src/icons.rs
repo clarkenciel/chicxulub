@@ -47,6 +47,11 @@ pub enum Glyph {
     SplitRight,
     SplitDown,
     Zoom,
+    /// A floating pane's own minimize: one bar along the bottom. Not the
+    /// window control, which is [`Glyph::Minimize`].
+    MinimizePane,
+    /// A small window over a line: a minimized floating pane, on the shelf.
+    Floating,
 }
 
 // ---------------------------------------------------------------------------
@@ -418,6 +423,11 @@ pub fn glyph<'a, M: 'a>(kind: Glyph, size: f32, color: Color) -> Element<'a, M> 
             line(&[(13.0, 3.0), (9.0, 7.0)], false),
             line(&[(6.5, 13.0), (3.0, 13.0), (3.0, 9.5)], false),
             line(&[(3.0, 13.0), (7.0, 9.0)], false),
+        ],
+        Glyph::MinimizePane => vec![line(&[(3.5, 12.0), (12.5, 12.0)], false)],
+        Glyph::Floating => vec![
+            stroked(path(tx, |p| p.rounded_rect(4.0, 2.5, 8.0, 6.5, 1.5)), color, width),
+            line(&[(3.0, 13.0), (13.0, 13.0)], false),
         ],
         Glyph::Plus => vec![
             line(&[(8.0, 3.0), (8.0, 13.0)], false),

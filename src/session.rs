@@ -95,6 +95,11 @@ impl Layer {
     pub fn is_minimized(&self) -> bool {
         self.state == Some(LayerState::Minimized)
     }
+
+    /// Drawn, and with a pane in it to draw.
+    fn shows_a_pane(&self) -> bool {
+        !self.is_minimized() && !self.blocks.is_empty()
+    }
 }
 
 /// `tiled` fills the window; anything else is drawn as floating.
@@ -474,6 +479,42 @@ impl Window {
             .find(|layer| layer.blocks.iter().any(|block| block.block_id == block_id))
     }
 
+    /// The minimized layers, in the server's order (back to front): what the
+    /// shelf under the panes holds.
+    pub fn minimized(&self) -> impl Iterator<Item = &Layer> {
+        self.layers.iter().filter(|layer| layer.is_minimized())
+    }
+
+    pub fn has_minimized(&self) -> bool {
+        self.minimized().next().is_some()
+    }
+
+    /// Whether this layer could be minimized now: it floats, it is drawn, and
+    /// some other layer would still show a pane, since the server keeps every
+    /// window with a visible pane and refuses to hide the last of them.
+    pub fn can_minimize(&self, layer_id: &str) -> bool {
+        let Some(layer) = self.layers.iter().find(|layer| layer.layer_id == layer_id) else {
+            return false;
+        };
+        layer.kind == LayerKind::Floating
+            && !layer.is_minimized()
+            && self.layers.iter().any(|other| other.layer_id != layer_id && other.shows_a_pane())
+    }
+
+    /// The floating layers to minimize so that every one goes that can, front
+    /// to back, stopping before the last visible pane would go.
+    pub fn minimizable(&self) -> Vec<&Layer> {
+        let mut showing = self.layers.iter().filter(|layer| layer.shows_a_pane()).count();
+        let mut out = Vec::new();
+        for layer in self.layers.iter().rev() {
+            if layer.kind == LayerKind::Floating && layer.shows_a_pane() && showing > 1 {
+                out.push(layer);
+                showing -= 1;
+            }
+        }
+        out
+    }
+
     pub fn block(&self, block_id: &str) -> Option<&BlockInfo> {
         self.layers
             .iter()
@@ -711,6 +752,33 @@ mod tests {
 
         let panes = view.windows[0].panes();
         assert_eq!(panes.len(), 3, "the floating layer is hidden");
+    }
+
+    #[test]
+    fn a_floating_layer_can_be_minimized_while_another_pane_shows() {
+        let mut view = fixture();
+        let window = &mut view.windows[0];
+        let (tiled, floating) = (window.layers[0].layer_id.clone(), window.layers[1].layer_id.clone());
+        assert!(window.can_minimize(&floating));
+        assert!(!window.can_minimize(&tiled), "the layout never minimizes");
+        assert_eq!(window.minimizable().len(), 1);
+
+        window.layers[1].state = Some(LayerState::Minimized);
+        assert!(!window.can_minimize(&floating), "already minimized");
+        assert!(window.has_minimized());
+        assert_eq!(window.minimized().map(|layer| layer.layer_id.clone()).collect::<Vec<_>>(), [floating]);
+    }
+
+    #[test]
+    fn the_last_visible_pane_is_never_minimized() {
+        let mut view = fixture();
+        let window = &mut view.windows[0];
+        // An empty layout: the floating layer holds the only pane on screen.
+        window.layers[0].blocks.clear();
+        window.layers[0].layout = None;
+        let floating = window.layers[1].layer_id.clone();
+        assert!(!window.can_minimize(&floating));
+        assert!(window.minimizable().is_empty());
     }
 
     #[test]

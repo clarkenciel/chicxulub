@@ -134,11 +134,18 @@ fn state_of(info: &HashMap<String, Arc<BlockInfo>>, block_id: &str) -> Option<St
 }
 
 /// A window's status: that of its focused pane, or of its first pane when
-/// none is marked.
+/// none is marked, unless a minimized pane's is more urgent. A minimized pane
+/// is out of sight even when its tab is shown, so its tab speaks for it.
 pub(crate) fn window_state(window: &Window, info: &HashMap<String, Arc<BlockInfo>>) -> Option<State> {
     let focused = window.focused_block_id.clone();
     let first = || window.panes().first().map(|pane| pane.block_id.clone());
-    state_of(info, &focused.or_else(first)?)
+    let shown = focused.or_else(first).and_then(|block_id| state_of(info, &block_id));
+    window
+        .minimized()
+        .flat_map(|layer| &layer.blocks)
+        .filter_map(|block| state_of(info, &block.block_id))
+        .chain(shown)
+        .max_by_key(|state| urgency(*state))
 }
 
 /// A session's status: the most urgent of every pane in every window, in the

@@ -50,6 +50,12 @@ pub enum Target {
     MoreTabs(Vec<String>),
     /// A notice, in the corner or the tray.
     Notice(Cause),
+    /// A minimized floating layer's entry on the shelf under the panes, by
+    /// layer id.
+    Minimized(String),
+    /// The shelf's "+N" button: the minimized layers that did not fit, by
+    /// layer id, in their order.
+    MoreMinimized(Vec<String>),
 }
 
 /// One item: a label, the keys it has, and what choosing it does.

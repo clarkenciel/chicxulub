@@ -210,7 +210,7 @@ pub fn header_handle(pane: Rectangle) -> Rectangle {
     Rectangle {
         x: pane.x + FRAME,
         y: pane.y + FRAME,
-        width: (pane.width - 2.0 * FRAME - space::S1 - CONTROLS_WIDTH).max(0.0),
+        width: (pane.width - 2.0 * FRAME - space::S1 - FLOATING_CONTROLS_WIDTH).max(0.0),
         height: metrics::PANE_HEADER_HEIGHT,
     }
 }
@@ -864,12 +864,17 @@ impl<'a> Panes<'a> {
                     .unwrap_or_else(|| "another client".to_owned())
             });
         let controls = pane.focused || self.hover == Some(pane.block_id.as_str());
+        // Only a floating pane minimizes, and never the last one showing.
+        let minimize = window
+            .and_then(|window| Some(window.can_minimize(&window.layer_of(&pane.block_id)?.layer_id)))
+            .unwrap_or(false);
         let head = header(
             pane,
             info,
             owner,
             block.map_or(0, |block| block.screen.display_offset),
             controls,
+            minimize,
             self.debug_overlays,
         );
         // A click on the header focuses the pane; one on the grid does the
@@ -1032,6 +1037,7 @@ fn header<'a>(
     owner: Option<String>,
     scrolled: usize,
     controls: bool,
+    minimize: bool,
     debug_overlays: bool,
 ) -> Element<'a, Message> {
     let tokens = tokens();
@@ -1124,7 +1130,7 @@ fn header<'a>(
             .gap(space::S1),
         );
     }
-    head = head.push(controls_row(&id, controls));
+    head = head.push(controls_row(&id, controls, minimize));
 
     container(head)
         .padding(Padding { top: 0.0, right: space::S1, bottom: 0.0, left: space::S3 })
@@ -1142,15 +1148,16 @@ fn header<'a>(
         .into()
 }
 
-/// Split right, split down, zoom, close. When they are not to show they are
-/// spaces of the same size, so the row never changes width.
-fn controls_row<'a>(block_id: &str, visible: bool) -> Element<'a, Message> {
+/// Split right, split down, zoom, then minimize on a floating pane that can be,
+/// then close. When they are not to show they are spaces of the same size, so
+/// the row never changes width.
+fn controls_row<'a>(block_id: &str, visible: bool, minimize: bool) -> Element<'a, Message> {
     let tokens = tokens();
     let (muted, fg) = (rgb(tokens.muted), rgb(tokens.fg));
     let mut controls = row![].spacing(CONTROL_GAP);
 
     if !visible {
-        for _ in 0..4 {
+        for _ in 0..(4 + usize::from(minimize)) {
             controls = controls.push(Space::new().width(CONTROL).height(CONTROL));
         }
         return controls.into();
@@ -1189,13 +1196,23 @@ fn controls_row<'a>(block_id: &str, visible: bool) -> Element<'a, Message> {
             glyph(Glyph::SplitDown, fg),
             on(Action::Split(Direction::Down)),
         ))
-        .push(item(glyph(Glyph::Zoom, muted), glyph(Glyph::Zoom, fg), on(Action::ZoomPane)))
-        .push(item(cross(muted), cross(fg), on(Action::ClosePane)));
+        .push(item(glyph(Glyph::Zoom, muted), glyph(Glyph::Zoom, fg), on(Action::ZoomPane)));
+    if minimize {
+        controls = controls.push(item(
+            glyph(Glyph::MinimizePane, muted),
+            glyph(Glyph::MinimizePane, fg),
+            on(Action::MinimizeFloating),
+        ));
+    }
+    controls = controls.push(item(cross(muted), cross(fg), on(Action::ClosePane)));
     controls.into()
 }
 
 /// The width the four controls take, hidden or not.
 pub const CONTROLS_WIDTH: f32 = 4.0 * CONTROL + 3.0 * CONTROL_GAP;
+/// A floating pane's five, with Minimize. Its header is a drag handle up to
+/// here, even on the one pane that can't be minimized and so shows four.
+pub const FLOATING_CONTROLS_WIDTH: f32 = 5.0 * CONTROL + 4.0 * CONTROL_GAP;
 
 #[cfg(test)]
 mod tests {

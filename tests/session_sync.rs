@@ -441,3 +441,71 @@ fn other_sessions_are_followed_without_streams_and_new_tabs_open_in_place() {
         .await;
     });
 }
+
+/// A floating pane minimizes and comes back, by its key and by going to it,
+/// and the shelf's model follows: `pane.minimize_floating`,
+/// `pane.restore_floating`, and a focus on a minimized block restoring it, as
+/// the palette and a notice do.
+#[test]
+#[ignore = "needs a rex binary; run with --ignored"]
+fn a_floating_pane_minimizes_and_is_restored_by_key_and_by_focus() {
+    use chicxulub::actions::Action;
+    use chicxulub::session::LayerKind;
+
+    let Some(server) = TestServer::start() else {
+        panic!("no rex binary: set $REX_BIN or put rex on PATH");
+    };
+    server.rex(&["new", "shelf", "--json", "--", "sh", "-c", "sleep 900"]);
+
+    let runtime = tokio::runtime::Runtime::new().expect("a tokio runtime");
+    runtime.block_on(async {
+        let (output, events) = mpsc::channel::<Event>(256);
+        let endpoint = server.endpoint.clone();
+        tokio::spawn(async move { backend::run(endpoint, None, output).await });
+        let mut app = Harness::new(events);
+        app.wait_until("the one pane", |app| app.panes().len() == 1 && app.commands.is_some()).await;
+        let send = |app: &Harness, command: Command| {
+            app.commands.as_ref().expect("commands").send(command).expect("the backend is running");
+        };
+        let floating = |app: &Harness| {
+            app.view
+                .as_deref()
+                .and_then(|view| view.active_window())
+                .and_then(|window| window.layers.iter().find(|layer| layer.kind == LayerKind::Floating))
+                .map(|layer| (layer.layer_id.clone(), layer.is_minimized(), layer.blocks[0].block_id.clone()))
+        };
+        let focused = |app: &Harness| {
+            app.view.as_deref().and_then(|view| view.active_window()).and_then(|w| w.focused_block_id.clone())
+        };
+
+        send(&app, Command::Act(Action::NewFloatingPane));
+        app.wait_until("a floating pane", |app| floating(app).is_some_and(|(_, min, _)| !min)).await;
+        let (_, _, block) = floating(&app).expect("the floating layer");
+
+        send(&app, Command::Act(Action::MinimizeFloating));
+        app.wait_until("the layer minimized and not drawn", |app| {
+            floating(app).is_some_and(|(_, min, _)| min) && app.panes().len() == 1
+        })
+        .await;
+        assert_ne!(focused(&app).as_deref(), Some(block.as_str()), "focus left the hidden pane");
+        // The layout's one pane is the last visible: minimizing it is not a
+        // thing a floating action does, and nothing breaks.
+        send(&app, Command::Act(Action::MinimizeFloating));
+
+        send(&app, Command::Act(Action::RestoreFloating));
+        app.wait_until("the layer back, in front and focused", |app| {
+            floating(app).is_some_and(|(_, min, _)| !min) && focused(app).as_deref() == Some(block.as_str())
+        })
+        .await;
+        assert_eq!(app.panes().len(), 2);
+
+        send(&app, Command::Act(Action::MinimizeAllFloating));
+        app.wait_until("minimized again", |app| floating(app).is_some_and(|(_, min, _)| min)).await;
+        send(&app, Command::FocusBlock(block.clone()));
+        app.wait_until("going to the pane restores it", |app| {
+            floating(app).is_some_and(|(_, min, _)| !min) && focused(app).as_deref() == Some(block.as_str())
+        })
+        .await;
+        println!("minimized, restored by key, minimized, restored by focus");
+    });
+}

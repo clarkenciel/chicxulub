@@ -24,6 +24,7 @@ pub mod popup;
 pub mod prompt;
 pub mod proto;
 pub mod session;
+pub mod shelf;
 pub mod state;
 pub mod sidebar;
 pub mod tabs;

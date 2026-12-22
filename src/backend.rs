@@ -114,6 +114,12 @@ pub enum Command {
     /// stop following the last one. One at a time, and never a drawn block,
     /// which already has its grid.
     Preview(Option<(String, String)>),
+    /// Bring a minimized floating layer back, raised and focused, as a click
+    /// on its shelf entry does.
+    RestoreLayer(String),
+    /// Bring back every minimized layer in the window being shown; the
+    /// frontmost of them takes focus.
+    RestoreAll,
 }
 
 /// What asked for an action, which a configuration file action reads as
@@ -419,6 +425,7 @@ async fn serve(
         listed: Vec::new(),
         work: VecDeque::new(),
         preview: None,
+        minimized_here: Vec::new(),
     };
 
     state.apply_view(output).await?;
@@ -717,6 +724,10 @@ struct Backend {
     /// The one block followed for the panel popup's preview, which is not
     /// drawn and so has no place in `streams`.
     preview: Option<(String, Stream)>,
+    /// The floating layers this client minimized, oldest first, for
+    /// `pane.restore_floating` to bring back the latest of. Another client's
+    /// are not here: the shelf shows them, but this key is about ours.
+    minimized_here: Vec<String>,
 }
 
 /// One piece of background reading about a session that is not shown.
@@ -1350,6 +1361,44 @@ impl Backend {
                     .map(|_| ())
             }
 
+            // The button and the menu item only show where this can work, but
+            // a key can be pressed anywhere: on a tiled pane, or on the last
+            // pane still showing, it does nothing.
+            Action::MinimizeFloating => {
+                let Some(block_id) = focused else { return Ok(()) };
+                let Some(window) = self.view.windows.iter().find(|window| window.layer_of(&block_id).is_some())
+                else {
+                    return Ok(());
+                };
+                let Some(layer) = window.layer_of(&block_id) else { return Ok(()) };
+                if !window.can_minimize(&layer.layer_id) {
+                    return Ok(());
+                }
+                let layer_id = layer.layer_id.clone();
+                self.minimize(&layer_id).await
+            }
+
+            Action::MinimizeAllFloating => {
+                let Some(window) = self.view.active_window() else { return Ok(()) };
+                let layers: Vec<String> =
+                    window.minimizable().into_iter().map(|layer| layer.layer_id.clone()).collect();
+                for layer_id in layers {
+                    self.minimize(&layer_id).await?;
+                }
+                Ok(())
+            }
+
+            Action::RestoreFloating => {
+                let Some(window) = self.view.active_window() else { return Ok(()) };
+                let minimized: Vec<&str> = window.minimized().map(|layer| layer.layer_id.as_str()).collect();
+                let ours = self.minimized_here.iter().rev().find(|id| minimized.contains(&id.as_str()));
+                let Some(layer_id) = ours.map(String::as_str).or(minimized.last().copied()) else {
+                    return Ok(());
+                };
+                let layer_id = layer_id.to_owned();
+                self.restore(&layer_id, true).await
+            }
+
             // `undoable`, because a person closed it: the server then holds
             // the block for about a minute so `client.undo_close` can bring
             // it back.
@@ -1625,6 +1674,74 @@ impl Backend {
             )
             .await
             .map(|_| ())
+    }
+
+    /// Minimizes a floating layer, and remembers that this client did.
+    async fn minimize(&mut self, layer_id: &str) -> Result<()> {
+        self.control
+            .call(
+                "session.set_layer_state",
+                json!({ "session_id": self.session_id, "layer_id": layer_id, "state": "minimized" }),
+            )
+            .await?;
+        self.minimized_here.retain(|id| id != layer_id);
+        self.minimized_here.push(layer_id.to_owned());
+        Ok(())
+    }
+
+    /// Returns a layer to normal. With `focus` it is also raised and the pane
+    /// last focused in it takes focus, in the same revision.
+    async fn restore(&mut self, layer_id: &str, focus: bool) -> Result<()> {
+        self.minimized_here.retain(|id| id != layer_id);
+        self.control
+            .call(
+                "session.set_layer_state",
+                json!({
+                    "session_id": self.session_id,
+                    "layer_id": layer_id,
+                    "state": "normal",
+                    "focus": focus,
+                }),
+            )
+            .await
+            .map(|_| ())
+    }
+
+    /// Focuses a block. One that is minimized comes back where it was, in
+    /// front: the palette, a notice and the sidebar all go to a pane this way.
+    /// `focus` on the layer focuses the block last focused in it, so the block
+    /// itself is focused after, in case it is another one of that layer's.
+    async fn focus_block(&mut self, block_id: &str) -> Result<()> {
+        if let Some(layer_id) = self.minimized_layer_of(block_id) {
+            self.restore(&layer_id, true).await?;
+        }
+        self.control
+            .call("session.focus_block", json!({ "session_id": self.session_id, "block_id": block_id }))
+            .await
+            .map(|_| ())
+    }
+
+    /// Restore All: every minimized layer in the window being shown comes
+    /// back, and the frontmost of them takes focus.
+    async fn restore_all(&mut self) -> Result<()> {
+        let Some(window) = self.view.active_window() else { return Ok(()) };
+        let layers: Vec<String> = window.minimized().map(|layer| layer.layer_id.clone()).collect();
+        let Some((front, rest)) = layers.split_last() else { return Ok(()) };
+        for layer_id in rest {
+            self.restore(layer_id, false).await?;
+        }
+        self.restore(front, true).await
+    }
+
+    /// The minimized layer holding this block, if it is in one. Going to such
+    /// a block restores its layer rather than focusing something not drawn.
+    fn minimized_layer_of(&self, block_id: &str) -> Option<String> {
+        self.view
+            .windows
+            .iter()
+            .find_map(|window| window.layer_of(block_id))
+            .filter(|layer| layer.is_minimized())
+            .map(|layer| layer.layer_id.clone())
     }
 
     /// Whether the panes are wider than they are tall, for an `auto` split.
@@ -2156,14 +2273,11 @@ impl Backend {
                 self.block_event(&block_id, ClientBlockEvent::Mouse(mouse)).await
             }
 
-            Command::FocusBlock(block_id) => self
-                .control
-                .call(
-                    "session.focus_block",
-                    json!({ "session_id": self.session_id, "block_id": block_id }),
-                )
-                .await
-                .map(|_| ()),
+            Command::FocusBlock(block_id) => self.focus_block(&block_id).await,
+
+            Command::RestoreLayer(layer_id) => self.restore(&layer_id, true).await,
+
+            Command::RestoreAll => self.restore_all().await,
 
             Command::FocusWindow(window_id) => self
                 .control

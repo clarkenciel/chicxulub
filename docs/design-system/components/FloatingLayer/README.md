@@ -4,7 +4,7 @@ A floating layer from `session.view`, drawn over the tiled layout at its `bounds
 
 - **Provide:** the layer's bounds as fractions of the window, its blocks (often one), and its place in the layer order.
 - A 2px `fg` border and `panel-shadow` set it apart; the header is its drag handle (`session.resize_layer` on release, never on every frame).
-- **Minimizing:** the header gains Minimize (the `minimize` icon) between Zoom and Close; tiled panes don't have it. It runs `pane.minimize_floating` (super+alt+m, Rex for Mac's name and key), which calls `session.set_layer_state`. The layer is no longer drawn, its programs keep running, and it waits on the MinimizedShelf. The server moves focus to the layer used before it. Decided, not built yet.
+- **Minimizing:** the header gains Minimize (the `minimize` icon) between Zoom and Close; tiled panes don't have it. It runs `pane.minimize_floating` (super+alt+m, Rex for Mac's name and key), which calls `session.set_layer_state`. The layer is no longer drawn, its programs keep running, and it waits on the MinimizedShelf. The server moves focus to the layer used before it. Built.
 - **All at once:** `pane.minimize_all_floating` minimizes every floating layer in the window (Rex for Mac's name; its key there is super+alt+shift+enter). `pane.restore_floating`, this client's own name, brings back the one minimized last from this client, else the frontmost minimized one.
 - **The last visible pane can't be minimized.** The server refuses it, so the button and the menu item don't show then.
 - A floating zoom (`zoomed_block_id` that is not the tiled zoom) draws in front of everything.

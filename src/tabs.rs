@@ -37,7 +37,7 @@ use std::sync::Arc;
 /// The row's padding at each end.
 const PAD: f32 = space::S2;
 /// Between the row's parts, and between tabs.
-const GAP: f32 = space::S1;
+pub(crate) const GAP: f32 = space::S1;
 /// The host dot's button.
 const DOT: f32 = 24.0;
 /// The session picker's height and its widest.
@@ -104,7 +104,7 @@ fn tab_width(label_width: f32) -> f32 {
 }
 
 /// The "+N" button's width, for a count of this many digits.
-fn more_width(hidden: usize) -> f32 {
+pub(crate) fn more_width(hidden: usize) -> f32 {
     let words = measure(&format!("+{hidden}"), 13.0, 16.0, font(400));
     space::S2 + words + GAP + CHEVRON + GAP + SLOT + space::S1
 }

@@ -63,6 +63,15 @@ pub enum Action {
     /// A new shell in a floating layer of its own, in the focused pane's
     /// directory.
     NewFloatingPane,
+    /// Hide a floating pane's layer, leaving its programs running, until it
+    /// is restored from the shelf under the panes. Rex for Mac's name.
+    MinimizeFloating,
+    /// Minimize every floating layer in the window that can go. Rex for
+    /// Mac's name.
+    MinimizeAllFloating,
+    /// Bring back the floating layer this client minimized last, or else the
+    /// frontmost minimized one, raised and focused. This client's name.
+    RestoreFloating,
     FocusPane(Direction),
     /// Move the focused pane's border one step that way, as a drag on its gap
     /// would. `Auto` is not a way to move.
@@ -163,6 +172,9 @@ impl Action {
             "pane.float" => Self::FloatPane,
             "pane.dock" => Self::DockPane,
             "pane.new_floating" => Self::NewFloatingPane,
+            "pane.minimize_floating" => Self::MinimizeFloating,
+            "pane.minimize_all_floating" => Self::MinimizeAllFloating,
+            "pane.restore_floating" => Self::RestoreFloating,
             "pane.focus" => Self::FocusPane(direction()?),
             "pane.focus.left" => Self::FocusPane(Direction::Left),
             "pane.focus.right" => Self::FocusPane(Direction::Right),
@@ -313,6 +325,18 @@ pub fn catalogue() -> Vec<Declared> {
         declare("pane.new_floating", "New Floating Pane", "Pane").about(
             "Open a shell in a new floating window above the layout, in this pane's directory.",
             "new floating pane overlay popup scratch layer shell",
+        ),
+        declare("pane.minimize_floating", "Minimize Floating Pane", "Pane").about(
+            "Hide this floating pane on the shelf under the panes. Its programs keep running.",
+            "minimize hide floating pane shelf stash away tuck",
+        ),
+        declare("pane.minimize_all_floating", "Minimize All Floating Panes", "Pane").about(
+            "Hide every floating pane in this tab on the shelf under the panes.",
+            "minimize hide all floating panes shelf stash clear",
+        ),
+        declare("pane.restore_floating", "Restore Floating Pane", "Pane").about(
+            "Bring back the floating pane minimized last, in front and focused.",
+            "restore unminimize show floating pane shelf bring back",
         ),
         declare_with(
             "pane.focus",
@@ -537,6 +561,9 @@ pub fn super_bindings() -> Vec<Bound> {
         bind("shift+cmd+enter", "pane.zoom"),
         // Rex for Mac's own key for Float Pane.
         bind("alt+cmd+enter", "pane.float"),
+        // Rex for Mac's own keys for minimizing floating panes.
+        bind("alt+cmd+m", "pane.minimize_floating"),
+        bind("alt+shift+cmd+enter", "pane.minimize_all_floating"),
         bind("cmd+w", "pane.close"),
         // Rex's own key for this is `cmd+w` alone, which KDE's overview takes,
         // so there is a second one that nothing else wants.

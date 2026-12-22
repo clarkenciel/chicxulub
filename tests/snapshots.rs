@@ -5851,3 +5851,39 @@ mod popup {
         assert!(has(&scene, "New session"));
     }
 }
+
+/// A minimized floating layer is not drawn and waits on the shelf under the
+/// panes, which takes its 26px and a `pane-gap` from the bottom of the pane
+/// area: the panes end that much higher, and the entry's `line` border is in
+/// the room they gave up.
+#[test]
+fn a_minimized_layer_waits_on_the_shelf_under_the_panes() {
+    let mut view = captured();
+    view.windows[0].zoomed_block_id = None;
+    view.windows[0].tiled_zoomed_block_id = None;
+    let floating = frame_of(&view, FLOATING);
+    view.windows[0].layers[1].state = Some(chicxulub::session::LayerState::Minimized);
+
+    let render = painted(view.clone(), &[(LEFT, RED), (RIGHT_TOP, GREEN), (RIGHT_BOTTOM, BLUE)])
+        .render("minimized-shelf");
+
+    let canvas = snapshot::canvas_bounds(WINDOW);
+    let bottom = canvas.y + canvas.height;
+    let shelf_top = bottom - chicxulub::shelf::HEIGHT;
+
+    // Nothing of the floating layer is left where it was.
+    let (found, _) = render.dominant(middle(floating));
+    assert!(!snapshot::near(found, YELLOW, 8), "the minimized layer is not drawn{}", render.sketch());
+
+    // The left pane still fills its share, and stops short of the shelf.
+    let left = frame_of(&view, LEFT);
+    let mid = left.x + left.width / 2.0;
+    assert_filled(&render, Rectangle { x: mid - 20.0, y: left.y + 80.0, width: 40.0, height: 40.0 }, RED, "the left pane");
+    let freed = Rectangle { x: mid - 20.0, y: bottom - chicxulub::shelf::TAKES + 2.0, width: 40.0, height: 4.0 };
+    let (found, _) = render.dominant(freed);
+    assert!(!snapshot::near(found, RED, 8), "the panes gave the shelf its room{}", render.sketch());
+
+    // The entry's top border, a little in from its rounded corner.
+    let edge = render.at(Point::new(canvas.x + 40.0, shelf_top + 0.25));
+    assert_eq!(edge, tokens().line, "the entry's border{}", render.sketch());
+}
