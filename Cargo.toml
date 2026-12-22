@@ -10,6 +10,9 @@ base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 futures-util = { version = "0.3", default-features = false, features = ["sink"] }
 iced = { version = "0.14.0", features = ["canvas", "advanced", "tokio"] }
+# The PanelIcon: a StatusNotifierItem and its dbusmenu. async-io, not tokio,
+# so it shares the zbus build iced already brings (mundy's, also async-io).
+ksni = { version = "0.3", default-features = false, features = ["async-io"] }
 # Encodes the window screenshot (`run --screenshot`); the snapshot tests use it too.
 png = "0.18"
 rio-vt = "0.5.32"

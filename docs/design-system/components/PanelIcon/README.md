@@ -1,6 +1,6 @@
 # PanelIcon
 
-Rex Terminal's item in the Plasma system tray: a monochrome glyph that gets a yellow dot when something needs you. Right-click opens a short menu, and left-click opens the Inbox and Sessions popup. It is the NotificationTray's list, reachable without the window. Proposed: not built.
+Rex Terminal's item in the Plasma system tray: a monochrome glyph that gets a yellow dot when something needs you. Right-click opens a short menu, and left-click opens the Inbox and Sessions popup. It is the NotificationTray's list, reachable without the window. The item, its menu and closing into the panel are built in this client; the popup is not yet (see the end of this card).
 
 - **Provide:** the Notices model (the same one the bell reads), the session list with each session's most urgent status, and a data stream for the one pane being previewed.
 - **Protocol:** a StatusNotifierItem on the session bus, with its menu over `com.canonical.dbusmenu`. Plasma draws the icon, tooltip and menu. Rex Terminal draws only the popup.
@@ -60,3 +60,16 @@ One list, two views. The Notices model is the only source. The bell's panel is t
 - The popup is a second iced window, opened in daemon mode. Before calling `Activate`, Plasma passes an XDG activation token (`ProvideXdgActivationToken`, a KDE extension). winit applies a token when it creates a window, so a new popup can take focus. Going to a pane still has to raise the main window, which is the open problem in the notifications plan.
 - On Wayland the app can't place its own window next to the panel. KWin places the popup. If that looks wrong, a layer-shell surface (KWin supports `zwlr_layer_shell_v1`) could anchor it to the panel's edge, at the cost of a second windowing path.
 - The preview opens one data stream for the selected block while the popup is open, and closes it when the selection moves away. A background session has no grid until then.
+
+## In this client (chicxulub)
+
+Built: the item, its two glyphs, the tooltip, the menu, and closing the window into the panel. Not yet built: the popup.
+
+- **Names:** the item's id is `chicxulub` and its title "Chicxulub", and the menu says "Show Chicxulub", for the same reason as AppIcon's desktop id. The glyphs are `chicxulub-symbolic` and `chicxulub-attention-symbolic` in `hicolor/symbolic/apps`. The item names the directory they are in as its `IconThemePath`: `share/icons` beside an installed binary, or the source tree's `assets/icons`.
+- **The attention glyph has no mask.** Plasma draws tray icons with QtSvg, which does not support `<mask>`, so the gap behind the dot is an open card outline that stops where the r 5.25 circle would cut it. Both glyphs carry KDE's `current-color-scheme` stylesheet so Plasma recolours them.
+- **`ksni` on async-io.** It shares the zbus 5 build iced already has (through mundy, also async-io). The tokio feature would switch that shared zbus to tokio.
+- **A daemon.** The client runs as an iced daemon, so it lives on with no window. Closing the window while the item is on the bus destroys the window. Raise Window (`client.window.show`, the menu's "Show Chicxulub", or a middle click) opens a new one at the old size. A Wayland window can't be hidden, and a newly created window is what KWin lets come forward. With the icon off, or with no tray to register with, closing quits as before.
+- **Toggle Panel Icon** (`client.panel_icon.toggle`) is the setting. It is remembered per client and on by default. A `--screenshot` run never shows the icon.
+- **While the window is in the panel, no pane counts as being looked at,** so a blocked focused pane raises its notice and lights the icon.
+- **Until the popup exists,** a left click and Show inbox open the window with the bell's panel open, and Show sessions only opens the window.
+- Every menu item is a keymap action: Show Inbox (`client.inbox.show`), Show Sessions (`client.sessions.show`), Raise Window, New Session, Clear Done, Settings and Quit (`client.quit`).

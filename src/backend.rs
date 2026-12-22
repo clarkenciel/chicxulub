@@ -1191,6 +1191,11 @@ impl Backend {
                 | Action::ToggleSidebar
                 | Action::ToggleTabLayout
                 | Action::ClearDone
+                | Action::ShowWindow
+                | Action::ShowInbox
+                | Action::ShowSessions
+                | Action::TogglePanelIcon
+                | Action::Quit
                 | Action::FoldSession
                 | Action::RenameSession
                 | Action::ForwardKey,
@@ -1526,6 +1531,11 @@ impl Backend {
             | Action::ToggleSidebar
             | Action::ToggleTabLayout
             | Action::ClearDone
+            | Action::ShowWindow
+            | Action::ShowInbox
+            | Action::ShowSessions
+            | Action::TogglePanelIcon
+            | Action::Quit
             | Action::FoldSession
             | Action::RenameSession
             | Action::ForwardKey => Ok(()),

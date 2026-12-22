@@ -109,7 +109,7 @@ Weights are 400 for text, 600 for titles, 700 for headings and bold terminal tex
 
 - **TitleBar**, **HorizontalTabs** and **VerticalTabs**: the integrated title bar, the session picker and tabs in it (the default), and the session sidebar (a setting).
 - **Icons**: the one outline icon family for every control.
-- **PanelIcon**: the Plasma system tray item and its popup. Proposed, not built.
+- **PanelIcon**: the Plasma system tray item and its popup. The item and its menu are built; the popup is not yet.
 - **VerticalTabs**: the window list as a sidebar, expanded (a tree of windows and panes) or collapsed (a rail of window numbers).
 - **Pane**, **SplitLayout**, **FloatingLayer**: blocks, how they tile and resize, and floating layers.
 - **StatusBadge**, **BlockedIcon** and **Notice**: what is happening, from quietest to loudest.
@@ -130,10 +130,10 @@ Short, sentence case, and say what happens: "Split pane right", "Restore", "Size
 
 ## Decisions
 
-Both decided by danny on 2026-12-19. The first is built; the second waits on PanelIcon.
+Both decided by danny on 2026-12-19. Both are built.
 
 1. **Horizontal tabs are the default**: sessions and tabs in the title bar, with VerticalTabs as a setting. Built.
-2. **Closing the window keeps the app running in the panel** while the tray icon is on; Quit in the tray menu ends the client. Today closing the window quits.
+2. **Closing the window keeps the app running in the panel** while the tray icon is on; Quit in the tray menu ends the client. Built: Toggle Panel Icon turns the icon off, and closing then quits.
 
 ## Learned from building it
 
@@ -147,3 +147,4 @@ Rules the Rust client found it needed. Each one is in `docs/learnings.md` in the
 - **The desktop takes Super chords first.** KWin binds many Meta chords before any window sees them. See Kbd.
 - **Every surface that answers a key owns that key's release and repeats too**, or they leak to the terminal. Closing a menu with Escape, or running Rename… with Return, must not send the release on.
 - **The app's desktop id is `chicxulub` in this client**, not `rex-terminal`, so a third-party client doesn't claim the name an official Rex app would want. See AppIcon.
+- **Running in the panel means no window, not a hidden one.** Wayland can't hide a window, so closing into the panel destroys it, and Show opens a new one. The client is an iced daemon, and the main window is always named by its id. See PanelIcon.

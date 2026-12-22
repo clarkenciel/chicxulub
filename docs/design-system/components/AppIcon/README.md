@@ -40,4 +40,4 @@ StartupWMClass=rex-terminal
 
 Set the iced window's `application_id` (on Wayland), or its WM class (on X11), to `rex-terminal`. Then KWin matches the window to this entry and shows the icon in the task manager and the window bar.
 
-**In this client** (chicxulub), the desktop id, icon name, `StartupWMClass` and Wayland `application_id` are all `chicxulub`, not `rex-terminal`: a desktop id is a global namespace, and a third-party client should not claim the name an official Rex app would want. All four must match, or KWin can't tie the window to its entry. On X11 the window also carries an embedded 64px icon.
+**In this client** (chicxulub), the desktop id, icon name, `StartupWMClass` and Wayland `application_id` are all `chicxulub`, not `rex-terminal`: a desktop id is a global namespace, and a third-party client should not claim the name an official Rex app would want. All four must match, or KWin can't tie the window to its entry. On X11 the window also carries an embedded 64px icon. The panel item adds `chicxulub-attention-symbolic`, the same glyph with the yellow dot (see PanelIcon). Both symbolic glyphs carry the `current-color-scheme` stylesheet.

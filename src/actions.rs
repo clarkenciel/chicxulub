@@ -115,6 +115,18 @@ pub enum Action {
     /// Take every done row off the notification list, until its pane is
     /// done again. The UI's own, like the list.
     ClearDone,
+    /// Bring the main window back, from the panel, or forward.
+    ShowWindow,
+    /// The panel icon's popup on its Inbox tab.
+    ShowInbox,
+    /// The panel icon's popup on its Sessions tab.
+    ShowSessions,
+    /// Put the icon in the panel, or take it away. While it is there, closing
+    /// the window keeps the client running in the panel. Remembered per
+    /// client.
+    TogglePanelIcon,
+    /// End the client. Sessions live on the server, so they go on.
+    Quit,
     /// Send the key that ran this to the server, for a Lua function bound to
     /// it. The server reports every such binding under this name.
     ForwardKey,
@@ -193,6 +205,11 @@ impl Action {
             "client.tabs.vertical" => Self::ToggleTabLayout,
             "session.fold" => Self::FoldSession,
             "client.notices.clear_done" => Self::ClearDone,
+            "client.window.show" => Self::ShowWindow,
+            "client.inbox.show" => Self::ShowInbox,
+            "client.sessions.show" => Self::ShowSessions,
+            "client.panel_icon.toggle" => Self::TogglePanelIcon,
+            "client.quit" => Self::Quit,
             "client.key.forward" => Self::ForwardKey,
             _ => return None,
         })
@@ -415,6 +432,26 @@ pub fn catalogue() -> Vec<Declared> {
         declare("client.notices.clear_done", "Clear Done", "App").about(
             "Take every finished program off the notification list.",
             "clear done finished notifications inbox tray bell list",
+        ),
+        declare("client.window.show", "Raise Window", "App").about(
+            "Bring the window back from the panel, or to the front.",
+            "raise restore bring back panel tray front",
+        ),
+        declare("client.inbox.show", "Show Inbox", "App").about(
+            "Open the panel icon's popup on everything that needs you.",
+            "inbox notifications popup panel tray blocked done",
+        ),
+        declare("client.sessions.show", "Show Sessions", "App").about(
+            "Open the panel icon's popup on the session list.",
+            "sessions popup panel tray list switch",
+        ),
+        declare("client.panel_icon.toggle", "Toggle Panel Icon", "App").about(
+            "Show this client in the system tray, where closing the window keeps it running, or take it away.",
+            "panel icon tray system status notifier background close hide keep running",
+        ),
+        declare("client.quit", "Quit", "App").about(
+            "End this client. Sessions keep running on the server.",
+            "quit exit close end leave",
         ),
         declare("client.undo_close", "Undo Close", "Session").about(
             "Bring back the pane, window or session closed most recently.",

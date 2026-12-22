@@ -19,6 +19,28 @@ repeat them.
 
 ---
 
+## 2026-12-21 — Keeping running in the panel means a daemon, and closing the window for real
+
+**What we found.** Wayland has no way to hide a toplevel: winit's `set_visible` does nothing
+there. So "close the window but keep running in the panel" can't be a hidden window. It has to
+be no window: iced's `daemon`, which keeps running with none open, and a window destroyed on
+close and opened again on Show. That also gets around raising: an existing window can't be
+brought forward without an activation token, and iced has no way to pass one. A new window is
+something KWin will normally focus. Two smaller findings came with the tray item. Plasma draws
+tray SVGs with QtSvg, which ignores `<mask>`, so the attention glyph's gap behind its dot is drawn
+as an open outline. `ksni`'s default tokio feature would switch the zbus that iced already builds
+(through mundy, on async-io) over to tokio, so the client uses `ksni`'s async-io feature.
+
+**Why it matters.** A daemon has more than one window, so `window::latest()` stops meaning "the
+window": once the popup exists it would point the title bar's buttons at the popup. Every window
+event also needs its window's id, or the popup's keys and size would reach the main window.
+
+**What changed.** `run_with` is an `iced::daemon` that keeps the main window's id. The window
+controls act on that id. Window events arrive as `Message::InWindow(id, …)`, and only the main
+window's reach the rest of the UI. Closing the window with the panel item on the bus destroys it
+and leaves the client running in the panel, and Raise Window opens a new one at the old size.
+While the window is in the panel, no pane counts as being looked at.
+
 ## 2026-12-19 — A wheel event's size is ours to count; the server only counts events
 
 **What we found.** Scrolling Claude Code, or anything else that asked for the mouse, raced away

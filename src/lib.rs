@@ -18,6 +18,7 @@ pub mod notices;
 pub mod actions;
 pub mod palette;
 pub mod grid;
+pub mod panel;
 pub mod panes;
 pub mod prompt;
 pub mod proto;

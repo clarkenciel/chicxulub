@@ -69,13 +69,15 @@ pub fn run_with(
     debug_overlays: bool,
     state_file: Option<std::path::PathBuf>,
 ) -> iced::Result {
-    // The window's scale factor decides how a cell rounds to device pixels,
-    // and iced only hands it over as a task, so ask as the app starts.
-    iced::application(
+    // A daemon rather than an application: the client outlives its window
+    // while the panel icon is on, and the popup is a second window.
+    iced::daemon(
         move || {
-            let scale = iced::window::latest()
-                .and_then(iced::window::scale_factor)
-                .map(Message::Rescaled);
+            let (main, opened) = iced::window::open(window_settings(system_chrome));
+            // The window's scale factor decides how a cell rounds to device
+            // pixels, and iced only hands it over as a task, so ask once the
+            // window is up.
+            let scale = opened.then(iced::window::scale_factor).map(Message::Rescaled);
             let open = capture.as_ref().and_then(|capture| capture.open.as_deref()).map(open_panel);
             let scale = match open {
                 Some(open) => Task::batch([scale, open]),
@@ -94,26 +96,25 @@ pub fn run_with(
                 std::env::var_os("HOME"),
             );
             let remembered = location.as_ref().map(|at| state::load(&at.path)).unwrap_or_default();
-            (
-                App::new(endpoint.clone())
-                    .with_state(location, remembered)
-                    .requesting(session.clone())
-                    .with_system_chrome(system_chrome)
-                    .with_debug_overlays(debug_overlays),
-                scale,
-            )
+            let mut app = App::new(endpoint.clone())
+                .with_state(location, remembered)
+                .requesting(session.clone())
+                .with_system_chrome(system_chrome)
+                .with_debug_overlays(debug_overlays);
+            app.main_window = Some(main);
+            // A screenshot run is not a session at the desktop: it puts
+            // nothing in the panel.
+            app.panel_icon_wanted &= capture.is_none();
+            (app, scale)
         },
         App::update,
-        App::view,
+        App::view_window,
     )
         .default_font(crate::theme::FONT_SANS)
         .subscription(App::subscription)
-        .title(App::title)
-        .theme(|_: &App| iced::Theme::Dark)
+        .title(App::title_window)
+        .theme(|_: &App, _| iced::Theme::Dark)
         .antialiasing(true)
-        // Closing is ours to finish, so that state is written first.
-        .exit_on_close_request(false)
-        .window(window_settings(system_chrome))
         .style(move |_: &App, theme: &iced::Theme| {
             let mut style = iced::theme::Base::base(theme);
             // The window ground is painted by the view, translucent; the
@@ -376,6 +377,20 @@ pub struct App {
     state_dirty: bool,
     /// The pane last seen with focus, so that moving focus is noticed once.
     last_focused: Option<String>,
+    /// The main window, while it is open. `None` while the client runs in
+    /// the panel with its window closed, and in an app a test builds.
+    main_window: Option<iced::window::Id>,
+    /// Whether the panel icon is to be shown: on unless the person turned it
+    /// off (remembered per client), and never for a screenshot run.
+    panel_icon_wanted: bool,
+    /// The panel icon, once it is on the bus. While it is, closing the
+    /// window keeps the client running in the panel.
+    panel_icon: Option<crate::panel::Handle>,
+    /// What the icon was last told to show, so it is told only of changes.
+    panel_shown: Option<crate::panel::Shown>,
+    /// The window was closed into the panel: no pane is being looked at, so
+    /// none is spared a notice for having focus.
+    in_panel: bool,
 }
 
 /// A search of one pane. The pane is named here rather than read from the
@@ -490,6 +505,13 @@ pub enum Message {
     Captured,
     /// The window was asked to close, by the compositor or its own frame.
     CloseRequested,
+    /// Something that happened in one window: its keys, its size, a request
+    /// to close it. Only the main window's reach the rest of the UI.
+    InWindow(iced::window::Id, Box<Message>),
+    /// A window has gone, however it went.
+    WindowClosed(iced::window::Id),
+    /// What the panel icon heard.
+    Panel(crate::panel::Event),
     /// What has been typed into the rename field.
     RenameTyped(String),
     OpenSettings,
@@ -661,6 +683,13 @@ impl App {
             state_location: None,
             state_dirty: false,
             last_focused: None,
+            main_window: None,
+            // Off for an app a test builds: only `run_with` puts one in the
+            // panel.
+            panel_icon_wanted: false,
+            panel_icon: None,
+            panel_shown: None,
+            in_panel: false,
         }
     }
 
@@ -671,6 +700,7 @@ impl App {
     pub fn with_state(mut self, location: Option<state::Location>, state: state::State) -> Self {
         self.sidebar_open = !state.sidebar_collapsed;
         self.vertical_tabs = state.vertical_tabs;
+        self.panel_icon_wanted = !state.panel_icon_off;
         self.state = state;
         self.state_location = location;
         self
@@ -789,7 +819,7 @@ impl App {
     /// per block, not "at startup", because background sessions arrive lazily
     /// and a pane can first be seen long after the window opened.
     fn sync_pane_notices(&mut self) {
-        let focused = self.focused_block().map(str::to_owned);
+        let focused = self.focused_block().filter(|_| !self.in_panel).map(str::to_owned);
         let mut panes = Vec::new();
         // Gone blocks must not be remembered: the set would only grow.
         self.seen_calm.retain(|id| self.info.contains_key(id));
@@ -858,7 +888,8 @@ impl App {
         if self.panel.is_some() || self.prompt.is_some() {
             self.menu = None;
         }
-        task
+        // The panel icon shows what the bell does, so it follows every change.
+        Task::batch([task, self.sync_panel_icon()])
     }
 
     fn step(&mut self, message: Message) -> Task<Message> {
@@ -1158,24 +1189,29 @@ impl App {
                     self.fly_hover = None;
                 }
             }
-            Message::WindowMinimize => {
-                return iced::window::latest().and_then(|id| iced::window::minimize(id, true));
-            }
-            Message::WindowMaximize => {
-                return iced::window::latest().and_then(iced::window::toggle_maximize);
-            }
-            Message::WindowClose => {
-                self.save_state_now();
-                return iced::window::latest().and_then(iced::window::close);
-            }
-            Message::WindowDrag => return iced::window::latest().and_then(iced::window::drag),
-            Message::WindowMenu => {
-                return iced::window::latest().and_then(iced::window::show_system_menu);
-            }
+            // The window controls act on the main window by its id, never on
+            // whichever window is newest: that may be the popup.
+            Message::WindowMinimize => return self.on_main(|id| iced::window::minimize(id, true)),
+            Message::WindowMaximize => return self.on_main(iced::window::toggle_maximize),
+            Message::WindowClose => return self.close_main(),
+            Message::WindowDrag => return self.on_main(iced::window::drag),
+            Message::WindowMenu => return self.on_main(iced::window::show_system_menu),
             Message::WindowResize(direction) => {
-                return iced::window::latest()
-                    .and_then(move |id| iced::window::drag_resize(id, direction));
+                return self.on_main(move |id| iced::window::drag_resize(id, direction));
             }
+            Message::InWindow(id, message) => {
+                if Some(id) == self.main_window {
+                    return self.step(*message);
+                }
+            }
+            Message::WindowClosed(id) => {
+                if Some(id) == self.main_window {
+                    self.main_window = None;
+                    self.in_panel = true;
+                    self.sync_pane_notices();
+                }
+            }
+            Message::Panel(event) => return self.panel_event(event),
             Message::SelectSession(session_id) => {
                 self.send(Command::SelectSession(session_id));
             }
@@ -1235,10 +1271,11 @@ impl App {
             // nothing unless it outlived the timer. The save is synchronous
             // and happens before the exit is returned, so the file is whole
             // and reflects the app as it stood at the capture.
-            Message::CloseRequested | Message::Captured => {
+            Message::Captured => {
                 self.save_state_now();
                 return iced::exit();
             }
+            Message::CloseRequested => return self.close_main(),
             Message::Backend(backend::Event::Prompt(prompt)) => {
                 // The server asks another app when this one is already
                 // showing a question, so there should never be two; if there
@@ -1825,6 +1862,105 @@ impl App {
     /// this client's own and never reaches the server, and the clipboard is
     /// something only the client can read. Everything else is a session
     /// method, which the backend sends in order with the keys around it.
+    /// A task on the main window, or none while it is closed.
+    fn on_main<T: Send + 'static>(&self, task: impl FnOnce(iced::window::Id) -> Task<T>) -> Task<T> {
+        self.main_window.map(task).unwrap_or_else(Task::none)
+    }
+
+    /// Closing the main window: what has changed is written first. With the
+    /// panel icon on the bus, the window goes and the client stays, live, in
+    /// the panel; without it, closing quits, as it always has.
+    fn close_main(&mut self) -> Task<Message> {
+        self.save_state_now();
+        if self.panel_icon.is_none() {
+            return iced::exit();
+        }
+        let Some(id) = self.main_window.take() else { return Task::none() };
+        self.in_panel = true;
+        // Nothing that belongs to the window outlives it.
+        self.menu = None;
+        self.tray_open = false;
+        self.drag = None;
+        self.hover = None;
+        self.sync_pane_notices();
+        iced::window::close(id)
+    }
+
+    /// Brings the main window back from the panel, at the size it had, or
+    /// forward if it is open.
+    ///
+    /// A window cannot be hidden on Wayland, so one that was closed into the
+    /// panel is opened again. A new window is also what KWin lets come
+    /// forward: an open one cannot be raised without an activation token,
+    /// and iced has no way to hand one over (see the notifications plan).
+    fn show_main(&mut self) -> Task<Message> {
+        if let Some(id) = self.main_window {
+            return iced::window::minimize(id, false).chain(iced::window::gain_focus(id));
+        }
+        let mut settings = window_settings(self.system_chrome);
+        if self.window.width > 0.0 && self.window.height > 0.0 {
+            settings.size = self.window;
+        }
+        let (id, opened) = iced::window::open(settings);
+        self.main_window = Some(id);
+        self.in_panel = false;
+        self.sync_pane_notices();
+        opened.then(iced::window::scale_factor).map(Message::Rescaled)
+    }
+
+    /// What the panel icon heard.
+    fn panel_event(&mut self, event: crate::panel::Event) -> Task<Message> {
+        use crate::panel::Event;
+        match event {
+            Event::Ready(handle) => {
+                self.panel_icon = Some(handle);
+                // Told what to show as this update ends.
+                self.panel_shown = None;
+            }
+            Event::Unavailable(why) => {
+                eprintln!("chicxulub: no panel icon ({why}); closing the window will quit");
+                self.panel_icon = None;
+            }
+            Event::Activate => return self.act(Action::ShowInbox),
+            Event::SecondaryActivate => return self.act(Action::ShowWindow),
+            // Every menu item is an action. Those that act on the window
+            // bring it back first, so their result can be seen.
+            Event::Perform(action) => {
+                let shown = match action {
+                    Action::NewSession | Action::Settings => self.show_main(),
+                    _ => Task::none(),
+                };
+                return Task::batch([shown, self.act(action)]);
+            }
+        }
+        Task::none()
+    }
+
+    /// Tells the panel icon what to show, when that has changed.
+    fn sync_panel_icon(&mut self) -> Task<Message> {
+        let Some(handle) = self.panel_icon.clone() else { return Task::none() };
+        let shown = crate::panel::shown(&self.notices, &self.host);
+        if self.panel_shown.as_ref() == Some(&shown) {
+            return Task::none();
+        }
+        self.panel_shown = Some(shown.clone());
+        Task::future(handle.show(shown)).discard()
+    }
+
+    /// A window's view, for the daemon: the main window's is [`App::view`].
+    pub fn view_window(&self, window: iced::window::Id) -> Element<'_, Message> {
+        if Some(window) == self.main_window {
+            self.view()
+        } else {
+            iced::widget::Space::new().into()
+        }
+    }
+
+    /// A window's title, for the daemon: the main window's is [`App::title`].
+    pub fn title_window(&self, window: iced::window::Id) -> String {
+        if Some(window) == self.main_window { self.title() } else { "chicxulub".to_owned() }
+    }
+
     fn act(&mut self, action: Action) -> Task<Message> {
         match action {
             Action::Paste => return iced::clipboard::read().map(Message::Pasted),
@@ -1900,6 +2036,29 @@ impl App {
             }
             Action::ClearDone => {
                 self.notices.clear_all_done();
+            }
+            Action::ShowWindow => return self.show_main(),
+            // Until the popup exists, the window's own bell tray is the inbox.
+            Action::ShowInbox => {
+                let shown = self.show_main();
+                self.panel = None;
+                self.tray_open = true;
+                return shown;
+            }
+            Action::ShowSessions => return self.show_main(),
+            Action::TogglePanelIcon => {
+                self.panel_icon_wanted = !self.panel_icon_wanted;
+                self.state.panel_icon_off = !self.panel_icon_wanted;
+                self.state_dirty = true;
+                if !self.panel_icon_wanted {
+                    // The subscription stops, and takes the item off the bus.
+                    self.panel_icon = None;
+                    self.panel_shown = None;
+                }
+            }
+            Action::Quit => {
+                self.save_state_now();
+                return iced::exit();
             }
             Action::FoldSession => {
                 let current = self.current_session.clone();
@@ -3283,7 +3442,7 @@ impl App {
 
         // Keys are listened for globally: the canvas has no focus of its own,
         // and every key belongs to the focused terminal.
-        let events = iced::event::listen_with(|event, _status, _window| match event {
+        let events = iced::event::listen_with(|event, _status, window| match event {
             iced::Event::Keyboard(iced::keyboard::Event::KeyPressed {
                 key,
                 physical_key,
@@ -3311,7 +3470,10 @@ impl App {
                 Some(Message::WindowResized(size))
             }
             _ => None,
-        });
+        }
+        // Each window's own: the popup's keys and size are not the main
+        // window's.
+        .map(|message| Message::InWindow(window, Box::new(message))));
 
         // A drag held past the pane's edge keeps scrolling while the pointer
         // is still, so it needs a clock; nothing else does.
@@ -3326,7 +3488,19 @@ impl App {
         let matching = Subscription::run(matcher::stream).map(Message::Matcher);
 
         // A close request is the last chance to write what has changed.
-        let closing = iced::window::close_requests().map(|_| Message::CloseRequested);
+        let closing = Subscription::batch([
+            iced::window::close_requests()
+                .map(|window| Message::InWindow(window, Box::new(Message::CloseRequested))),
+            iced::window::close_events().map(Message::WindowClosed),
+        ]);
+
+        // The panel icon, for as long as it is wanted: dropping the
+        // subscription takes it off the bus.
+        let panel = if self.panel_icon_wanted {
+            Subscription::run(crate::panel::stream).map(Message::Panel)
+        } else {
+            Subscription::none()
+        };
 
         // State that has changed is written on a slow clock, so that a crash
         // loses little and a burst of changes is one write. The clock only
@@ -3337,7 +3511,7 @@ impl App {
             Subscription::none()
         };
 
-        Subscription::batch([backend, events, tick, matching, closing, saving])
+        Subscription::batch([backend, events, tick, matching, closing, saving, panel])
     }
 
     fn send(&self, command: Command) {
@@ -3759,6 +3933,9 @@ fn window_settings(system_chrome: bool) -> iced::window::Settings {
         transparent: !system_chrome,
         blur: !system_chrome,
         icon: window_icon(),
+        // Closing is ours to finish: state is written first, and with the
+        // panel icon on the client goes on running without the window.
+        exit_on_close_request: false,
         // The compositor matches the window to chicxulub.desktop by this id
         // (Wayland app_id, or the X11 WM class), which is what puts the icon
         // in the task switcher and attributes notifications.
@@ -4579,5 +4756,69 @@ mod tests {
         let floating = labels(&rig.app, "b4");
         assert!(floating.iter().any(|label| label == "Dock pane"), "{floating:?}");
         assert!(!floating.iter().any(|label| label == "Float pane"), "{floating:?}");
+    }
+
+    /// An app with a main window and the panel icon on the bus.
+    fn in_the_panel_ready(app: &mut App) -> iced::window::Id {
+        let main = iced::window::Id::unique();
+        app.main_window = Some(main);
+        let _ = app.update(Message::Panel(crate::panel::Event::Ready(crate::panel::Handle::detached())));
+        main
+    }
+
+    #[test]
+    fn closing_with_the_panel_icon_keeps_the_client_running_in_the_panel() {
+        let mut app = App::new("unix:///none".to_owned());
+        let main = in_the_panel_ready(&mut app);
+        let _ = app.update(Message::InWindow(main, Box::new(Message::CloseRequested)));
+        assert_eq!(app.main_window, None, "the window goes");
+        assert!(app.in_panel, "and the client stays");
+        let _ = app.update(Message::Perform(Action::ShowWindow));
+        assert!(app.main_window.is_some_and(|id| id != main), "showing it opens a new window");
+        assert!(!app.in_panel);
+    }
+
+    #[test]
+    fn without_the_panel_icon_closing_quits_as_it_always_has() {
+        let mut app = App::new("unix:///none".to_owned());
+        let main = iced::window::Id::unique();
+        app.main_window = Some(main);
+        let _ = app.update(Message::InWindow(main, Box::new(Message::CloseRequested)));
+        assert_eq!(app.main_window, Some(main), "nothing is hidden: the client exits");
+        assert!(!app.in_panel);
+    }
+
+    #[test]
+    fn another_windows_close_request_is_not_the_main_windows() {
+        let mut app = App::new("unix:///none".to_owned());
+        let main = in_the_panel_ready(&mut app);
+        let _ = app.update(Message::InWindow(iced::window::Id::unique(), Box::new(Message::CloseRequested)));
+        assert_eq!(app.main_window, Some(main));
+    }
+
+    #[test]
+    fn in_the_panel_no_pane_is_being_looked_at() {
+        let mut rig = Rig::with_sessions();
+        let main = in_the_panel_ready(&mut rig.app);
+        report(&mut rig.app, "b1", State::Working);
+        report(&mut rig.app, "b1", State::Blocked);
+        assert!(!rig.app.notices.lit(), "the focused pane is being looked at");
+        rig.send(Message::InWindow(main, Box::new(Message::CloseRequested)));
+        assert!(rig.app.notices.lit(), "until the window is in the panel");
+        rig.send(Message::Perform(Action::ShowWindow));
+        assert!(!rig.app.notices.lit(), "and back again once it is shown");
+    }
+
+    #[test]
+    fn the_panel_icon_choice_is_remembered_and_turning_it_off_lets_go_of_the_icon() {
+        let mut app = App::new("unix:///none".to_owned()).with_state(None, state::State::default());
+        assert!(app.panel_icon_wanted, "on by default");
+        let _ = in_the_panel_ready(&mut app);
+        let _ = app.update(Message::Perform(Action::TogglePanelIcon));
+        assert!(!app.panel_icon_wanted);
+        assert!(app.panel_icon.is_none(), "so closing quits again");
+        assert!(app.state.panel_icon_off, "and the choice is kept");
+        let off = state::State { panel_icon_off: true, ..state::State::default() };
+        assert!(!App::new("unix:///none".to_owned()).with_state(None, off).panel_icon_wanted);
     }
 }
