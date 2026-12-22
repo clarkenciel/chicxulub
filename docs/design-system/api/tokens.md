@@ -210,5 +210,5 @@ padding: var(--space-1);
 
 | token | value | usage |
 | --- | --- | --- |
-| `--opacity-hidden` | 0.6 | A minimized floating layer's tab entry and stale records. |
+| `--opacity-hidden` | 0.6 | Stale records. |
 | `--opacity-disabled` | 0.3 | Disabled buttons and actions that do not apply. |

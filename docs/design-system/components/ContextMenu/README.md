@@ -8,11 +8,12 @@ The right-click menu. One look everywhere; what it lists depends on what was cli
 
 ## What each menu offers
 
-- **Pane (terminal area):** Copy (when there's a selection), Paste, Select all · Split right, Split down, Zoom pane, Float pane (Dock pane on a floating pane; neither on the layout's last pane), New floating pane · Find…, Reset terminal · Close pane.
+- **Pane (terminal area):** Copy (when there's a selection), Paste, Select all · Split right, Split down, Zoom pane, Float pane (Dock pane on a floating pane; neither on the layout's last pane), Minimize pane (floating panes only), New floating pane · Find…, Reset terminal · Close pane.
 - **Link or path under the pointer:** Open link, Copy link, placed above the pane items when both apply, under a caption with the link's real target (see Terminal). A link the client refuses to open keeps Copy link and shows Open link disabled.
 - **Pane header:** the pane items from Split right down, plus Rename….
 - **Session row (VerticalTabs, expanded or the rail; the HorizontalTabs picker and its menu rows):** New tab, Rename… · Move up, Move down · Close session.
 - **Tab row (a window under a session, in the rail's tab selector, or a HorizontalTabs tab):** Focus, Rename…, Move to session… (opens the palette) · Close.
+- **Minimized pane (a MinimizedShelf entry):** Restore pane, Dock pane, Restore all panes · Rename… · Close pane.
 - **Notice or tray row:** its action, Dismiss, and Copy message.
 - **Title bar empty space:** not ours. Right-click asks KWin for its own window menu (`show_window_menu`), so move, resize, keep-above and desktops behave like every other window.
 - **Text fields** (palette, prompts): the standard cut, copy, paste and select-all menu.

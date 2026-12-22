@@ -92,6 +92,7 @@ Weights are 400 for text, 600 for titles, 700 for headings and bold terminal tex
 ## Layout
 
 - The title bar runs across the top: the host dot, the session picker and the selected session's tabs on the left (HorizontalTabs), then the bell, the palette button and window controls. A setting moves sessions and tabs to the VerticalTabs sidebar instead; only one of the two shows. HorizontalTabs is the default.
+- While the active window has minimized floating panes, the MinimizedShelf sits under the pane area and takes 34px from it.
 - Notices float in the window's bottom-right corner over the panes; the layout never moves for them. The bell beside the palette button keeps every notice that is still relevant, dismissed or not.
 - The pane area fills the rest, `pane-gap` from every edge. Each block's rectangle is its layout `rect` × the pane area, minus half a gap on each shared edge, snapped to device pixels.
 - The command palette and prompts open centred near the top, `palette-width` wide.
@@ -102,7 +103,7 @@ Weights are 400 for text, 600 for titles, 700 for headings and bold terminal tex
 - **Zoomed:** the pane fills the window with a double border.
 - **Owned elsewhere:** a dashed `Size from <client>` chip in the header; clicking it takes ownership.
 - **Connection lost:** the host dot becomes a `danger` ring and a danger `Notice` appears. Panes stay readable and stop taking input.
-- **Disabled:** `opacity-disabled`. **Minimized layers, stale records:** `opacity-hidden`.
+- **Disabled:** `opacity-disabled`. **Stale records:** `opacity-hidden`. **Minimized layers:** not drawn; each waits on the MinimizedShelf, at full contrast.
 - **Motion:** none. Nothing loops or pulses, and the palette and prompts appear without animation. A status changes by redrawing, not by moving.
 
 ## Components
@@ -112,6 +113,7 @@ Weights are 400 for text, 600 for titles, 700 for headings and bold terminal tex
 - **PanelIcon**: the Plasma system tray item and its popup. Built, except typing into the preview.
 - **VerticalTabs**: the window list as a sidebar, expanded (a tree of windows and panes) or collapsed (a rail of window numbers).
 - **Pane**, **SplitLayout**, **FloatingLayer**: blocks, how they tile and resize, and floating layers.
+- **MinimizedShelf**: the row under the panes that holds minimized floating layers. Decided, not built.
 - **StatusBadge**, **BlockedIcon** and **Notice**: what is happening, from quietest to loudest.
 - **CommandPalette** and **Prompt**: actions from `client.keymap` and questions from Lua actions.
 - **Button** and **Kbd**.
@@ -122,7 +124,7 @@ All of them are plain HTML and CSS in `components/bundle.css`, written as the re
 
 ## Iconography
 
-The client draws every control icon from one family, **Icons**: a 16-unit grid with 1.75 round-capped strokes in `currentColor`, at 16px everywhere (12px only for the VerticalTabs row actions). That covers plus, close, the fold chevrons, the sidebar toggle, split right and down, zoom, the bell and the `>_` palette. Never type a glyph in place of one (`+`, `×`, `⌕`). Two sets stand apart on purpose. The window buttons match the system decoration, and the status icons (WorkingIcon, BlockedIcon, the check, the error ×) are filled pops. Programs get no icon: sidebar rows and pane headers name them in words. The app itself has one mark, the AppIcon; in the UI the name is set in type.
+The client draws every control icon from one family, **Icons**: a 16-unit grid with 1.75 round-capped strokes in `currentColor`, at 16px everywhere (12px only for the VerticalTabs row actions and MinimizedShelf entries). That covers plus, close, the fold chevrons, the sidebar toggle, split right and down, zoom, minimize, the bell and the `>_` palette. Never type a glyph in place of one (`+`, `×`, `⌕`). Two sets stand apart on purpose. The window buttons match the system decoration, and the status icons (WorkingIcon, BlockedIcon, the check, the error ×) are filled pops. Programs get no icon: sidebar rows and pane headers name them in words. The app itself has one mark, the AppIcon; in the UI the name is set in type.
 
 ## Voice
 
@@ -130,10 +132,11 @@ Short, sentence case, and say what happens: "Split pane right", "Restore", "Size
 
 ## Decisions
 
-Both decided by danny on 2026-12-19. Both are built.
+Decided by danny, the first two on 2026-12-19 and the third on 2026-12-21. The first two are built.
 
 1. **Horizontal tabs are the default**: sessions and tabs in the title bar, with VerticalTabs as a setting. Built.
 2. **Closing the window keeps the app running in the panel** while the tray icon is on; Quit in the tray menu ends the client. Built: Toggle Panel Icon turns the icon off, and closing then quits.
+3. **Minimized floating panes wait on a shelf under the panes** (MinimizedShelf), chosen over a title bar button and entries beside the tab. The cost accepted with it: the terminals give up 34px while anything is minimized. Not built yet.
 
 ## Learned from building it
 

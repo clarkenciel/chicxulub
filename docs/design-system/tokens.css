@@ -106,7 +106,7 @@
   --palette-width: 560px; /* The command palette and prompts. */
   --notice-width: 360px; /* Fixed width of a floating Notice. Long text truncates to one line until the notice is expanded. */
   --tab-max-width: 240px; /* A tab's widest; longer titles end in an ellipsis. */
-  --opacity-hidden: 0.6; /* A minimized floating layer's tab entry and stale records. */
+  --opacity-hidden: 0.6; /* Stale records. */
   --opacity-disabled: 0.3; /* Disabled buttons and actions that do not apply. */
   --font-sans: "Noto Sans", system-ui, sans-serif;
   --font-mono: Hack, "Noto Sans Mono", monospace;
