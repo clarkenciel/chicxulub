@@ -112,6 +112,9 @@ pub enum Action {
     ToggleTabLayout,
     /// Fold the shown session's windows away in the sidebar, or unfold them.
     FoldSession,
+    /// Take every done row off the notification list, until its pane is
+    /// done again. The UI's own, like the list.
+    ClearDone,
     /// Send the key that ran this to the server, for a Lua function bound to
     /// it. The server reports every such binding under this name.
     ForwardKey,
@@ -189,6 +192,7 @@ impl Action {
             "client.sidebar.toggle" => Self::ToggleSidebar,
             "client.tabs.vertical" => Self::ToggleTabLayout,
             "session.fold" => Self::FoldSession,
+            "client.notices.clear_done" => Self::ClearDone,
             "client.key.forward" => Self::ForwardKey,
             _ => return None,
         })
@@ -407,6 +411,10 @@ pub fn catalogue() -> Vec<Declared> {
         declare("session.fold", "Fold Session", "Session").about(
             "Hide the shown session's windows in the sidebar, or show them again.",
             "fold unfold collapse expand tree sidebar session tabs",
+        ),
+        declare("client.notices.clear_done", "Clear Done", "App").about(
+            "Take every finished program off the notification list.",
+            "clear done finished notifications inbox tray bell list",
         ),
         declare("client.undo_close", "Undo Close", "Session").about(
             "Bring back the pane, window or session closed most recently.",

@@ -50,9 +50,9 @@ Decided (danny, 2026-12-19): while the panel icon is on, closing the main window
 
 One list, two views. The Notices model is the only source. The bell's panel is the small view inside the window, and the popup is the larger view with a preview. Both list the same rows in the same order with the same actions, and clearing a row in one view clears it in the other. Taking this on changes the model in three ways:
 
-1. **Error panes join the list** as a pane cause, with the same rules as blocked ones (open question 5 in the notifications plan).
-2. **Done panes join the list.** They stay until the pane is focused or you clear them, which matches StatusBadge's "until the pane is focused". They are listed but never light the bell or the icon. The bell's panel shows them under a Done heading.
-3. **"Clear" applies only to Done rows.** A row under Needs you leaves only when its cause clears, so the list still describes the present and isn't a log. This is why there's "Clear done" instead of Zellij's "Clear all notifications".
+1. **Error panes join the list** as a pane cause, with the same rules as blocked ones (open question 5 in the notifications plan). Built.
+2. **Done panes join the list.** They stay until the pane is focused or you clear them, which matches StatusBadge's "until the pane is focused". They are listed but never light the bell or the icon. The bell's panel shows them under a Done heading. Built.
+3. **"Clear" applies only to Done rows.** A row under Needs you leaves only when its cause clears, so the list still describes the present and isn't a log. This is why there's "Clear done" instead of Zellij's "Clear all notifications". Built, as the Clear Done action (`client.notices.clear_done`).
 
 ## Building it (notes, unverified)
 

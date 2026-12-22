@@ -794,13 +794,14 @@ impl App {
         // Gone blocks must not be remembered: the set would only grow.
         self.seen_calm.retain(|id| self.info.contains_key(id));
         for (block_id, info) in &self.info {
-            let Some((state, status)) = crate::panes::rolled_up(info).filter(|(state, _)| state.wants_attention())
-            else {
-                // Recorded on the pass where it is calm, so that the pass
-                // where it blocks or fails can tell it was watched.
+            let listed = crate::panes::rolled_up(info)
+                .filter(|(state, _)| state.wants_attention() || *state == State::Done);
+            // Recorded on the pass where it is calm (done counts), so that the
+            // pass where it blocks or fails can tell it was watched.
+            if !listed.as_ref().is_some_and(|(state, _)| state.wants_attention()) {
                 self.seen_calm.insert(block_id.clone());
-                continue;
-            };
+            }
+            let Some((state, status)) = listed else { continue };
             let located = self.locate(block_id);
             let on_screen = located.as_ref().is_some_and(|(session, _)| *session == self.current_session);
             let session = located
@@ -1897,6 +1898,9 @@ impl App {
                 // The pane area is a different shape now.
                 self.push_sizes();
             }
+            Action::ClearDone => {
+                self.notices.clear_all_done();
+            }
             Action::FoldSession => {
                 let current = self.current_session.clone();
                 if !self.folded.remove(&current) {
@@ -2616,7 +2620,21 @@ impl App {
         match message {
             Msg::Toggle(cause) => self.notices.toggle(&cause),
             Msg::Dismiss(cause) => self.notices.dismiss(&cause),
-            Msg::Restore(cause) => self.notices.restore(&cause),
+            // A done row has no corner to go back to: its title goes to the
+            // pane, which is also what sees it.
+            Msg::Restore(cause) => match self
+                .notices
+                .get(&cause)
+                .filter(|notice| notice.is_done())
+                .map(|notice| notice.block_id().map(str::to_owned))
+            {
+                Some(block_id) => {
+                    if let Some(place) = block_id.and_then(|id| self.pane_place(&id)) {
+                        self.go_to(&place);
+                    }
+                }
+                None => self.notices.restore(&cause),
+            },
             Msg::Act(cause) => {
                 let action = self.notices.get(&cause).and_then(|notice| notice.content.action.clone());
                 match action {
@@ -2632,6 +2650,9 @@ impl App {
                         if let Some(place) = self.pane_place(&block_id) {
                             self.go_to(&place);
                         }
+                    }
+                    Some((_, notices::Do::Clear)) => {
+                        self.notices.clear_done(&cause);
                     }
                     None => {}
                 }
@@ -2706,7 +2727,7 @@ impl App {
         let corner = if integrated { crate::theme::metrics::RADIUS_PANE } else { 0.0 };
         let gap = crate::theme::space::S2;
         let palette_key = self.palette_key();
-        let has_notices = !self.notices.is_empty();
+        let has_notices = self.notices.lit();
         fn on_ground(content: Element<'_, Message>, ground: iced::Color, corner: f32) -> Element<'_, Message> {
             iced::widget::container(content)
                 .width(Length::Fill)
@@ -3859,6 +3880,7 @@ mod tests {
         match state {
             State::Blocked => "blocked",
             State::Working => "working",
+            State::Done => "done",
             _ => "idle",
         }
     }
@@ -3874,6 +3896,22 @@ mod tests {
         report(&mut app, "b1", State::Blocked);
         assert_eq!(app.notices.len(), 1, "in the tray, so the bell is lit");
         assert_eq!(toasts(&app), 0);
+    }
+
+    #[test]
+    fn a_done_pane_is_a_done_row_that_clear_done_takes_away() {
+        let mut app = App::new("unix:///none".to_owned());
+        background_session(&mut app, &["b1", "b2"]);
+        report(&mut app, "b1", State::Working);
+        report(&mut app, "b1", State::Done);
+        report(&mut app, "b2", State::Blocked);
+        assert_eq!(app.notices.done().count(), 1, "listed under Done");
+        assert_eq!(toasts(&app), 0, "and never toasted");
+        let _ = app.update(Message::Perform(Action::ClearDone));
+        assert_eq!(app.notices.done().count(), 0);
+        assert!(app.notices.lit(), "the blocked pane is still there");
+        report(&mut app, "b1", State::Done);
+        assert_eq!(app.notices.done().count(), 0, "cleared until it is done again");
     }
 
     #[test]

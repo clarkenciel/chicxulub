@@ -24,6 +24,17 @@
 //!   disconnect is a new notice, because the reconnect between them cleared the
 //!   first). Nothing reopens on its own otherwise.
 //! - [`Notices::clear`] removes it from the corner and the tray together.
+//!
+//! # Done rows
+//!
+//! A pane whose program is done is listed too, under its own Done heading
+//! after everything that needs the person (the PanelIcon card's "one list,
+//! two views"). A done row is never news: it never shows in the corner and
+//! never lights the bell. It stays until the pane is focused or the person
+//! clears it, and comes back only once the program has done something else
+//! and is done again. "Clear" is for done rows alone: a row that needs the
+//! person leaves only when its cause does, so the list stays a picture of
+//! the present rather than a log.
 
 use crate::blockinfo::State;
 use crate::components::{self, Button};
@@ -31,12 +42,13 @@ use crate::icons::{self, Glyph};
 use crate::menu::{self, Target};
 use crate::panes::Swap;
 use crate::theme::{
-    self, BODY, HardShadow, PANE_TITLE, Theme as Tokens, metrics, space,
+    self, BODY, HardShadow, PANE_TITLE, SMALL, Theme as Tokens, metrics, space,
 };
 use crate::ui::Message;
 use iced::font::Weight;
 use iced::widget::{Space, button, column, container, mouse_area, rich_text, row, span, stack, text};
 use iced::{Alignment, Background, Border, Color, Element, Font, Length, Padding, Pixels};
+use std::collections::HashSet;
 
 /// Why a notice exists. Two notices never share one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -46,8 +58,8 @@ pub enum Cause {
     /// One restart of the server, named by the new `instance_id`.
     Restart(String),
     /// Something about one pane, named by its block id: that it is blocked
-    /// and waiting for the person, or that it reported an error (see
-    /// [`Notices::sync_panes`]).
+    /// and waiting for the person, that it reported an error, or that its
+    /// program is done (see [`Notices::sync_panes`]).
     ///
     /// TODO: the design's "this pane may not match the server" needs a way to
     /// know the grid has drifted, which the client cannot tell today; do not
@@ -66,6 +78,8 @@ pub enum Do {
     /// not on screen. Nothing clears the notice here: it clears once the pane
     /// has focus, which is when the person has actually arrived.
     GoToPane(String),
+    /// Take a done row off the list. Only a done row has it.
+    Clear,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,6 +87,9 @@ pub enum Kind {
     Default,
     /// Connection lost, server refused: opens expanded, in `danger`.
     Danger,
+    /// A pane whose program is done: listed under Done, never in the corner,
+    /// and never a reason for the bell.
+    Done,
 }
 
 /// What a notice says. Posting the same cause again replaces all of it.
@@ -98,6 +115,30 @@ pub struct Notice {
 }
 
 impl Notice {
+    /// Whether it is a done row rather than something that needs the person.
+    pub fn is_done(&self) -> bool {
+        self.content.kind == Kind::Done
+    }
+
+    /// The block a pane notice is about.
+    pub fn block_id(&self) -> Option<&str> {
+        match &self.cause {
+            Cause::Pane(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    /// Where it sits in the list: blocked panes, then errors, then every
+    /// other notice, then done rows. Lower comes first.
+    fn group(&self) -> u8 {
+        match (&self.cause, self.content.kind) {
+            (_, Kind::Done) => 3,
+            (Cause::Pane(_), Kind::Default) => 0,
+            (Cause::Pane(_), Kind::Danger) => 1,
+            _ => 2,
+        }
+    }
+
     /// The title as one line of plain text.
     pub fn title(&self) -> String {
         let Content { lead, text, .. } = &self.content;
@@ -113,6 +154,10 @@ impl Notice {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Notices {
     items: Vec<Notice>,
+    /// Done panes the person has seen, by focusing them or clearing their
+    /// row. Each is forgotten once its pane is no longer done, so finishing
+    /// again lists it again.
+    done_seen: HashSet<String>,
 }
 
 impl Notices {
@@ -139,7 +184,7 @@ impl Notices {
             Some(notice) => notice.content = content,
             None => self.items.push(Notice {
                 cause,
-                shown,
+                shown: shown && content.kind != Kind::Done,
                 expanded: content.kind == Kind::Danger,
                 content,
             }),
@@ -168,9 +213,10 @@ impl Notices {
         }
     }
 
-    /// A tray row's title: back in the corner, expanded.
+    /// A tray row's title: back in the corner, expanded. A done row never goes
+    /// to the corner.
     pub fn restore(&mut self, cause: &Cause) {
-        if let Some(notice) = self.get_mut(cause) {
+        if let Some(notice) = self.get_mut(cause).filter(|notice| !notice.is_done()) {
             notice.shown = true;
             notice.expanded = true;
         }
@@ -179,16 +225,34 @@ impl Notices {
     /// Brings the pane notices in line with what the panes are doing.
     ///
     /// The tray holds exactly the panes that are blocked or in error right
-    /// now, so this is a reconciliation rather than a stream of events: it is
-    /// safe to call after any change and does nothing when nothing changed. A
-    /// pane is *wanted* when it wants the person and is not the one the person
-    /// is looking at. Every pane notice that is not wanted is cleared (calm
-    /// again, gone, or arrived at), and a wanted one is posted only when it is new or its words
-    /// changed, so a repeated status neither churns nor reopens a dismissed
-    /// notice.
+    /// now, and the done ones not yet seen, so this is a reconciliation rather
+    /// than a stream of events: it is safe to call after any change and does
+    /// nothing when nothing changed. A pane is *wanted* when it wants the
+    /// person, or is done and unseen, and is not the one the person is looking
+    /// at. Every pane notice that is not wanted is cleared (calm again, gone,
+    /// or arrived at), and a wanted one is posted only when it is new or its
+    /// words changed, so a repeated status neither churns nor reopens a
+    /// dismissed notice.
+    ///
+    /// `panes` must name every pane that is blocked, in error or done: a done
+    /// pane left out counts as no longer done.
     pub fn sync_panes(&mut self, panes: &[PaneState]) {
-        let wanted: Vec<&PaneState> =
-            panes.iter().filter(|pane| pane.state.wants_attention() && !pane.focused).collect();
+        // A pane that is not done any more is forgotten, so finishing again
+        // lists it again, and the one being looked at is seen.
+        self.done_seen
+            .retain(|id| panes.iter().any(|pane| pane.block_id == *id && pane.state == State::Done));
+        for pane in panes.iter().filter(|pane| pane.state == State::Done && pane.focused) {
+            self.done_seen.insert(pane.block_id.clone());
+        }
+        let done_seen = &self.done_seen;
+        let wanted: Vec<&PaneState> = panes
+            .iter()
+            .filter(|pane| !pane.focused)
+            .filter(|pane| {
+                pane.state.wants_attention()
+                    || (pane.state == State::Done && !done_seen.contains(&pane.block_id))
+            })
+            .collect();
         self.items.retain(|notice| match &notice.cause {
             Cause::Pane(id) => wanted.iter().any(|pane| pane.block_id == *id),
             _ => true,
@@ -220,13 +284,52 @@ impl Notices {
         self.items.iter().filter(|notice| notice.shown)
     }
 
-    /// What the tray lists, newest first.
-    pub fn tray(&self) -> impl Iterator<Item = &Notice> {
-        self.items.iter().rev()
+    /// Takes a done row off the list until its pane is done again. `true` if
+    /// it was one.
+    pub fn clear_done(&mut self, cause: &Cause) -> bool {
+        let Some(id) = self.get(cause).filter(|notice| notice.is_done()).and_then(Notice::block_id) else {
+            return false;
+        };
+        self.done_seen.insert(id.to_owned());
+        self.clear(cause)
     }
 
-    /// Whether the tray has anything, which is what decides whether the bell
-    /// is lit. The bell is drawn either way.
+    /// Clear Done: every done row at once. `true` if there were any.
+    pub fn clear_all_done(&mut self) -> bool {
+        let done: Vec<Cause> = self.done().map(|notice| notice.cause.clone()).collect();
+        for cause in &done {
+            self.clear_done(cause);
+        }
+        !done.is_empty()
+    }
+
+    /// What the tray lists, in its order: everything that needs the person,
+    /// then the done rows.
+    pub fn tray(&self) -> impl Iterator<Item = &Notice> {
+        self.needs_you().chain(self.done())
+    }
+
+    /// The Needs you group: blocked panes, then errors, then every other
+    /// notice, newest first within each.
+    pub fn needs_you(&self) -> impl Iterator<Item = &Notice> {
+        let mut listed: Vec<&Notice> = self.items.iter().rev().filter(|notice| !notice.is_done()).collect();
+        // Stable, so newest first holds within each group.
+        listed.sort_by_key(|notice| notice.group());
+        listed.into_iter()
+    }
+
+    /// The done rows, newest first.
+    pub fn done(&self) -> impl Iterator<Item = &Notice> {
+        self.items.iter().rev().filter(|notice| notice.is_done())
+    }
+
+    /// Whether anything needs the person, which is what lights the bell and
+    /// the panel icon. Done rows never do. The bell is drawn either way.
+    pub fn lit(&self) -> bool {
+        self.items.iter().any(|notice| !notice.is_done())
+    }
+
+    /// Whether the tray lists nothing at all, done rows included.
     pub fn is_empty(&self) -> bool {
         self.items.is_empty()
     }
@@ -305,7 +408,8 @@ pub struct PaneState {
     /// The session's name, when the pane is not in the one on screen: without
     /// it there is no telling which "zsh" is meant.
     pub session: Option<String>,
-    /// Its rolled-up state. Only `Blocked` and `Error` raise a notice.
+    /// Its rolled-up state. `Blocked` and `Error` raise a notice, and `Done`
+    /// a done row.
     pub state: State,
     /// The status words, for the detail line.
     pub status: String,
@@ -322,15 +426,26 @@ pub struct PaneState {
     pub reachable: bool,
 }
 
-/// A pane wants the person. Blocked is `Default`, not `Danger`: it is a
-/// question, not an error, and red is for errors. An error is `Danger`.
+/// A pane wants the person, or is done. Blocked is `Default`, not `Danger`:
+/// it is a question, not an error, and red is for errors. An error is
+/// `Danger`. A done row's button clears it; its title goes to the pane.
 pub fn pane_notice(pane: &PaneState) -> Content {
+    let kind = match pane.state {
+        State::Error => Kind::Danger,
+        State::Done => Kind::Done,
+        _ => Kind::Default,
+    };
+    let action = if kind == Kind::Done {
+        Some(("Clear".to_owned(), Do::Clear))
+    } else {
+        pane.reachable.then(|| ("Go to pane".to_owned(), Do::GoToPane(pane.block_id.clone())))
+    };
     Content {
-        kind: if pane.state == State::Error { Kind::Danger } else { Kind::Default },
+        kind,
         lead: pane.name.clone(),
         text: pane.session.as_ref().map(|session| format!("in {session}")).unwrap_or_default(),
         detail: pane.status.clone(),
-        action: pane.reachable.then(|| ("Go to pane".to_owned(), Do::GoToPane(pane.block_id.clone()))),
+        action,
     }
 }
 
@@ -517,6 +632,8 @@ pub fn corner<'a>(notices: &Notices) -> Option<Element<'a, Message>> {
 pub const TRAY_ROW: f32 = 32.0;
 /// The tray's header height, border included.
 pub const TRAY_HEAD: f32 = 36.0;
+/// The Done heading's height.
+pub const TRAY_DONE_HEAD: f32 = 24.0;
 /// How far the panel's top is above the control strip's bottom: it drops from
 /// the bell, not from below it.
 const TRAY_TUCK: f32 = 4.0;
@@ -560,23 +677,38 @@ pub fn tray<'a>(notices: &Notices, bar_height: f32) -> Element<'a, Message> {
         .height(TRAY_HEAD - 1.0)
         .padding(Padding::from([0.0, space::S3]))
         .align_y(Alignment::Center);
-    let mut rows = column![];
-    for notice in notices.tray() {
-        rows = rows.push(tray_row(notice));
-    }
-    // The same panel with nothing in it, so the bell answers a click even when
-    // there is nothing to show. The design's empty line sits directly in the
-    // panel at `space-3` all round, not in the list's own padding.
-    let body: Element<'a, Message> = if notices.is_empty() {
+    // With nothing that needs the person, the panel says so, so the bell
+    // answers a click even when there is nothing to show. The design's empty
+    // line sits directly in the panel at `space-3` all round, not in the
+    // list's own padding.
+    let needs_you: Element<'a, Message> = if notices.lit() {
+        let mut rows = column![];
+        for notice in notices.needs_you() {
+            rows = rows.push(tray_row(notice));
+        }
+        container(rows).padding(space::S1).into()
+    } else {
         container(components::styled(EMPTY, BODY, rgb(tokens.muted)))
             .width(Length::Fill)
             .padding(space::S3)
             .into()
-    } else {
-        container(rows).padding(space::S1).into()
     };
+    let mut body = column![head, components::rule(), needs_you];
+    // Done rows come last, under their own heading.
+    if notices.done().next().is_some() {
+        let mut rows = column![
+            container(components::styled("Done", SMALL, rgb(tokens.muted)))
+                .height(TRAY_DONE_HEAD)
+                .padding(Padding::from([0.0, space::S2]))
+                .align_y(Alignment::Center)
+        ];
+        for notice in notices.done() {
+            rows = rows.push(tray_row(notice));
+        }
+        body = body.push(components::rule()).push(container(rows).padding(space::S1));
+    }
     let panel = components::dialog_sized(
-        column![head, components::rule(), body],
+        body,
         tokens.panel_shadow,
         metrics::NOTICE_WIDTH,
     );
@@ -680,6 +812,88 @@ mod tests {
         working.state = State::Working;
         notices.sync_panes(&[working]);
         assert!(notices.is_empty(), "and goes once the program is working again");
+    }
+
+    fn finished(id: &str) -> PaneState {
+        PaneState { state: State::Done, status: "Done".to_owned(), ..pane(id) }
+    }
+
+    fn working(id: &str) -> PaneState {
+        PaneState { state: State::Working, status: "Working".to_owned(), ..pane(id) }
+    }
+
+    fn focused(state: PaneState) -> PaneState {
+        PaneState { focused: true, ..state }
+    }
+
+    #[test]
+    fn a_done_pane_is_listed_under_done_but_never_toasts_or_lights_the_bell() {
+        let mut notices = Notices::default();
+        notices.sync_panes(&[finished("a")]);
+        let notice = notices.get(&pane_cause("a")).expect("listed");
+        assert!(notice.is_done());
+        assert!(!notice.shown, "never in the corner");
+        assert_eq!(notice.content.action, Some(("Clear".to_owned(), Do::Clear)));
+        assert!(!notices.lit(), "and the bell stays grey");
+        assert_eq!(notices.done().count(), 1);
+        assert_eq!(notices.needs_you().count(), 0);
+        // Restoring cannot put it in the corner either.
+        notices.restore(&pane_cause("a"));
+        assert!(corner_causes(&notices).is_empty());
+    }
+
+    #[test]
+    fn focusing_a_done_pane_sees_it_until_it_is_done_again() {
+        let mut notices = Notices::default();
+        notices.sync_panes(&[finished("a")]);
+        notices.sync_panes(&[focused(finished("a"))]);
+        assert!(notices.is_empty(), "seen by being looked at");
+        notices.sync_panes(&[finished("a")]);
+        assert!(notices.is_empty(), "and not listed again on looking away");
+        // The program works and finishes again: that is new.
+        notices.sync_panes(&[working("a")]);
+        notices.sync_panes(&[finished("a")]);
+        assert_eq!(tray_causes(&notices), [pane_cause("a")]);
+    }
+
+    #[test]
+    fn clearing_done_rows_leaves_everything_that_needs_the_person() {
+        let mut notices = Notices::default();
+        notices.post(Cause::Connection, danger("lost"));
+        notices.sync_panes(&[finished("a"), finished("b"), pane("c")]);
+        assert!(!notices.clear_done(&pane_cause("c")), "a blocked row is not cleared by hand");
+        assert!(!notices.clear_done(&Cause::Connection));
+        assert!(notices.clear_done(&pane_cause("a")));
+        assert_eq!(tray_causes(&notices), [pane_cause("c"), Cause::Connection, pane_cause("b")]);
+        assert!(notices.clear_all_done());
+        assert_eq!(tray_causes(&notices), [pane_cause("c"), Cause::Connection]);
+        assert!(!notices.clear_all_done(), "nothing done is left");
+        // Cleared rows stay cleared through later syncs.
+        notices.sync_panes(&[finished("a"), finished("b"), pane("c")]);
+        assert_eq!(notices.done().count(), 0);
+    }
+
+    #[test]
+    fn the_list_runs_blocked_then_errors_then_notices_then_done() {
+        let mut notices = Notices::default();
+        let failed = PaneState { state: State::Error, status: "Error".to_owned(), ..pane("e") };
+        notices.sync_panes(&[finished("d"), failed.clone()]);
+        notices.post(restart("r"), said("restarted"));
+        notices.sync_panes(&[finished("d"), failed, pane("b1"), pane("b2")]);
+        assert_eq!(
+            tray_causes(&notices),
+            [pane_cause("b2"), pane_cause("b1"), pane_cause("e"), restart("r"), pane_cause("d")]
+        );
+    }
+
+    #[test]
+    fn a_done_pane_that_blocks_moves_to_needs_you() {
+        let mut notices = Notices::default();
+        notices.sync_panes(&[finished("a")]);
+        notices.sync_panes(&[pane("a")]);
+        let notice = notices.get(&pane_cause("a")).unwrap();
+        assert!(!notice.is_done());
+        assert!(notices.lit());
     }
 
     #[test]

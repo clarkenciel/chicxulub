@@ -1190,6 +1190,7 @@ impl Backend {
                 | Action::Settings
                 | Action::ToggleSidebar
                 | Action::ToggleTabLayout
+                | Action::ClearDone
                 | Action::FoldSession
                 | Action::RenameSession
                 | Action::ForwardKey,
@@ -1524,6 +1525,7 @@ impl Backend {
             | Action::Settings
             | Action::ToggleSidebar
             | Action::ToggleTabLayout
+            | Action::ClearDone
             | Action::FoldSession
             | Action::RenameSession
             | Action::ForwardKey => Ok(()),

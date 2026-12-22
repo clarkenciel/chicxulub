@@ -3580,6 +3580,25 @@ mod notices {
     }
 
     #[test]
+    fn a_done_pane_is_a_done_row_with_a_clear_button_and_the_bell_stays_quiet() {
+        let mut wired = calm();
+        wired.scene.send(backend::Event::Info {
+            block_id: "block:bottom".to_owned(),
+            info: std::sync::Arc::new(reporting("done", serde_json::json!({}))),
+        });
+        let render = wired.render("notice-done-bell");
+        let bell_box = area(858.0, 2.0, 34.0, 28.0);
+        assert!(!render.contains(bell_box, T.pop_yellow), "done never lights the bell");
+        assert!(!has(&wired, "Clear"), "and never toasts");
+        let _ = open_tray(&mut wired, "notice-done-tray-opening");
+        let _ = wired.render("notice-done-tray");
+        assert!(has(&wired, chicxulub::notices::EMPTY), "nothing needs you");
+        assert!(has(&wired, "Done"), "but the row is under Done");
+        let _ = click(&mut wired, "notice-done-clearing", "Clear");
+        assert!(!has(&wired, "Done"), "cleared");
+    }
+
+    #[test]
     fn the_tray_panel_is_360_wide_under_a_36px_header() {
         let mut wired = calm();
         lost(&mut wired, 1);
