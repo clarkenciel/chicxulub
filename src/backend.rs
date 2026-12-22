@@ -110,6 +110,10 @@ pub enum Command {
     /// Stop waiting out the backoff and try to reach the server now. Only
     /// meaningful while the connection is down; anywhere else it is ignored.
     RetryNow,
+    /// Follow this block, in this session, for the panel popup's preview, or
+    /// stop following the last one. One at a time, and never a drawn block,
+    /// which already has its grid.
+    Preview(Option<(String, String)>),
 }
 
 /// What asked for an action, which a configuration file action reads as
@@ -151,6 +155,9 @@ pub enum Event {
     BlockGone { block_id: String },
     /// A block's grid changed. Sent once until the UI clears its dirty flag.
     Redraw { block_id: String },
+    /// The grid of the block the popup previews, or `None` once it is no
+    /// longer followed. Its changes come as [`Event::Redraw`] like any other.
+    Preview { block_id: String, shared: Option<Arc<Shared>> },
     /// What the server knows about a terminal besides its screen: its title,
     /// directory, Program Status records and listening ports.
     Info { block_id: String, info: Arc<BlockInfo> },
@@ -411,6 +418,7 @@ async fn serve(
         outlines: Outlines::default(),
         listed: Vec::new(),
         work: VecDeque::new(),
+        preview: None,
     };
 
     state.apply_view(output).await?;
@@ -706,6 +714,9 @@ struct Backend {
     listed: Vec<String>,
     /// What is left to read about the other sessions, one item at a time.
     work: VecDeque<Work>,
+    /// The one block followed for the panel popup's preview, which is not
+    /// drawn and so has no place in `streams`.
+    preview: Option<(String, Stream)>,
 }
 
 /// One piece of background reading about a session that is not shown.
@@ -1884,6 +1895,18 @@ impl Backend {
             if self.streams.contains_key(block_id) {
                 continue;
             }
+            // A block being previewed already has its stream, which is
+            // handed over rather than opened twice: the server refuses a
+            // second connection to one block.
+            if self.preview.as_ref().is_some_and(|(id, _)| id == block_id) {
+                if let Some((_, stream)) = self.preview.take() {
+                    let shared = Arc::clone(&stream.shared);
+                    self.streams.insert(block_id.clone(), stream);
+                    let _ = output.send(Event::Preview { block_id: block_id.clone(), shared: None }).await;
+                    let _ = output.send(Event::Block { block_id: block_id.clone(), shared }).await;
+                }
+                continue;
+            }
             match self.start_stream(block_id, output.clone()).await {
                 Ok(stream) => {
                     let shared = Arc::clone(&stream.shared);
@@ -1976,10 +1999,23 @@ impl Backend {
         // Bootstrap already issued a ticket for every visible terminal, which
         // saves a `data.connect` round trip.
         let ticket = self.tickets.remove(block_id);
+        let session_id = self.session_id.clone();
+        self.stream_in(&session_id, block_id, ticket, output).await
+    }
+
+    /// Opens a block's stream in any session this connection is attached to,
+    /// and starts the task that keeps its grid current.
+    async fn stream_in(
+        &self,
+        session_id: &str,
+        block_id: &str,
+        ticket: Option<String>,
+        output: Output,
+    ) -> Result<Stream> {
         let attached = attach_stream(
             self.transport.as_ref(),
             &self.control,
-            &self.session_id,
+            session_id,
             block_id,
             ticket,
         )
@@ -1995,7 +2031,7 @@ impl Backend {
         let task = tokio::spawn(stream_task(StreamTask {
             transport: Arc::clone(&self.transport),
             control: self.control.clone(),
-            session_id: self.session_id.clone(),
+            session_id: session_id.to_owned(),
             block_id: block_id.to_owned(),
             shared: Arc::clone(&shared),
             data,
@@ -2003,6 +2039,37 @@ impl Backend {
             output,
         }));
         Ok(Stream { shared, task })
+    }
+
+    /// Follows one block that is not drawn, for the panel popup's preview:
+    /// one stream at a time, opened when it is asked for and closed when the
+    /// preview moves on. The block is never claimed or resized, so the
+    /// preview shows it at the size it has.
+    ///
+    /// A data connection needs a real attachment to the block's session, so
+    /// a session that is not shown is attached first, as switching to it
+    /// would. Nothing detaches it: switching sessions never does either.
+    async fn preview(&mut self, target: Option<(String, String)>, output: &mut Output) -> Result<()> {
+        let following = self.preview.as_ref().map(|(block_id, _)| block_id.as_str());
+        if following == target.as_ref().map(|(_, block_id)| block_id.as_str()) {
+            return Ok(());
+        }
+        if let Some((block_id, stream)) = self.preview.take() {
+            stream.task.abort();
+            let _ = output.send(Event::Preview { block_id, shared: None }).await;
+        }
+        let Some((session_id, block_id)) = target else { return Ok(()) };
+        if self.streams.contains_key(&block_id) {
+            return Ok(());
+        }
+        if session_id != self.session_id {
+            attach_session(&self.control, &session_id).await?;
+        }
+        let stream = self.stream_in(&session_id, &block_id, None, output.clone()).await?;
+        let shared = Arc::clone(&stream.shared);
+        self.preview = Some((block_id.clone(), stream));
+        let _ = output.send(Event::Preview { block_id, shared: Some(shared) }).await;
+        Ok(())
     }
 
     /// Rebuilds a block's grid from the server's own screen.
@@ -2147,6 +2214,7 @@ impl Backend {
             Command::Act(action) => self.act(action, output).await,
             // Nothing is waiting to be cut short while connected.
             Command::RetryNow => Ok(()),
+            Command::Preview(target) => self.preview(target, output).await,
             Command::Own(block_id) => self
                 .control
                 .call(

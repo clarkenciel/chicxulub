@@ -97,6 +97,7 @@ impl Harness {
             | Ok(Some(Event::Keymap(_)))
             | Ok(Some(Event::Client { .. }))
             | Ok(Some(Event::Prompt(_)))
+            | Ok(Some(Event::Preview { .. }))
             | Ok(Some(Event::PromptEnded { .. }))
             | Ok(Some(Event::Clipboard(_))) => {}
             Ok(Some(Event::Failed(error))) => {

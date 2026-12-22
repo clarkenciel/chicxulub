@@ -19,6 +19,23 @@ repeat them.
 
 ---
 
+## 2026-12-21 — A preview of a pane the window isn't drawing needs a stream of its own
+
+**What we found.** The popup previews panes in sessions the main window isn't showing. The client
+only has grids for blocks the window draws, so those panes have nothing to preview. Their
+session's view is held (`session.attach`), and a data stream can be opened for the one block.
+That doesn't change which session the window shows, because switching sessions never detaches.
+If the window later comes to show that block, it gets the same stream rather than a second one.
+
+**Why it matters.** A preview that opened a stream for every block in every session would cost
+the server, and the network, one stream per pane. One stream, for the selected row, keeps the
+cost the same however many sessions there are.
+
+**What changed.** `Command::Preview(Some((session, block)))` follows one block outside the
+window's own streams. It is answered with `Event::Preview`, and `Preview(None)` lets the block go.
+`apply_view` passes a previewed block over to `streams` when the window starts to show it. The UI
+asks again whenever the selected row changes, and again after a reconnect.
+
 ## 2026-12-21 — Keeping running in the panel means a daemon, and closing the window for real
 
 **What we found.** Wayland has no way to hide a toplevel: winit's `set_visible` does nothing

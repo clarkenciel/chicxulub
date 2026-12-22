@@ -20,6 +20,7 @@ pub mod palette;
 pub mod grid;
 pub mod panel;
 pub mod panes;
+pub mod popup;
 pub mod prompt;
 pub mod proto;
 pub mod session;

@@ -5771,3 +5771,83 @@ mod hyperlinks {
         assert!(near(render.at(under(0, 1.0)), fg), "solid, not dotted");
     }
 }
+
+// ---------------------------------------------------------------------------
+// The PanelIcon's popup
+// ---------------------------------------------------------------------------
+
+mod popup {
+    use super::*;
+    use chicxulub::actions::Action;
+
+    const T: theme::Theme = theme::Theme::dark();
+
+
+    /// The popup on its own window, 880 x 520.
+    fn draw(scene: &Scene, name: &str) -> snapshot::Render {
+        let window = scene.app().popup_window().expect("the popup is open");
+        let element = iced::widget::container(scene.app().view_window(window))
+            .width(chicxulub::popup::WIDTH)
+            .height(chicxulub::popup::HEIGHT);
+        snapshot::render_element(element.into(), name)
+    }
+
+    fn has(scene: &Scene, text: &str) -> bool {
+        let window = scene.app().popup_window().expect("the popup is open");
+        let mut ui = iced_test::Simulator::with_size(
+            iced::Settings::default(),
+            iced::Size::new(chicxulub::popup::WIDTH, chicxulub::popup::HEIGHT),
+            scene.app().view_window(window),
+        );
+        ui.find(text).is_ok()
+    }
+
+    fn scene() -> Scene {
+        let mut scene = Scene::new()
+            .resized(WINDOW)
+            .sessions(&[("session:snap", "snap"), ("session:other", "other")], "session:snap")
+            .view(stacked("block:top"))
+            .block("block:top", Grid::sized(20, 5).background(DARK).feed("top pane"))
+            .block("block:bottom", Grid::sized(20, 5).background(DARK).feed("bottom pane"));
+        scene.send(backend::Event::Status(backend::Status::Online));
+        scene
+    }
+
+    #[test]
+    fn the_inbox_lists_what_needs_you_beside_a_live_preview() {
+        let mut scene = scene();
+        scene.send(backend::Event::Info {
+            block_id: "block:bottom".to_owned(),
+            info: std::sync::Arc::new(reporting("blocked", serde_json::json!({"kind": "question"}))),
+        });
+        scene.send_message(Message::Perform(Action::ShowInbox));
+        let render = draw(&scene, "popup-inbox");
+        assert!(has(&scene, "Inbox") && has(&scene, "Sessions"), "the two tabs");
+        assert!(has(&scene, "Needs you"));
+        assert!(has(&scene, "Working panes are listed under Sessions."));
+        // The list on `bg`, the preview pane on `term-bg`, the selected row
+        // `raised`.
+        assert!(render.contains(Rectangle { x: 20.0, y: 200.0, width: 200.0, height: 100.0 }, T.bg));
+        assert!(render.contains(Rectangle { x: 20.0, y: 60.0, width: 200.0, height: 60.0 }, T.raised));
+        // The block's own background fills the preview's grid.
+        assert!(render.contains(Rectangle { x: 400.0, y: 120.0, width: 200.0, height: 40.0 }, DARK));
+    }
+
+    #[test]
+    fn an_empty_inbox_says_nothing_needs_you() {
+        let mut scene = scene();
+        scene.send_message(Message::Perform(Action::ShowInbox));
+        let _ = draw(&scene, "popup-inbox-empty");
+        assert!(has(&scene, chicxulub::notices::EMPTY));
+        assert!(has(&scene, "Nothing to preview."));
+    }
+
+    #[test]
+    fn sessions_list_each_session_and_new_session_last() {
+        let mut scene = scene();
+        scene.send_message(Message::Perform(Action::ShowSessions));
+        let _ = draw(&scene, "popup-sessions");
+        assert!(has(&scene, "shown"));
+        assert!(has(&scene, "New session"));
+    }
+}

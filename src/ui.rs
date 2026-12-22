@@ -391,6 +391,13 @@ pub struct App {
     /// The window was closed into the panel: no pane is being looked at, so
     /// none is spared a notice for having focus.
     in_panel: bool,
+    /// The panel icon's popup, while it is open.
+    popup: Option<crate::popup::Popup>,
+    /// The grid of the block the popup previews, when the main window does
+    /// not draw that block and so it has a stream of its own.
+    preview: Option<(String, BlockView)>,
+    /// What the backend was last asked to follow for the preview.
+    preview_asked: Option<(String, String)>,
 }
 
 /// A search of one pane. The pane is named here rather than read from the
@@ -512,6 +519,11 @@ pub enum Message {
     WindowClosed(iced::window::Id),
     /// What the panel icon heard.
     Panel(crate::panel::Event),
+    /// What the popup's controls asked for.
+    Popup(crate::popup::Msg),
+    /// A window lost the keyboard. Only the popup cares: it closes, as
+    /// Plasma's own popups do.
+    WindowUnfocused,
     /// What has been typed into the rename field.
     RenameTyped(String),
     OpenSettings,
@@ -690,6 +702,9 @@ impl App {
             panel_icon: None,
             panel_shown: None,
             in_panel: false,
+            popup: None,
+            preview: None,
+            preview_asked: None,
         }
     }
 
@@ -865,6 +880,15 @@ impl App {
             )
         );
         let task = self.step(message);
+        // Rows come and go under the popup as causes clear; the selection
+        // stays on one that is there.
+        if self.popup.is_some() {
+            let rows = self.popup_rows().len();
+            if let Some(popup) = self.popup.as_mut() {
+                popup.clamp(rows);
+            }
+        }
+        self.sync_preview();
         if changes_panes {
             self.sync_pane_notices();
             self.sync_targets();
@@ -943,7 +967,24 @@ impl App {
                     self.find = None;
                 }
             }
+            Message::Backend(backend::Event::Preview { block_id, shared }) => match shared {
+                Some(shared) => {
+                    let screen = shared.terminal.lock().map(|terminal| terminal.screen()).unwrap_or_else(|_| blank_screen());
+                    self.preview = Some((block_id, BlockView { shared, screen }));
+                }
+                None => {
+                    if self.preview.as_ref().is_some_and(|(id, _)| *id == block_id) {
+                        self.preview = None;
+                    }
+                }
+            },
             Message::Backend(backend::Event::Redraw { block_id }) => {
+                if let Some((_, block)) = self.preview.as_mut().filter(|(id, _)| *id == block_id) {
+                    block.shared.clear_dirty();
+                    if let Ok(terminal) = block.shared.terminal.lock() {
+                        block.screen = terminal.screen();
+                    }
+                }
                 if let Some(block) = self.blocks.get_mut(&block_id) {
                     // Clear before copying, so a change during the copy sends
                     // another redraw rather than being lost.
@@ -965,6 +1006,11 @@ impl App {
             }
             Message::Backend(backend::Event::Clipboard(_)) => {}
             Message::Backend(backend::Event::Status(status)) => {
+                // A new connection follows nothing for the preview yet.
+                if status == backend::Status::Online {
+                    self.preview_asked = None;
+                    self.preview = None;
+                }
                 // A reconnect leaves every grid as stale as the moment the
                 // connection dropped, so say so rather than show it as if it
                 // were live.
@@ -1203,6 +1249,14 @@ impl App {
                 if Some(id) == self.main_window {
                     return self.step(*message);
                 }
+                if self.popup.as_ref().is_some_and(|popup| popup.window == id) {
+                    return self.popup_window_event(*message);
+                }
+            }
+            Message::Popup(message) => return self.popup_message(message),
+            Message::WindowUnfocused => {}
+            Message::WindowClosed(id) if self.popup.as_ref().is_some_and(|popup| popup.window == id) => {
+                self.popup = None;
             }
             Message::WindowClosed(id) => {
                 if Some(id) == self.main_window {
@@ -1921,6 +1975,9 @@ impl App {
                 eprintln!("chicxulub: no panel icon ({why}); closing the window will quit");
                 self.panel_icon = None;
             }
+            // Another click on the icon closes the popup, as with Plasma's
+            // own.
+            Event::Activate if self.popup.is_some() => return self.close_popup(),
             Event::Activate => return self.act(Action::ShowInbox),
             Event::SecondaryActivate => return self.act(Action::ShowWindow),
             // Every menu item is an action. Those that act on the window
@@ -1947,12 +2004,272 @@ impl App {
         Task::future(handle.show(shown)).discard()
     }
 
+    /// Opens the panel icon's popup on `tab`, or shows that tab in the one
+    /// that is open. Only one is ever open.
+    fn open_popup(&mut self, tab: crate::popup::Tab) -> Task<Message> {
+        if let Some(popup) = &mut self.popup {
+            popup.show(tab);
+            return iced::window::gain_focus(popup.window);
+        }
+        let (id, opened) = iced::window::open(crate::popup::window_settings());
+        self.popup = Some(crate::popup::Popup::new(id, tab));
+        opened.discard()
+    }
+
+    fn close_popup(&mut self) -> Task<Message> {
+        match self.popup.take() {
+            Some(popup) => iced::window::close(popup.window),
+            None => Task::none(),
+        }
+    }
+
+    /// Something that happened in the popup's window.
+    fn popup_window_event(&mut self, message: Message) -> Task<Message> {
+        use iced::keyboard::key::Named;
+        match message {
+            // Escape, the window's own close, or losing the keyboard closes
+            // it, as with Plasma's own popups.
+            Message::CloseRequested | Message::WindowUnfocused => self.close_popup(),
+            Message::KeyPressed { key, modifiers, .. } => {
+                let rows = self.popup_rows().len();
+                let Some(popup) = self.popup.as_mut() else { return Task::none() };
+                match key.as_ref() {
+                    Key::Named(Named::Escape) => return self.close_popup(),
+                    Key::Named(Named::Tab) => popup.switch(),
+                    Key::Named(Named::ArrowUp) => popup.step(-1, rows),
+                    Key::Named(Named::ArrowDown) => popup.step(1, rows),
+                    Key::Named(Named::Home) => popup.selected = 0,
+                    Key::Named(Named::End) => popup.step(i32::MAX, rows),
+                    // Alt+Enter, typing into the preview, is not built: the
+                    // preview stays read-only.
+                    Key::Named(Named::Enter) if !modifiers.alt() => {
+                        let selected = popup.selected;
+                        return self.open_row(selected);
+                    }
+                    Key::Character("c") if modifiers.is_empty() => {
+                        let selected = popup.selected;
+                        self.clear_row(selected);
+                    }
+                    _ => {}
+                }
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
+    /// What the popup's controls asked for.
+    fn popup_message(&mut self, message: crate::popup::Msg) -> Task<Message> {
+        use crate::popup::Msg;
+        let Some(popup) = self.popup.as_mut() else { return Task::none() };
+        match message {
+            Msg::Tab(tab) => popup.show(tab),
+            Msg::Pick(index) if popup.selected == index => return self.open_row(index),
+            Msg::Pick(index) => popup.selected = index,
+            Msg::Close => return self.close_popup(),
+        }
+        Task::none()
+    }
+
+    /// Enter on a row: go to what it names in the main window, bringing the
+    /// window forward, and close the popup.
+    fn open_row(&mut self, index: usize) -> Task<Message> {
+        use crate::popup::Target;
+        let Some(row) = self.popup_rows().into_iter().nth(index) else { return Task::none() };
+        let shown = self.show_main();
+        let then = match row.target {
+            Target::Pane { block_id, .. } => {
+                if let Some(place) = self.pane_place(&block_id) {
+                    self.go_to(&place);
+                }
+                Task::none()
+            }
+            Target::Notice(cause) => {
+                self.notices.restore(&cause);
+                Task::none()
+            }
+            Target::Session { session_id, .. } => {
+                self.send(Command::SelectSession(session_id));
+                Task::none()
+            }
+            Target::NewSession => self.act(Action::NewSession),
+        };
+        Task::batch([shown, then, self.close_popup()])
+    }
+
+    /// `c` on a row: clears it if it is a done row, and leaves any other.
+    fn clear_row(&mut self, index: usize) {
+        use crate::popup::Target;
+        let Some(row) = self.popup_rows().into_iter().nth(index).filter(crate::popup::Row::clearable) else {
+            return;
+        };
+        if let Target::Pane { cause: Some(cause), .. } = row.target {
+            self.notices.clear_done(&cause);
+        }
+        let rows = self.popup_rows().len();
+        if let Some(popup) = self.popup.as_mut() {
+            popup.clamp(rows);
+        }
+    }
+
+    /// The rows of the popup's tab, in order.
+    fn popup_rows(&self) -> Vec<crate::popup::Row> {
+        use crate::popup::{Group, Row, Tab, Target};
+        let session_label = |session_id: &str| {
+            self.views
+                .get(session_id)
+                .map(|view| view.label.clone())
+                .filter(|label| !label.is_empty())
+                .or_else(|| {
+                    self.sessions
+                        .iter()
+                        .find(|session| session.session_id == session_id)
+                        .map(|session| session.label.clone())
+                })
+                .unwrap_or_default()
+        };
+        match self.popup.as_ref().map(|popup| popup.tab) {
+            None => Vec::new(),
+            Some(Tab::Inbox) => self
+                .notices
+                .tray()
+                .map(|notice| {
+                    let group = if notice.is_done() { Group::Done } else { Group::NeedsYou };
+                    match notice.block_id() {
+                        Some(block_id) => {
+                            let session_id = self.locate(block_id).map(|(session_id, _)| session_id);
+                            let state = match notice.content.kind {
+                                notices::Kind::Done => State::Done,
+                                notices::Kind::Danger => State::Error,
+                                notices::Kind::Default => State::Blocked,
+                            };
+                            // The program's own title says what it is doing;
+                            // without one, what its status says.
+                            let title = self.info.get(block_id).map(|info| info.title.clone()).unwrap_or_default();
+                            Row {
+                                session: session_id.as_deref().map(session_label).unwrap_or_default(),
+                                target: Target::Pane {
+                                    session_id,
+                                    block_id: block_id.to_owned(),
+                                    cause: Some(notice.cause.clone()),
+                                },
+                                group,
+                                state: Some(state),
+                                danger: false,
+                                program: notice.content.lead.clone(),
+                                detail: if title.is_empty() { notice.content.detail.clone() } else { title },
+                            }
+                        }
+                        None => Row {
+                            target: Target::Notice(notice.cause.clone()),
+                            group,
+                            state: None,
+                            danger: notice.content.kind == notices::Kind::Danger,
+                            program: notice.content.lead.clone(),
+                            detail: notice.content.text.clone(),
+                            session: String::new(),
+                        },
+                    }
+                })
+                .collect(),
+            Some(Tab::Sessions) => {
+                let mut rows: Vec<Row> = self
+                    .sessions
+                    .iter()
+                    .map(|session| {
+                        let view = self.views.get(&session.session_id);
+                        let block_id = view
+                            .and_then(|view| view.active_window())
+                            .and_then(|window| window.focused_block_id.clone());
+                        let focused = block_id.as_deref().and_then(|id| self.block_label(id)).unwrap_or_default();
+                        Row {
+                            target: Target::Session { session_id: session.session_id.clone(), block_id },
+                            group: Group::None,
+                            state: view.and_then(|view| sidebar::session_state(view, &self.info)),
+                            danger: false,
+                            program: session_label(&session.session_id),
+                            detail: focused,
+                            session: if session.session_id == self.current_session {
+                                "shown".to_owned()
+                            } else {
+                                String::new()
+                            },
+                        }
+                    })
+                    .collect();
+                rows.push(Row {
+                    target: Target::NewSession,
+                    group: Group::None,
+                    state: None,
+                    danger: false,
+                    program: "New session".to_owned(),
+                    detail: String::new(),
+                    session: String::new(),
+                });
+                rows
+            }
+        }
+    }
+
+    /// The block the popup previews, and its session when known.
+    fn preview_target(&self) -> Option<(Option<String>, String)> {
+        let popup = self.popup.as_ref()?;
+        let rows = self.popup_rows();
+        let row = rows.get(popup.selected)?;
+        let (session_id, block_id) = row.target.preview()?;
+        Some((session_id.map(str::to_owned), block_id.to_owned()))
+    }
+
+    /// Asks the backend to follow the previewed block when the main window
+    /// does not already draw it, and to stop once it is not previewed.
+    fn sync_preview(&mut self) {
+        let wanted = self
+            .preview_target()
+            .filter(|(_, block_id)| !self.blocks.contains_key(block_id))
+            .and_then(|(session_id, block_id)| Some((session_id?, block_id)));
+        if wanted != self.preview_asked {
+            self.preview_asked = wanted.clone();
+            self.send(Command::Preview(wanted));
+        }
+    }
+
+    fn popup_view<'a>(&'a self, popup: &'a crate::popup::Popup) -> Element<'a, Message> {
+        let rows = self.popup_rows();
+        let preview = self.preview_target().map(|(_, block_id)| {
+            let screen = self
+                .blocks
+                .get(&block_id)
+                .map(|block| &block.screen)
+                .or_else(|| self.preview.as_ref().filter(|(id, _)| *id == block_id).map(|(_, block)| &block.screen));
+            crate::popup::Preview {
+                name: self.block_label(&block_id).unwrap_or_else(|| "Terminal".to_owned()),
+                screen,
+            }
+        });
+        crate::popup::view(crate::popup::View {
+            popup,
+            rows,
+            preview,
+            host: &self.host,
+            connected: self.connected,
+            cell: self.cell(),
+        })
+    }
+
+    /// The popup's window, while it is open: for a test to draw it with
+    /// [`App::view_window`].
+    pub fn popup_window(&self) -> Option<iced::window::Id> {
+        self.popup.as_ref().map(|popup| popup.window)
+    }
+
     /// A window's view, for the daemon: the main window's is [`App::view`].
     pub fn view_window(&self, window: iced::window::Id) -> Element<'_, Message> {
         if Some(window) == self.main_window {
-            self.view()
-        } else {
-            iced::widget::Space::new().into()
+            return self.view();
+        }
+        match &self.popup {
+            Some(popup) if popup.window == window => self.popup_view(popup),
+            _ => iced::widget::Space::new().into(),
         }
     }
 
@@ -2038,14 +2355,8 @@ impl App {
                 self.notices.clear_all_done();
             }
             Action::ShowWindow => return self.show_main(),
-            // Until the popup exists, the window's own bell tray is the inbox.
-            Action::ShowInbox => {
-                let shown = self.show_main();
-                self.panel = None;
-                self.tray_open = true;
-                return shown;
-            }
-            Action::ShowSessions => return self.show_main(),
+            Action::ShowInbox => return self.open_popup(crate::popup::Tab::Inbox),
+            Action::ShowSessions => return self.open_popup(crate::popup::Tab::Sessions),
             Action::TogglePanelIcon => {
                 self.panel_icon_wanted = !self.panel_icon_wanted;
                 self.state.panel_icon_off = !self.panel_icon_wanted;
@@ -3469,6 +3780,7 @@ impl App {
             iced::Event::Window(iced::window::Event::Resized(size)) => {
                 Some(Message::WindowResized(size))
             }
+            iced::Event::Window(iced::window::Event::Unfocused) => Some(Message::WindowUnfocused),
             _ => None,
         }
         // Each window's own: the popup's keys and size are not the main
@@ -4820,5 +5132,124 @@ mod tests {
         assert!(app.state.panel_icon_off, "and the choice is kept");
         let off = state::State { panel_icon_off: true, ..state::State::default() };
         assert!(!App::new("unix:///none".to_owned()).with_state(None, off).panel_icon_wanted);
+    }
+
+    /// A key pressed in the popup's window.
+    fn popup_key(rig: &mut Rig, key: Key) {
+        let window = rig.app.popup.as_ref().expect("the popup is open").window;
+        rig.send(Message::InWindow(
+            window,
+            Box::new(Message::KeyPressed {
+                physical: Physical::Code(iced::keyboard::key::Code::KeyC),
+                key,
+                modifiers: Modifiers::empty(),
+                text: None,
+                repeat: false,
+            }),
+        ));
+    }
+
+    fn named(key: Named) -> Key {
+        Key::Named(key)
+    }
+
+    #[test]
+    fn the_icon_opens_the_popup_on_the_inbox_and_another_click_closes_it() {
+        let mut rig = Rig::with_sessions();
+        rig.send(Message::Panel(crate::panel::Event::Activate));
+        let popup = rig.app.popup.clone().expect("open");
+        assert_eq!(popup.tab, crate::popup::Tab::Inbox);
+        rig.send(Message::Perform(Action::ShowSessions));
+        assert_eq!(rig.app.popup.as_ref().unwrap().tab, crate::popup::Tab::Sessions, "the same popup, the other tab");
+        assert_eq!(rig.app.popup.as_ref().unwrap().window, popup.window);
+        rig.send(Message::Panel(crate::panel::Event::Activate));
+        assert!(rig.app.popup.is_none());
+    }
+
+    #[test]
+    fn the_inbox_lists_what_needs_you_then_done_and_c_clears_only_a_done_row() {
+        let mut rig = Rig::with_sessions();
+        report(&mut rig.app, "b2", State::Working);
+        report(&mut rig.app, "b2", State::Done);
+        report(&mut rig.app, "b3", State::Blocked);
+        rig.send(Message::Perform(Action::ShowInbox));
+        let rows = rig.app.popup_rows();
+        let groups: Vec<_> = rows.iter().map(|row| (row.group, row.state)).collect();
+        assert_eq!(
+            groups,
+            [
+                (crate::popup::Group::NeedsYou, Some(State::Blocked)),
+                (crate::popup::Group::Done, Some(State::Done)),
+            ]
+        );
+        assert_eq!(rows[1].session, "servers");
+        popup_key(&mut rig, Key::Character("c".into()));
+        assert_eq!(rig.app.popup_rows().len(), 2, "a blocked row is not cleared");
+        popup_key(&mut rig, named(Named::ArrowDown));
+        popup_key(&mut rig, Key::Character("c".into()));
+        assert_eq!(rig.app.popup_rows().len(), 1, "the done row is");
+        assert_eq!(rig.app.notices.done().count(), 0, "and under the bell too: one list");
+        assert_eq!(rig.app.popup.as_ref().unwrap().selected, 0, "the selection stays on a row");
+    }
+
+    #[test]
+    fn sessions_mark_the_shown_one_and_end_with_new_session() {
+        let mut rig = Rig::with_sessions();
+        rig.send(Message::Perform(Action::ShowSessions));
+        let rows = rig.app.popup_rows();
+        let names: Vec<(&str, &str)> = rows.iter().map(|row| (row.program.as_str(), row.session.as_str())).collect();
+        assert_eq!(names, [("main", "shown"), ("servers", ""), ("New session", "")]);
+    }
+
+    #[test]
+    fn enter_goes_to_the_session_and_closes_the_popup() {
+        let mut rig = Rig::with_sessions();
+        rig.send(Message::Perform(Action::ShowSessions));
+        popup_key(&mut rig, named(Named::ArrowDown));
+        rig.sent();
+        popup_key(&mut rig, named(Named::Enter));
+        assert!(rig.sent().contains(&Command::SelectSession("s2".to_owned())));
+        assert!(rig.app.popup.is_none());
+    }
+
+    #[test]
+    fn the_preview_follows_a_block_the_window_does_not_draw_and_lets_go_when_closed() {
+        let mut rig = Rig::with_sessions();
+        rig.sent();
+        rig.send(Message::Perform(Action::ShowSessions));
+        // `main`'s focused pane: its grid is the main window's, so nothing is
+        // asked for. (In this rig no grid has arrived, so it is asked for.)
+        rig.sent();
+        popup_key(&mut rig, named(Named::ArrowDown));
+        assert_eq!(rig.sent(), [Command::Preview(Some(("s2".to_owned(), "b2".to_owned())))]);
+        popup_key(&mut rig, named(Named::ArrowDown));
+        assert_eq!(rig.sent(), [Command::Preview(None)], "New session previews nothing");
+        popup_key(&mut rig, named(Named::ArrowUp));
+        rig.sent();
+        popup_key(&mut rig, named(Named::Escape));
+        assert!(rig.app.popup.is_none());
+        assert_eq!(rig.sent(), [Command::Preview(None)]);
+    }
+
+    #[test]
+    fn a_drawn_block_is_previewed_from_its_own_grid() {
+        let mut rig = Rig::with_sessions();
+        let shared = Arc::new(backend::Shared::new(Terminal::new(10, 4)));
+        rig.send(Message::Backend(backend::Event::Block { block_id: "b1".to_owned(), shared }));
+        rig.sent();
+        rig.send(Message::Perform(Action::ShowSessions));
+        assert!(
+            !rig.sent().iter().any(|command| matches!(command, Command::Preview(Some(_)))),
+            "nothing to follow: the window already draws b1"
+        );
+    }
+
+    #[test]
+    fn the_popup_closes_when_it_loses_the_keyboard() {
+        let mut rig = Rig::with_sessions();
+        rig.send(Message::Perform(Action::ShowInbox));
+        let window = rig.app.popup.as_ref().unwrap().window;
+        rig.send(Message::InWindow(window, Box::new(Message::WindowUnfocused)));
+        assert!(rig.app.popup.is_none());
     }
 }

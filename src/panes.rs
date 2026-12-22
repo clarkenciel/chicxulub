@@ -889,6 +889,8 @@ impl<'a> Panes<'a> {
                 cell: self.cell,
                 focused: pane.focused,
                 staged_hover: self.staged_link_hover && pane.focused,
+                owned: None,
+                read_only: false,
             },
         )
         .padding(body_padding())

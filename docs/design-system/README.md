@@ -109,7 +109,7 @@ Weights are 400 for text, 600 for titles, 700 for headings and bold terminal tex
 
 - **TitleBar**, **HorizontalTabs** and **VerticalTabs**: the integrated title bar, the session picker and tabs in it (the default), and the session sidebar (a setting).
 - **Icons**: the one outline icon family for every control.
-- **PanelIcon**: the Plasma system tray item and its popup. The item and its menu are built; the popup is not yet.
+- **PanelIcon**: the Plasma system tray item and its popup. Built, except typing into the preview.
 - **VerticalTabs**: the window list as a sidebar, expanded (a tree of windows and panes) or collapsed (a rail of window numbers).
 - **Pane**, **SplitLayout**, **FloatingLayer**: blocks, how they tile and resize, and floating layers.
 - **StatusBadge**, **BlockedIcon** and **Notice**: what is happening, from quietest to loudest.

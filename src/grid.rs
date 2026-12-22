@@ -117,6 +117,9 @@ struct State {
 pub(crate) struct GridBody<'a> {
     pub block_id: String,
     pub screen: Option<&'a Screen>,
+    /// A screen the grid owns, drawn when `screen` is `None`: the popup's
+    /// preview, which is cut from a block's screen as it is drawn.
+    pub owned: Option<Screen>,
     /// The sub-row part of the block's scroll, in pixels.
     pub offset: f32,
     pub cell: (f32, f32),
@@ -126,6 +129,9 @@ pub(crate) struct GridBody<'a> {
     /// `--open link:hover`: a screenshot has to see the state, and no input
     /// may be injected into the desktop to make it.
     pub staged_hover: bool,
+    /// Draw only: no click, wheel or key reaches the block, nor a selection
+    /// starts. The popup's preview.
+    pub read_only: bool,
 }
 
 impl<'a> From<GridBody<'a>> for Element<'a, Message> {
@@ -162,7 +168,7 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
         _viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
-        let Some(screen) = self.screen else { return };
+        let Some(screen) = self.screen.or(self.owned.as_ref()) else { return };
         if bounds.width < 1.0 || bounds.height < 1.0 {
             return;
         }
@@ -187,6 +193,9 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
         shell: &mut Shell<'_, Message>,
         _viewport: &Rectangle,
     ) {
+        if self.read_only {
+            return;
+        }
         let state = tree.state.downcast_mut::<State>();
         // The pointer events carry no modifiers, so they are kept from the
         // keyboard's, which every widget is sent whatever the pointer is over.

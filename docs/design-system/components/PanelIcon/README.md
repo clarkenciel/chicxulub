@@ -1,6 +1,6 @@
 # PanelIcon
 
-Rex Terminal's item in the Plasma system tray: a monochrome glyph that gets a yellow dot when something needs you. Right-click opens a short menu, and left-click opens the Inbox and Sessions popup. It is the NotificationTray's list, reachable without the window. The item, its menu and closing into the panel are built in this client; the popup is not yet (see the end of this card).
+Rex Terminal's item in the Plasma system tray: a monochrome glyph that gets a yellow dot when something needs you. Right-click opens a short menu, and left-click opens the Inbox and Sessions popup. It is the NotificationTray's list, reachable without the window. All of it is built in this client except typing into the preview (see the end of this card).
 
 - **Provide:** the Notices model (the same one the bell reads), the session list with each session's most urgent status, and a data stream for the one pane being previewed.
 - **Protocol:** a StatusNotifierItem on the session bus, with its menu over `com.canonical.dbusmenu`. Plasma draws the icon, tooltip and menu. Rex Terminal draws only the popup.
@@ -63,7 +63,7 @@ One list, two views. The Notices model is the only source. The bell's panel is t
 
 ## In this client (chicxulub)
 
-Built: the item, its two glyphs, the tooltip, the menu, and closing the window into the panel. Not yet built: the popup.
+Built: the item, its two glyphs, the tooltip, the menu, closing the window into the panel, and the popup. Not yet built: Alt+Enter, typing into the preview.
 
 - **Names:** the item's id is `chicxulub` and its title "Chicxulub", and the menu says "Show Chicxulub", for the same reason as AppIcon's desktop id. The glyphs are `chicxulub-symbolic` and `chicxulub-attention-symbolic` in `hicolor/symbolic/apps`. The item names the directory they are in as its `IconThemePath`: `share/icons` beside an installed binary, or the source tree's `assets/icons`.
 - **The attention glyph has no mask.** Plasma draws tray icons with QtSvg, which does not support `<mask>`, so the gap behind the dot is an open card outline that stops where the r 5.25 circle would cut it. Both glyphs carry KDE's `current-color-scheme` stylesheet so Plasma recolours them.
@@ -71,5 +71,8 @@ Built: the item, its two glyphs, the tooltip, the menu, and closing the window i
 - **A daemon.** The client runs as an iced daemon, so it lives on with no window. Closing the window while the item is on the bus destroys the window. Raise Window (`client.window.show`, the menu's "Show Chicxulub", or a middle click) opens a new one at the old size. A Wayland window can't be hidden, and a newly created window is what KWin lets come forward. With the icon off, or with no tray to register with, closing quits as before.
 - **Toggle Panel Icon** (`client.panel_icon.toggle`) is the setting. It is remembered per client and on by default. A `--screenshot` run never shows the icon.
 - **While the window is in the panel, no pane counts as being looked at,** so a blocked focused pane raises its notice and lights the icon.
-- **Until the popup exists,** a left click and Show inbox open the window with the bell's panel open, and Show sessions only opens the window.
+- **The popup is a window of its own** (`src/popup.rs`): undecorated, 880 × 520, with the main window's ground and blur, and placed by KWin, because a Wayland client can't place a window. A left click on the icon opens it on the Inbox, and another left click closes it. Show inbox and Show sessions open it on that tab, or switch the tab of the one already open. It closes on Esc, on its × button, when a row is opened, and when it loses the keyboard. It opens even while the main window is in the panel. Opening a row brings the main window forward, or opens a new one.
+- **The Inbox is the bell's list,** read from the same `Notices`. Pressing `c` on a done row clears it from both. The Sessions tab gives one row per session, with its most urgent status and its focused pane's name. The shown session is marked "shown", and New session is the last row. Clicking a row selects it, and clicking it again opens it, as Enter does.
+- **The preview is read-only and live.** A pane the main window already draws is previewed from that grid. Any other pane gets a stream of its own (`Command::Preview`), which follows the selected row and stops when the popup closes. If the main window comes to show that block, the stream is handed over to it. The preview draws the newest rows that fit, at the window's cell size and never scaled, and its header says "last N rows of C×R".
+- **The footer's keys are fixed, not read from the keymap:** ↑↓, Home/End, Enter, `c`, Tab, Esc. Alt+Enter (type into the preview) is not built, so the preview takes no input.
 - Every menu item is a keymap action: Show Inbox (`client.inbox.show`), Show Sessions (`client.sessions.show`), Raise Window, New Session, Clear Done, Settings and Quit (`client.quit`).
