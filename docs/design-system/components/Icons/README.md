@@ -3,7 +3,7 @@
 The one icon family for every control the client draws: thick-line, round-capped outlines. Two things sit outside it on purpose. The window buttons (`rt-wm`) follow the system decoration. The status icons (WorkingIcon, BlockedIcon, the done check and the error ×) are their own coloured set.
 
 - **Grid and stroke:** a 16×16 viewBox, drawn for 16px and checked at 32px. Strokes are 1.75 units with round caps and joins. There are no fills, except the drag grip's dots and the active bell.
-- **Sizes:** 16px everywhere. The one exception is 12px for the VerticalTabs row actions (`vt-act`), which use the same drawing scaled down; never redraw an icon for a size.
+- **Sizes:** 16px everywhere. The exception is 12px for the VerticalTabs row actions (`vt-act`) and the MinimizedShelf entries, which use the same drawing scaled down; never redraw an icon for a size.
 - **Colour:** `currentColor`, taken from the control: `chrome-muted` (or `muted` inside panels), and `fg` on hover. One colour per icon.
 - **The bell** is the only icon with a state. It is an outline in `chrome-muted` when idle, and filled `pop-yellow` while notifications are active (with a `pop-ink` edge on light grounds; see NotificationTray).
 - **Markup:** any `svg` inside an `rt-icon` button gets the style. Elsewhere, use `<svg class="rt-glyph" viewBox="0 0 16 16">`. `bundle.css` holds the one rule for both, plus `.dot` for filled dots. Draw a control icon nowhere else, and never as a typed glyph (`+`, `×`, `⌕`).
@@ -21,6 +21,8 @@ The one icon family for every control the client draws: thick-line, round-capped
 | Split right | `split-right` | Pane header |
 | Split down | `split-down` | Pane header |
 | Zoom pane | `zoom` | Pane header |
+| Minimize pane | `minimize` | Floating pane header |
+| Minimized pane | `floating` | MinimizedShelf entries |
 | Notifications | `bell` | TitleBar (rt-bell) |
 | Command palette | `palette` | TitleBar (rt-palbtn) |
 | Find | `find` | Reserved: not drawn yet |
@@ -45,6 +47,8 @@ sidebar      <path d="M4 3h8a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2
 split-right  <path d="M4 3h8a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM8 3v10"/>
 split-down   <path d="M4 3h8a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM2 8h12"/>
 zoom         <path d="M9.5 3H13v3.5M13 3l-4 4M6.5 13H3V9.5M3 13l4-4"/>
+minimize     <path d="M3.5 12h9"/>
+floating     <path d="M5.5 2.5h5A1.5 1.5 0 0 1 12 4v3.5A1.5 1.5 0 0 1 10.5 9h-5A1.5 1.5 0 0 1 4 7.5V4a1.5 1.5 0 0 1 1.5-1.5zM3 13h10"/>
 bell         <g transform="rotate(-14 8 8)"><path d="M8 2.6c2.4 0 3.7 1.8 3.7 4.2v2.1l1.5 2.1H2.8l1.5-2.1V6.8c0-2.4 1.3-4.2 3.7-4.2z"/><path d="M6.6 13.2a1.4 1.4 0 0 0 2.8 0z"/></g>
 palette      <path d="M3 4l4 4-4 4M9 12h4"/>
 find         <path d="M7 3a4 4 0 1 1 0 8a4 4 0 1 1 0-8zM10 10l3.5 3.5"/>

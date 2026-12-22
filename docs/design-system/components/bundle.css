@@ -256,6 +256,17 @@ svg.rt-ptr path { fill: var(--accent); stroke: var(--accent); stroke-width: 2; s
 .ht-menu .rt-menu-item > svg.rt-glyph { width: 16px; height: 16px; }
 .ht-stage { position: relative; }
 
+/* MinimizedShelf: the row under the panes that holds minimized floating layers */
+.ms-shelf { display: flex; align-items: center; gap: var(--space-1); height: 26px; flex: none; margin-top: var(--pane-gap); min-width: 0; }
+.ms-chip { display: inline-flex; align-items: center; gap: var(--space-1); height: 26px; flex: 0 1 auto; min-width: 96px; max-width: var(--tab-max-width); box-sizing: border-box; padding: 0 var(--space-2) 0 6px; border: 1px solid var(--line); border-radius: var(--radius-pop); background: none; color: var(--chrome-muted); font: inherit; text-align: left; cursor: default; }
+.ms-chip:hover, .ms-chip.is-hover { background: var(--raised); color: var(--fg); }
+.ms-chip > svg.rt-glyph { width: 12px; height: 12px; }
+.ms-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ms-shelf .ht-more { height: 26px; }
+.ms-menu { position: absolute; z-index: 20; width: 240px; }
+.ms-menu .rt-menu-label { overflow: hidden; text-overflow: ellipsis; margin-right: var(--space-2); }
+.ms-tip { position: absolute; z-index: 30; padding: var(--space-1) var(--space-2); background: var(--raised); border: 1px solid var(--line); border-radius: var(--radius-pop); white-space: nowrap; }
+
 /* PanelIcon: the Plasma system tray item and the popup a left click opens */
 .rt-pi-glyph { width: 22px; height: 22px; flex: none; display: block; }
 .rt-pi-pop { width: 880px; max-width: 100%; height: 520px; box-sizing: border-box; display: flex; flex-direction: column; background: var(--window-ground); border-radius: var(--radius-pane); padding: 0 var(--pane-gap); box-shadow: var(--panel-shadow); }

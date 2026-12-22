@@ -13,6 +13,7 @@
     "components/HorizontalTabs/README.md",
     "components/Icons/README.md",
     "components/Kbd/README.md",
+    "components/MinimizedShelf/README.md",
     "components/Notice/README.md",
     "components/NotificationTray/README.md",
     "components/Pane/README.md",
@@ -82,6 +83,11 @@
       "name": "Kbd",
       "group": "Actions",
       "summary": "A key or chord, in kbd mono on raised with a 2px bottom edge."
+    },
+    {
+      "name": "MinimizedShelf",
+      "group": "Panes",
+      "summary": "The row under the panes where minimized floating layers wait, one entry each, so a hidden pane is always named and one click away."
     },
     {
       "name": "Notice",
