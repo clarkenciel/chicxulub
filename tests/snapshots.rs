@@ -5263,53 +5263,105 @@ mod moving_panes {
         assert!(!escape(&mut wired).is_empty(), "the next is the program's");
     }
 
+    /// Draws the UI `wait` after `left` was dragged to `to`, and dropped there
+    /// or not.
+    fn dragged(wired: &Wired, name: &str, to: Point, wait: u64, drop: bool) -> snapshot::Render {
+        use iced::mouse::{Button, Event};
+        wired
+            .scene
+            .act(name, |ui| {
+                ui.point_at(header("block:left"));
+                let _ = ui.simulate([iced::Event::Mouse(Event::ButtonPressed(Button::Left))]);
+                ui.point_at(to);
+                let _ = ui.simulate([iced::Event::Mouse(Event::CursorMoved { position: to })]);
+                if drop {
+                    let _ = ui.simulate([iced::Event::Mouse(Event::ButtonReleased(Button::Left))]);
+                }
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+                let _ = ui.simulate([iced::Event::Window(iced::window::Event::RedrawRequested(
+                    iced::time::Instant::now(),
+                ))]);
+            })
+            .0
+    }
+
+    /// The same panes after the server has put `left` on the right of `bottom`.
+    fn moved_view() -> SessionView {
+        serde_json::from_str(
+            r#"{"revision":4,"session_id":"session:move","label":"move","active_window_id":"window:w",
+             "windows":[{"window_id":"window:w","label":"one","focused_block_id":"block:left",
+               "layers":[
+                {"layer_id":"layer:tiled","kind":"tiled","bounds":[0,0,1,1],
+                 "layout":{"rect":[0,0,1,1],"split":{"split_id":"split:2","direction":"vertical","ratio":0.5,
+                   "before":{"rect":[0,0,1,0.5],"block_id":"block:top"},
+                   "after":{"rect":[0,0.5,1,0.5],"split":{"split_id":"split:3","direction":"horizontal","ratio":0.5,
+                     "before":{"rect":[0,0.5,0.5,0.5],"block_id":"block:bottom"},
+                     "after":{"rect":[0.5,0.5,0.5,0.5],"block_id":"block:left"}}}}},
+                 "blocks":[{"block_id":"block:left"},{"block_id":"block:top"},{"block_id":"block:bottom"}]}]}]}"#,
+        )
+        .expect("the view after the move")
+    }
+
     #[test]
-    fn the_outline_is_where_the_pane_then_goes_and_covers_nothing() {
+    fn every_pane_slides_to_where_the_drop_will_put_it_and_stays_until_it_does() {
+        let mut wired = wired();
+        let to = within("block:bottom", 0.9, 0.5);
+        let during = dragged(&wired, "move-pane-preview", to, 300, false);
+        let dropped = dragged(&wired, "move-pane-dropped", to, 300, true);
+        let halfway = dragged(&wired, "move-pane-sliding", to, 25, false);
+
+        wired.scene.send(backend::Event::View(std::sync::Arc::new(moved_view())));
+        let after = wired.scene.render("move-pane-after");
+        for id in ["block:left", "block:top", "block:bottom"] {
+            // Inside the corners, which the drag's shadow shows around.
+            let at = snapshot::inset(snapshot::pane_bounds(&pane_of(&moved_view(), id), WINDOW), 4.0);
+            assert_eq!(during.colors(at), after.colors(at), "{id} is previewed where it goes");
+            assert_eq!(dropped.colors(at), after.colors(at), "{id} waits there for the server");
+        }
+        // The dragged pane alone has the drag's shadow, and only while held.
+        let left = snapshot::pane_bounds(&pane_of(&moved_view(), "block:left"), WINDOW);
+        let shadow = Rectangle { x: left.x + 20.0, y: left.y + left.height + 1.0, width: 60.0, height: 2.0 };
+        snapshot::assert_filled(&during, shadow, T.pop_shadow_lg.color, "the shadow");
+        assert!(!dropped.contains(shadow, T.pop_shadow_lg.color));
+
+        // Part way there it is in neither place.
+        let whole = snapshot::canvas_bounds(WINDOW);
+        assert_ne!(halfway.colors(whole), during.colors(whole));
+    }
+
+    #[test]
+    fn a_drag_off_the_panes_slides_them_back() {
         let wired = wired();
         let still = wired.scene.render("move-pane-still");
-        let drag = |name: &str, to: Point| {
-            wired
-                .scene
-                .act(name, |ui| {
-                    use iced::mouse::{Button, Event};
-                    ui.point_at(header("block:left"));
-                    let _ = ui.simulate([iced::Event::Mouse(Event::ButtonPressed(Button::Left))]);
-                    ui.point_at(to);
-                    let _ = ui.simulate([iced::Event::Mouse(Event::CursorMoved { position: to })]);
-                })
-                .0
-        };
-        let during = drag("move-pane-outline", within("block:bottom", 0.9, 0.5));
-
-        // With `left` gone the right half fills the window, so the right of
-        // `bottom` is the bottom-right quarter of it.
-        let area = snapshot::canvas_bounds(WINDOW);
-        let half = theme::metrics::PANE_GAP / 2.0;
-        let left = area.x + area.width / 2.0 + half;
-        let top = area.y + area.height / 2.0 + half;
-        let (right, bottom) = (area.x + area.width, area.y + area.height);
-        let line = |x, y, width, height| Rectangle { x, y, width, height };
-        for (edge, what) in [
-            (line(left, top + 20.0, 2.0, 60.0), "left"),
-            (line(right - 2.0, top + 20.0, 2.0, 60.0), "right"),
-            (line(left + 20.0, top, 60.0, 2.0), "top"),
-            (line(left + 20.0, bottom - 2.0, 60.0, 2.0), "bottom"),
-        ] {
-            snapshot::assert_filled(&during, edge, T.fg, what);
+        let off = dragged(&wired, "move-pane-off", Point::new(300.0, -20.0), 300, false);
+        for id in ["block:top", "block:bottom"] {
+            assert_eq!(off.colors(pane(id)), still.colors(pane(id)));
         }
-        // The drag's hard shadow falls outside it.
-        snapshot::assert_filled(
-            &during,
-            line(left + 20.0, bottom + 1.0, 60.0, 2.0),
-            T.pop_shadow_lg.color,
-            "the shadow",
-        );
-        // Inside, every pixel is as it was.
-        let inside = line(left + 10.0, top + 10.0, right - left - 20.0, bottom - top - 20.0);
-        assert_eq!(during.colors(inside), still.colors(inside));
+    }
 
-        // One more, across panes, to look at.
-        let _ = drag("move-pane-outline-across", within("block:top", 0.5, 0.1));
+    #[test]
+    fn a_drop_the_server_refuses_is_undone() {
+        let wired = wired();
+        let still = wired.scene.render("move-pane-refused-still");
+        // Past the wait for an answer, then the slide back.
+        use iced::mouse::{Button, Event};
+        let to = within("block:bottom", 0.9, 0.5);
+        let (back, _, ()) = wired.scene.act("move-pane-refused", |ui| {
+            ui.point_at(header("block:left"));
+            let _ = ui.simulate([iced::Event::Mouse(Event::ButtonPressed(Button::Left))]);
+            ui.point_at(to);
+            let _ = ui.simulate([iced::Event::Mouse(Event::CursorMoved { position: to })]);
+            let _ = ui.simulate([iced::Event::Mouse(Event::ButtonReleased(Button::Left))]);
+            for wait in [2100, 200, 10] {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+                let _ = ui.simulate([iced::Event::Window(iced::window::Event::RedrawRequested(
+                    iced::time::Instant::now(),
+                ))]);
+            }
+        });
+        for id in ["block:top", "block:bottom"] {
+            assert_eq!(back.colors(pane(id)), still.colors(pane(id)), "{id}");
+        }
     }
 }
 

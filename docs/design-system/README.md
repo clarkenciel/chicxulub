@@ -104,7 +104,7 @@ Weights are 400 for text, 600 for titles, 700 for headings and bold terminal tex
 - **Owned elsewhere:** a dashed `Size from <client>` chip in the header; clicking it takes ownership.
 - **Connection lost:** the host dot becomes a `danger` ring and a danger `Notice` appears. Panes stay readable and stop taking input.
 - **Disabled:** `opacity-disabled`. **Stale records:** `opacity-hidden`. **Minimized layers:** not drawn; each waits on the MinimizedShelf, at full contrast.
-- **Motion:** none. Nothing loops or pulses, and the palette and prompts appear without animation. A status changes by redrawing, not by moving.
+- **Motion:** none, but for one thing: panes slide to a preview of their new places while one is dragged (see SplitLayout), since a jump would hide which pane went where. Nothing loops or pulses, and the palette and prompts appear without animation. A status changes by redrawing, not by moving.
 
 ## Components
 

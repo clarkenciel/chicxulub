@@ -167,7 +167,7 @@ fn a_split_and_a_new_tab_open_where_the_focused_pane_is() {
 
 #[test]
 #[ignore = "needs a rex binary; run with --ignored"]
-fn a_moved_pane_lands_where_its_outline_was() {
+fn a_move_puts_every_pane_where_the_preview_did() {
     let Some(server) = TestServer::start() else {
         panic!("no rex binary: set $REX_BIN or put rex on PATH");
     };
@@ -202,23 +202,25 @@ fn a_moved_pane_lands_where_its_outline_was() {
             let expected = app
                 .window()
                 .unwrap()
-                .rect_after_move(&moved, &anchor, direction, side)
+                .rects_after_move(&moved, &anchor, direction, side)
                 .expect("somewhere to land");
             app.commands
                 .as_ref()
                 .unwrap()
                 .send(Command::MovePane { block_id: moved.clone(), anchor: anchor.clone(), direction, side })
                 .expect("backend alive");
-            app.wait_until("the pane to land where it was shown", |app| {
+            app.wait_until("the panes to be where they were shown", |app| {
                 app.window().is_some_and(|window| {
                     window.sits_beside(&moved, &anchor, direction, side)
-                        && window.panes().iter().any(|pane| {
+                        && window.panes().iter().all(|pane| {
                             let near = |a: f32, b: f32| (a - b).abs() < 1e-3;
-                            pane.block_id == moved
-                                && near(pane.rect.x, expected.x)
-                                && near(pane.rect.y, expected.y)
-                                && near(pane.rect.w, expected.w)
-                                && near(pane.rect.h, expected.h)
+                            expected.iter().any(|(block_id, rect)| {
+                                *block_id == pane.block_id
+                                    && near(pane.rect.x, rect.x)
+                                    && near(pane.rect.y, rect.y)
+                                    && near(pane.rect.w, rect.w)
+                                    && near(pane.rect.h, rect.h)
+                            })
                         })
                 })
             })

@@ -7,7 +7,7 @@
 //! widget is the grid, which clips; see `src/grid.rs`.
 //!
 //! The gap between panes is the window ground showing through, and nothing is
-//! drawn in it but the outline of where a dragged pane would land.
+//! drawn in it but the shadow of a pane being dragged.
 
 use crate::actions::{Action, Direction};
 use crate::blockinfo::{BlockInfo, State, StatusRecord};
@@ -21,6 +21,7 @@ use iced::advanced::widget::{Operation, Tree, Widget};
 use iced::advanced::{Clipboard, Layout, Shell, layout, overlay, renderer};
 use iced::advanced::renderer::Renderer as _;
 use iced::mouse::{self, Cursor};
+use iced::time::Instant;
 use iced::widget::{
     Space, button, column, container, mouse_area, rich_text, row, span, text, tooltip,
 };
@@ -30,6 +31,7 @@ use iced::{
 };
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 /// An edge this close to the area's edge is an outer edge.
 const EDGE_EPSILON: f32 = 0.001;
@@ -292,17 +294,18 @@ pub fn handle_at<'a>(
 
 /// Where a dragged pane would land.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Landing {
-    /// Its rectangle there, in fractions of the window.
-    pub rect: session::Rect,
-    /// The pane it would split, how, and which half it would take. `None`
-    /// where it already is.
-    pub beside: Option<(String, session::Direction, session::Side)>,
+pub enum Landing {
+    /// Where it already is.
+    Stay,
+    /// In a new split with `anchor`.
+    Beside { anchor: String, direction: session::Direction, side: session::Side },
 }
 
 /// Where `block_id` lands if it is dropped at `point`: the half of the pane
 /// under the pointer on the side of the edge the pointer is nearest to, as a
-/// share of that pane's size. Over a gap, the pane nearest the pointer counts.
+/// share of that pane's size. `rects` is where the panes are *at rest*: were it
+/// where a preview has slid them, the pane under a still pointer would change
+/// with every slide, and the preview would never settle. Over a gap, the pane nearest the pointer counts.
 /// `None` outside the area, or when the pane can't be dragged any more.
 pub fn landing_at(
     window: &session::Window,
@@ -315,10 +318,6 @@ pub fn landing_at(
     if !Rectangle::with_size(area).contains(point) || !window.can_drag(block_id) {
         return None;
     }
-    let stay = || {
-        let pane = panes.iter().find(|pane| pane.block_id == block_id)?;
-        Some(Landing { rect: pane.rect, beside: None })
-    };
     // Front to back, so of two panes under the pointer the front one counts.
     let (pane, at) = panes
         .iter()
@@ -326,7 +325,7 @@ pub fn landing_at(
         .rev()
         .min_by(|(_, a), (_, b)| a.distance(point).total_cmp(&b.distance(point)))?;
     if pane.block_id == block_id {
-        return stay();
+        return Some(Landing::Stay);
     }
     let across = (point.x - at.center_x()) / at.width.max(1.0);
     let down = (point.y - at.center_y()) / at.height.max(1.0);
@@ -337,43 +336,72 @@ pub fn landing_at(
     };
     let side = if offset < 0.0 { session::Side::Before } else { session::Side::After };
     if window.sits_beside(block_id, &pane.block_id, direction, side) {
-        return stay();
+        return Some(Landing::Stay);
     }
-    Some(Landing {
-        rect: window.rect_after_move(block_id, &pane.block_id, direction, side)?,
-        beside: Some((pane.block_id.clone(), direction, side)),
-    })
+    Some(Landing::Beside { anchor: pane.block_id.clone(), direction, side })
 }
 
-/// The outline of where a dragged pane would land: the `fg` ring a pane has
-/// and the hard shadow that marks a drag, with nothing inside, since terminal
-/// text is never covered or tinted.
-fn draw_landing(renderer: &mut Renderer, at: Rectangle, viewport: Rectangle) {
-    let tokens = tokens();
-    let shadow = tokens.pop_shadow_lg;
-    let [dx, dy] = shadow.offset;
-    let quad = |bounds, border| renderer::Quad { bounds, border, ..renderer::Quad::default() };
-    let radius = metrics::RADIUS_PANE.into();
-    // A shadow is drawn whole and would show through the empty middle, so
-    // only the two strips of it past the outline are.
-    let strips = [
-        Rectangle { x: at.x + at.width, y: at.y, width: dx, height: at.height + dy },
-        Rectangle { x: at.x, y: at.y + at.height, width: at.width, height: dy },
-    ];
-    for strip in strips.iter().filter_map(|strip| strip.intersection(&viewport)) {
-        renderer.with_layer(strip, |renderer| {
-            renderer.fill_quad(
-                quad(at + Vector::new(dx, dy), Border { radius, ..Border::default() }),
-                rgb(shadow.color),
-            );
-        });
+/// How long the panes take to slide to a new arrangement.
+const SLIDE: Duration = Duration::from_millis(140);
+/// How long the panes stay as a drop left them, waiting for the server's view
+/// to say the same. After that the move was refused, and they slide back.
+const DROP_WAIT: Duration = Duration::from_secs(2);
+
+/// Panes on their way from one arrangement to another, by block.
+#[derive(Debug, Clone)]
+struct Slide {
+    from: HashMap<String, Rectangle>,
+    to: HashMap<String, Rectangle>,
+    start: Instant,
+}
+
+impl Slide {
+    /// Already at `to`, with nowhere to go yet.
+    fn resting(to: HashMap<String, Rectangle>, now: Instant) -> Self {
+        Slide { from: to.clone(), to, start: now }
     }
-    renderer.with_layer(viewport, |renderer| {
-        renderer.fill_quad(
-            quad(at, Border { color: rgb(tokens.fg), width: 2.0, radius }),
-            Color::TRANSPARENT,
-        );
-    });
+
+    /// Heads for `to` from wherever the panes are, unless it already is.
+    fn aim(&mut self, to: HashMap<String, Rectangle>, now: Instant) {
+        if self.to != to {
+            self.from = self.to.keys().filter_map(|id| Some((id.clone(), self.at(id, now)?))).collect();
+            self.to = to;
+            self.start = now;
+        }
+    }
+
+    fn is_done(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.start) >= SLIDE
+    }
+
+    /// Where a block is now: fast at first, and settling in.
+    fn at(&self, block_id: &str, now: Instant) -> Option<Rectangle> {
+        let to = *self.to.get(block_id)?;
+        let Some(from) = self.from.get(block_id).filter(|_| !self.is_done(now)) else { return Some(to) };
+        let time = now.saturating_duration_since(self.start).as_secs_f32() / SLIDE.as_secs_f32();
+        let part = 1.0 - (1.0 - time).powi(3);
+        let between = |from: f32, to: f32| from + (to - from) * part;
+        Some(Rectangle {
+            x: between(from.x, to.x),
+            y: between(from.y, to.y),
+            width: between(from.width, to.width),
+            height: between(from.height, to.height),
+        })
+    }
+}
+
+/// The hard shadow that marks the pane being dragged.
+fn draw_drag_shadow(renderer: &mut Renderer, pane: Rectangle) {
+    let shadow = tokens().pop_shadow_lg;
+    let [dx, dy] = shadow.offset;
+    renderer.fill_quad(
+        renderer::Quad {
+            bounds: pane + Vector::new(dx, dy),
+            border: Border { radius: metrics::RADIUS_PANE.into(), ..Border::default() },
+            ..renderer::Quad::default()
+        },
+        rgb(shadow.color),
+    );
 }
 
 /// How a grip looks under the pointer.
@@ -427,7 +455,7 @@ enum Drag {
 enum Phase {
     /// Held, and so far only a click.
     Pressed,
-    /// Being moved, with the outline showing.
+    /// Being moved, with the panes showing the outcome.
     Moving,
     /// Called off with Escape, and waiting for the button to come up.
     CalledOff,
@@ -442,19 +470,45 @@ struct Held {
     by: Vector,
 }
 
+/// A pane let go of, with the panes still where the preview had them until the
+/// server's view moves them there (they then differ from `before`).
+#[derive(Debug, Clone)]
+struct Dropped {
+    block_id: String,
+    landing: Landing,
+    before: Vec<(String, session::Rect)>,
+    at: Instant,
+}
+
 #[derive(Debug, Default)]
 struct Hold {
     drag: Option<Drag>,
     held: Option<Held>,
+    dropped: Option<Dropped>,
+    /// Set from the start of a tiled pane's drag until every pane is at rest.
+    slide: Option<Slide>,
 }
 
 impl Hold {
     /// Drops what the view has now overtaken.
-    fn settle(&mut self, floats: &[session::Float]) {
+    fn settle(&mut self, floats: &[session::Float], panes: &[Pane], now: Instant) {
         if let Some(held) = &self.held
             && !floats.iter().any(|float| float.layer_id == held.layer_id && float.bounds == held.bounds)
         {
             self.held = None;
+        }
+        if let Some(dropped) = &self.dropped
+            && (places(panes) != dropped.before || now.saturating_duration_since(dropped.at) >= DROP_WAIT)
+        {
+            self.dropped = None;
+        }
+    }
+
+    /// The tiled pane being moved, if one is.
+    fn moving(&self) -> Option<&str> {
+        match &self.drag {
+            Some(Drag::Pane { block_id, phase: Phase::Moving, .. }) => Some(block_id),
+            _ => None,
         }
     }
 
@@ -466,6 +520,10 @@ impl Hold {
             _ => Vector::ZERO,
         }
     }
+}
+
+fn places(panes: &[Pane]) -> Vec<(String, session::Rect)> {
+    panes.iter().map(|pane| (pane.block_id.clone(), pane.rect)).collect()
 }
 
 /// How many pixels the split's axis is long.
@@ -502,9 +560,33 @@ impl<'a> SplitLayout<'a> {
     }
 
     /// Where the pane being dragged would land.
-    fn landing(&self, state: &Hold, layout: Layout<'_>) -> Option<Landing> {
+    fn landing(&self, state: &Hold, area: Size) -> Option<Landing> {
         let Some(Drag::Pane { block_id, at, phase: Phase::Moving, .. }) = &state.drag else { return None };
-        landing_at(self.window?, &self.panes, &Self::laid_out(layout), block_id, *at, layout.bounds().size())
+        let rects: Vec<Rectangle> =
+            self.panes.iter().map(|pane| pane_rect(pane.rect, area, self.scale)).collect();
+        landing_at(self.window?, &self.panes, &rects, block_id, *at, area)
+    }
+
+    /// Where each pane belongs now: where the view has it, or where the drag in
+    /// hand, or a drop the server hasn't answered yet, would put it.
+    fn arrangement(&self, state: &Hold, area: Size) -> HashMap<String, Rectangle> {
+        let landing = self.landing(state, area);
+        let to = match (&landing, state.moving(), &state.dropped) {
+            (Some(landing), Some(block_id), _) => Some((block_id, landing)),
+            (None, None, Some(dropped)) => Some((dropped.block_id.as_str(), &dropped.landing)),
+            _ => None,
+        };
+        let previewed = to.and_then(|(block_id, landing)| match landing {
+            Landing::Stay => None,
+            Landing::Beside { anchor, direction, side } => {
+                self.window?.rects_after_move(block_id, anchor, *direction, *side)
+            }
+        });
+        previewed
+            .unwrap_or_else(|| places(&self.panes))
+            .into_iter()
+            .map(|(block_id, rect)| (block_id, pane_rect(rect, area, self.scale)))
+            .collect()
     }
 
     /// An event for a tiled pane held by its header. Whether it is spent.
@@ -515,7 +597,8 @@ impl<'a> SplitLayout<'a> {
         layout: Layout<'_>,
         shell: &mut Shell<'_, Message>,
     ) -> bool {
-        let landing = self.landing(state, layout);
+        let area = layout.bounds().size();
+        let landing = self.landing(state, area);
         let Some(Drag::Pane { block_id, from, at, phase }) = &mut state.drag else { return false };
         match event {
             Event::Mouse(mouse::Event::CursorMoved { position }) => {
@@ -524,17 +607,29 @@ impl<'a> SplitLayout<'a> {
                 if *phase == Phase::Pressed && from.distance(*at) >= DRAG_THRESHOLD {
                     *phase = Phase::Moving;
                     shell.publish(Message::DraggingPane(true));
+                    state.dropped = None;
+                    if state.slide.is_none() {
+                        let resting = self
+                            .panes
+                            .iter()
+                            .map(|pane| (pane.block_id.clone(), pane_rect(pane.rect, area, self.scale)))
+                            .collect();
+                        state.slide = Some(Slide::resting(resting, Instant::now()));
+                    }
                 }
-                if *phase == Phase::Moving {
+                let spent = *phase != Phase::Pressed;
+                if self.landing(state, area) != landing {
+                    shell.invalidate_layout();
                     shell.request_redraw();
                 }
-                *phase != Phase::Pressed
+                spent
             }
             Event::Keyboard(iced::keyboard::Event::KeyPressed {
                 key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
                 ..
             }) if *phase == Phase::Moving => {
                 *phase = Phase::CalledOff;
+                shell.invalidate_layout();
                 shell.request_redraw();
                 true
             }
@@ -543,14 +638,39 @@ impl<'a> SplitLayout<'a> {
                 if !clicked {
                     shell.publish(Message::DraggingPane(false));
                 }
-                if let Some((anchor, direction, side)) = landing.and_then(|landing| landing.beside) {
+                if let Some(landing @ Landing::Beside { .. }) = landing {
+                    let Landing::Beside { anchor, direction, side } = landing.clone() else { unreachable!() };
+                    let block_id = block_id.clone();
                     shell.publish(Message::MovePane { block_id: block_id.clone(), anchor, direction, side });
+                    let before = places(&self.panes);
+                    state.dropped = Some(Dropped { block_id, landing, before, at: Instant::now() });
                 }
                 state.drag = None;
+                shell.invalidate_layout();
                 shell.request_redraw();
                 !clicked
             }
             _ => false,
+        }
+    }
+
+    /// Keeps a slide going from one frame to the next, and ends the wait for a
+    /// drop the server never answered.
+    fn animate(&self, state: &Hold, now: Instant, shell: &mut Shell<'_, Message>) {
+        let Some(slide) = &state.slide else { return };
+        if !slide.is_done(now) {
+            shell.invalidate_layout();
+            shell.request_redraw();
+        } else if let Some(dropped) = &state.dropped {
+            shell.invalidate_layout();
+            let expiry = dropped.at + DROP_WAIT;
+            if now < expiry {
+                shell.request_redraw_at(expiry);
+            } else {
+                shell.request_redraw();
+            }
+        } else {
+            shell.invalidate_layout();
         }
     }
 
@@ -727,7 +847,19 @@ impl<'a> Widget<Message, Theme, Renderer> for SplitLayout<'a> {
         // A layer being dragged, or let go of and not yet moved by the
         // server, is drawn where the pointer left it.
         let state = tree.state.downcast_mut::<Hold>();
-        state.settle(&self.floats);
+        let now = Instant::now();
+        state.settle(&self.floats, &self.panes, now);
+        // A tiled pane's drag slides the panes to what a drop would give.
+        // Without one they go straight to where the view has them.
+        if state.slide.is_some() {
+            let to = self.arrangement(state, area);
+            if let Some(slide) = &mut state.slide {
+                slide.aim(to, now);
+                if slide.is_done(now) && state.dropped.is_none() && !matches!(state.drag, Some(Drag::Pane { .. })) {
+                    state.slide = None;
+                }
+            }
+        }
         let mut shift = vec![Vector::ZERO; self.panes.len()];
         for float in &self.floats {
             let by = state.shift_of(&float.layer_id);
@@ -737,6 +869,8 @@ impl<'a> Widget<Message, Theme, Renderer> for SplitLayout<'a> {
                 }
             }
         }
+        let slide = state.slide.clone();
+        let slide = slide.as_ref();
         let nodes = self
             .children
             .iter_mut()
@@ -744,7 +878,9 @@ impl<'a> Widget<Message, Theme, Renderer> for SplitLayout<'a> {
             .zip(&self.panes)
             .zip(shift)
             .map(|(((child, tree), pane), shift)| {
-                let at = pane_rect(pane.rect, area, self.scale);
+                let at = slide
+                    .and_then(|slide| slide.at(&pane.block_id, now))
+                    .unwrap_or_else(|| pane_rect(pane.rect, area, self.scale));
                 let limits = layout::Limits::new(at.size(), at.size());
                 child
                     .as_widget_mut()
@@ -787,6 +923,9 @@ impl<'a> Widget<Message, Theme, Renderer> for SplitLayout<'a> {
     ) {
         // A drag is the layout's own, before any pane's.
         let mut state = std::mem::take(tree.state.downcast_mut::<Hold>());
+        if let Event::Window(iced::window::Event::RedrawRequested(now)) = event {
+            self.animate(&state, *now, shell);
+        }
         let spent = self.drag(&mut state, event, layout, cursor, shell);
         *tree.state.downcast_mut::<Hold>() = state;
         if spent {
@@ -885,28 +1024,31 @@ impl<'a> Widget<Message, Theme, Renderer> for SplitLayout<'a> {
             None
         };
 
-        for (index, ((child, tree), layout)) in self
-            .children
-            .iter()
-            .zip(&tree.children)
-            .zip(layout.children())
-            .enumerate()
-        {
-            let cursor = if hit.is_some_and(|hit| index < hit) { Cursor::Unavailable } else { cursor };
+        let state = tree.state.downcast_ref::<Hold>();
+        let sliding = state.slide.is_some();
+        // The pane being moved, or just dropped, passes in front of the rest.
+        let front = state
+            .moving()
+            .or(state.dropped.as_ref().map(|dropped| dropped.block_id.as_str()))
+            .and_then(|block_id| self.panes.iter().position(|pane| pane.block_id == block_id));
+        let mut order: Vec<_> =
+            self.children.iter().zip(&tree.children).zip(layout.children()).enumerate().collect();
+        order.sort_by_key(|(index, _)| Some(*index) == front);
+
+        for (index, ((child, tree), layout)) in order {
+            let cursor =
+                if sliding || hit.is_some_and(|hit| index < hit) { Cursor::Unavailable } else { cursor };
+            if state.moving().is_some() && Some(index) == front {
+                // The window's own viewport: at the area's edge the shadow
+                // falls in the padding around it.
+                renderer.with_layer(window, |renderer| draw_drag_shadow(renderer, layout.bounds()));
+            }
             // A layer apiece: a renderer paints a layer's quads before its
             // geometry, so a floating pane drawn into its neighbour's layer
             // would sit *under* that neighbour's grid.
             renderer.with_layer(viewport, |renderer| {
                 child.as_widget().draw(tree, renderer, theme, style, layout, cursor, &viewport);
             });
-        }
-
-        if let Some(landing) = self.landing(tree.state.downcast_ref::<Hold>(), layout) {
-            let area = layout.bounds();
-            let at = pane_rect(landing.rect, area.size(), self.scale) + (area.position() - Point::ORIGIN);
-            // The window's own viewport: at the area's edge the shadow falls
-            // in the padding around it.
-            draw_landing(renderer, at, window);
         }
     }
 
@@ -1615,7 +1757,10 @@ mod tests {
         let panes = window.panes();
         let rects: Vec<Rectangle> = panes.iter().map(|p| pane_rect(p.rect, AREA, 1.0)).collect();
         let at = |block: &str, x, y| landing_at(&window, &panes, &rects, block, Point::new(x, y), AREA);
-        let beside = |block: &str, x, y| at(block, x, y).expect("somewhere to land").beside;
+        let beside = |block: &str, x, y| match at(block, x, y).expect("somewhere to land") {
+            Landing::Beside { anchor, direction, side } => Some((anchor, direction, side)),
+            Landing::Stay => None,
+        };
 
         // `b` over each edge of `a`, clear of the floating layer.
         assert_eq!(beside("b", 10.0, 300.0), Some(("a".into(), Direction::Horizontal, Side::Before)));
@@ -1628,14 +1773,34 @@ mod tests {
         assert_eq!(beside("b", 497.0, 500.0).map(|to| to.0), Some("a".to_owned()));
 
         // Over itself, or on the side of its sibling it already has, it stays.
-        let own = panes[1].rect;
-        assert_eq!(at("b", 800.0, 50.0), Some(Landing { rect: own, beside: None }));
-        assert_eq!(at("b", 750.0, 170.0), Some(Landing { rect: own, beside: None }));
+        assert_eq!(at("b", 800.0, 50.0), Some(Landing::Stay));
+        assert_eq!(at("b", 750.0, 170.0), Some(Landing::Stay));
         // Outside the panes there is nowhere.
         assert_eq!(at("b", -5.0, 50.0), None);
         assert_eq!(at("b", 50.0, 700.0), None);
         // A floating pane isn't moved this way.
         assert_eq!(at("d", 10.0, 300.0), None);
+    }
+
+    #[test]
+    fn a_slide_starts_where_the_panes_are_and_turns_without_a_jump() {
+        let place = |x: f32| HashMap::from([("a".to_owned(), Rectangle { x, y: 0.0, width: 10.0, height: 10.0 })]);
+        let start = Instant::now();
+        let x = |slide: &Slide, at: Instant| slide.at("a", at).unwrap().x;
+        let mut slide = Slide::resting(place(0.0), start);
+        slide.aim(place(100.0), start);
+        assert_eq!(x(&slide, start), 0.0);
+        let half = start + SLIDE / 2;
+        let midway = x(&slide, half);
+        assert!(midway > 50.0 && midway < 100.0, "{midway}");
+        // Aimed at where it is already going, it carries on.
+        slide.aim(place(100.0), half);
+        assert_eq!(x(&slide, half), midway);
+        // Turned back part way, it leaves from where it is.
+        slide.aim(place(0.0), half);
+        assert_eq!(x(&slide, half), midway);
+        assert_eq!(x(&slide, half + SLIDE), 0.0);
+        assert!(slide.is_done(half + SLIDE));
     }
 
     #[test]

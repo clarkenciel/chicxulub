@@ -364,26 +364,41 @@ impl Node {
         matches!(&self.kind, NodeKind::Block(id) if id == block_id)
     }
 
-    /// Where `block_id` would sit if this node filled `rect` and `gone` had
-    /// left it: the half beside `gone` takes the whole of their split, and
-    /// every other split keeps its ratio.
-    fn rect_without(&self, gone: &str, block_id: &str, rect: Rect) -> Option<Rect> {
+    /// Every block under this node and where it would sit if the node filled
+    /// `rect` and `moved` had gone to its half of `anchor`. The half beside
+    /// `moved`'s old place takes the whole of their split, and every other
+    /// split keeps its ratio.
+    fn rects_after_move(
+        &self,
+        moved: &str,
+        (anchor, direction, side): (&str, Direction, Side),
+        rect: Rect,
+        out: &mut Vec<(String, Rect)>,
+    ) {
+        let to = (anchor, direction, side);
         match &self.kind {
-            NodeKind::Block(id) => (id == block_id).then_some(rect),
-            NodeKind::Split(split) if split.before.is_block(gone) => {
-                split.after.rect_without(gone, block_id, rect)
+            NodeKind::Block(id) if id == anchor => {
+                let (before, after) = rect.split(direction, 0.5);
+                let (theirs, ours) = match side {
+                    Side::Before => (after, before),
+                    Side::After => (before, after),
+                };
+                out.push((id.clone(), theirs));
+                out.push((moved.to_owned(), ours));
             }
-            NodeKind::Split(split) if split.after.is_block(gone) => {
-                split.before.rect_without(gone, block_id, rect)
+            NodeKind::Block(id) => out.push((id.clone(), rect)),
+            NodeKind::Split(split) if split.before.is_block(moved) => {
+                split.after.rects_after_move(moved, to, rect, out);
+            }
+            NodeKind::Split(split) if split.after.is_block(moved) => {
+                split.before.rects_after_move(moved, to, rect, out);
             }
             NodeKind::Split(split) => {
                 let (before, after) = rect.split(split.direction, split.ratio);
-                split
-                    .before
-                    .rect_without(gone, block_id, before)
-                    .or_else(|| split.after.rect_without(gone, block_id, after))
+                split.before.rects_after_move(moved, to, before, out);
+                split.after.rects_after_move(moved, to, after, out);
             }
-            NodeKind::Empty => None,
+            NodeKind::Empty => {}
         }
     }
 
@@ -485,30 +500,29 @@ impl Window {
         })
     }
 
-    /// Where `session.move_block` would put `block_id`: half of `anchor`, as
-    /// `anchor` will be once the block has left its own place. The server
-    /// does the real arithmetic; this is only for showing it beforehand.
-    pub fn rect_after_move(
+    /// Where every drawn block would be after `session.move_block` put
+    /// `block_id` in its half of `anchor`. The server does the real
+    /// arithmetic; this is only for showing the result beforehand.
+    pub fn rects_after_move(
         &self,
         block_id: &str,
         anchor: &str,
         direction: Direction,
         side: Side,
-    ) -> Option<Rect> {
+    ) -> Option<Vec<(String, Rect)>> {
         if block_id == anchor {
             return None;
         }
-        let room = self
+        let mut out = Vec::new();
+        for layout in self
             .layers
             .iter()
             .filter(|layer| !layer.is_minimized())
             .filter_map(|layer| layer.layout.as_ref())
-            .find_map(|layout| layout.rect_without(block_id, anchor, layout.rect))?;
-        let (before, after) = room.split(direction, 0.5);
-        Some(match side {
-            Side::Before => before,
-            Side::After => after,
-        })
+        {
+            layout.rects_after_move(block_id, (anchor, direction, side), layout.rect, &mut out);
+        }
+        out.iter().any(|(id, _)| id == block_id).then_some(out)
     }
 
     /// The panes to draw, back to front.
@@ -742,28 +756,40 @@ mod tests {
     }
 
     #[test]
-    fn a_moved_pane_gets_half_of_its_anchor_as_it_will_be() {
+    fn a_moved_pane_halves_its_anchor_and_its_old_neighbours_take_its_room() {
         let window = nested();
-        let rect = |x, y, w, h| Some(Rect { x, y, w, h });
-        // `c` leaves, so `b` has the whole right half to share.
+        let after = |moved, anchor, direction, side| {
+            let mut rects = window.rects_after_move(moved, anchor, direction, side).expect("a move");
+            rects.sort_by(|a, b| a.0.cmp(&b.0));
+            rects.into_iter().map(|(id, r)| (id, [r.x, r.y, r.w, r.h])).collect::<Vec<_>>()
+        };
+        let float = ("d".to_owned(), [0.2, 0.3, 0.4, 0.3]);
+        // `c` leaves, so `b` has the whole right half to share with it.
         assert_eq!(
-            window.rect_after_move("c", "b", Direction::Horizontal, Side::Before),
-            rect(0.5, 0.0, 0.25, 1.0)
+            after("c", "b", Direction::Horizontal, Side::Before),
+            [
+                ("a".to_owned(), [0.0, 0.0, 0.5, 1.0]),
+                ("b".to_owned(), [0.75, 0.0, 0.25, 1.0]),
+                ("c".to_owned(), [0.5, 0.0, 0.25, 1.0]),
+                float.clone(),
+            ]
         );
-        // `a` leaves, so the right half fills the window and `b` its top quarter.
+        // `a` leaves, so the right half fills the window, `b` its top quarter.
         assert_eq!(
-            window.rect_after_move("a", "b", Direction::Vertical, Side::After),
-            rect(0.0, 0.125, 1.0, 0.125)
-        );
-        // `b` leaving doesn't change `a`.
-        assert_eq!(
-            window.rect_after_move("b", "a", Direction::Vertical, Side::Before),
-            rect(0.0, 0.0, 0.5, 0.5)
+            after("a", "b", Direction::Vertical, Side::After),
+            [
+                ("a".to_owned(), [0.0, 0.125, 1.0, 0.125]),
+                ("b".to_owned(), [0.0, 0.0, 1.0, 0.125]),
+                ("c".to_owned(), [0.0, 0.25, 1.0, 0.75]),
+                float,
+            ]
         );
         // Into a floating layer, whose rectangle is its own.
-        let Some(into) = window.rect_after_move("a", "d", Direction::Horizontal, Side::After) else { panic!() };
-        assert!((into.x - 0.4).abs() < 1e-6 && (into.w - 0.2).abs() < 1e-6, "{into:?}");
-        assert_eq!(window.rect_after_move("a", "a", Direction::Horizontal, Side::After), None);
+        let into = after("a", "d", Direction::Horizontal, Side::After);
+        let [x, _, w, _] = into[0].1;
+        assert!((x - 0.4).abs() < 1e-6 && (w - 0.2).abs() < 1e-6, "{into:?}");
+        assert_eq!(into[1].1, [0.0, 0.0, 1.0, 0.25], "and `b` takes the room it left");
+        assert_eq!(window.rects_after_move("a", "a", Direction::Horizontal, Side::After), None);
     }
 
     #[test]
