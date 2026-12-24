@@ -681,6 +681,30 @@ fn undoing_the_close_of_a_last_tab_brings_the_session_back() {
     });
 }
 
+/// The same for one pane of several, which is held on its own.
+#[test]
+#[ignore = "needs a rex binary; run with --ignored"]
+fn undoing_the_close_of_a_pane_brings_it_back() {
+    use chicxulub::actions::{Action, Direction};
+
+    let Some(server) = TestServer::start() else {
+        panic!("no rex binary: set $REX_BIN or put rex on PATH");
+    };
+    server.rex(&["new", "panes", "--", "cat"]);
+
+    let runtime = tokio::runtime::Runtime::new().expect("a tokio runtime");
+    runtime.block_on(async {
+        let mut client = Watched::start(&server).await;
+        client.send(BackendCommand::Act(Action::Split(Direction::Right)));
+        client.until("two panes", |it| it.panes == 2).await;
+        client.send(BackendCommand::Act(Action::ClosePane));
+        client.until("one pane", |it| it.panes == 1).await;
+        client.send(BackendCommand::Act(Action::UndoClose));
+        client.until("the pane to return", |it| it.panes == 2).await;
+        assert_eq!(client.failed, Vec::<String>::new(), "nothing should have failed");
+    });
+}
+
 /// A window that goes away by itself — a shell exiting, another client — ends
 /// the session the same way, but only the session being shown.
 #[test]

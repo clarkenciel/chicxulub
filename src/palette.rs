@@ -15,7 +15,7 @@
 //! what appear here.
 
 use crate::actions::{self, Action};
-use crate::keymap::Keymap;
+use crate::keymap::{Keymap, chip_keys, describe_keys};
 use serde_json::Value;
 use std::borrow::Borrow;
 use std::collections::HashMap;
@@ -329,7 +329,11 @@ fn takes_no_arguments(args: Option<&Value>) -> bool {
 }
 
 /// Every action worth showing, this client's own first, then the server's.
-pub fn entries(keymap: &Keymap) -> Vec<Entry> {
+///
+/// `focused` is the creator of the block that has focus. A block's action
+/// runs on the focused block, so one for another kind of block could only
+/// fail, and isn't listed.
+pub fn entries(keymap: &Keymap, focused: Option<&str>) -> Vec<Entry> {
     let mut all: Vec<Entry> = Vec::new();
 
     for declared in actions::catalogue() {
@@ -359,6 +363,16 @@ pub fn entries(keymap: &Keymap) -> Vec<Entry> {
         if action.title.is_empty() || !action.takes_no_arguments() {
             continue;
         }
+        if action.kind == "block" && (focused.is_none() || action.block_type() != focused) {
+            continue;
+        }
+        // The keys inside the block first, since that is where it has focus.
+        let mut chips: Vec<Vec<String>> =
+            action.own_keys().iter().map(|keys| chip_keys(keys)).collect();
+        chips.extend(keymap.chips_for(&action.name, None));
+        let mut keys: Vec<String> =
+            action.own_keys().iter().map(|keys| describe_keys(keys)).collect();
+        keys.extend(keymap.keys_for(&action.name, None));
         let mut entry = Entry::new(
             action.name.clone(),
             action.title.clone(),
@@ -367,10 +381,10 @@ pub fn entries(keymap: &Keymap) -> Vec<Entry> {
             // no category of its own under "Actions".
             if action.category.is_empty() { "Actions".to_owned() } else { action.category.clone() },
             &action.keywords,
-            keymap.keys_for(&action.name, None),
+            keys,
             Run::There(action.name.clone()),
         );
-        entry.chips = keymap.chips_for(&action.name, None);
+        entry.chips = chips;
         // Only the configuration file's own say where they came from; a
         // block creator's source is an identifier, not a place to look.
         if action.kind == "lua" {
@@ -745,7 +759,7 @@ mod tests {
 
     #[test]
     fn both_halves_of_the_keymap_are_listed() {
-        let all = entries(&resolved());
+        let all = entries(&resolved(), Some("com.superlogical.terminal"));
 
         // This client's own, with the key the server resolved for it.
         let split = named(&all, "pane.split.right").expect("our own action");
@@ -765,9 +779,23 @@ mod tests {
         assert!(named(&all, "com.superlogical.terminal.reset").is_some());
     }
 
+    /// A block's action runs on the focused block, so it is only offered where
+    /// it can work.
+    #[test]
+    fn a_blocks_action_is_listed_only_while_its_kind_has_focus() {
+        let reset = "com.superlogical.terminal.reset";
+        assert!(named(&entries(&resolved(), Some("com.superlogical.terminal")), reset).is_some());
+        for elsewhere in [None, Some("com.superlogical.fs"), Some("com.superlogical")] {
+            let all = entries(&resolved(), elsewhere);
+            assert!(named(&all, reset).is_none(), "listed for {elsewhere:?}");
+            // The configuration file's own go anywhere.
+            assert!(named(&all, "ask_name").is_some());
+        }
+    }
+
     #[test]
     fn what_cannot_be_run_from_a_list_is_left_out() {
-        let all = entries(&resolved());
+        let all = entries(&resolved(), Some("com.superlogical.terminal"));
         // A block method has no title: bindable, not for a menu.
         assert!(named(&all, "com.superlogical.terminal.write").is_none());
         // Required arguments, ours and the server's alike.
@@ -795,7 +823,7 @@ mod tests {
 
     #[test]
     fn the_search_narrows_by_word_and_orders_by_where_it_matched() {
-        let all = entries(&resolved());
+        let all = entries(&resolved(), Some("com.superlogical.terminal"));
 
         // Nothing typed: everything, grouped.
         assert_eq!(search(&all, "").len(), all.len());
@@ -843,7 +871,7 @@ mod tests {
 
     #[test]
     fn a_configuration_action_names_its_source_and_keys_come_as_chips() {
-        let all = entries(&resolved());
+        let all = entries(&resolved(), Some("com.superlogical.terminal"));
         let lua = named(&all, "ask_name").unwrap();
         assert_eq!(lua.label(), "Actions \u{b7} init.lua:3");
         // `ctrl+b` then `s`: a sequence is one chip per key.
@@ -1027,7 +1055,7 @@ mod tests {
             assert_eq!(place.id(), entry.id);
         }
         // A command's name has no slash, so it cannot be any of them.
-        assert!(entries(&resolved()).iter().all(|entry| !entry.id.contains('/')));
+        assert!(entries(&resolved(), Some("com.superlogical.terminal")).iter().all(|entry| !entry.id.contains('/')));
     }
 
     #[test]
@@ -1072,7 +1100,7 @@ mod tests {
 
     #[test]
     fn the_real_catalogue_ranks_what_a_person_would_expect() {
-        let all = entries(&Keymap::default());
+        let all = entries(&Keymap::default(), None);
         let first = |query: &str| {
             rank(&all, query, &Recency::new()).first().map(|hit| hit.entry.title.clone())
         };
@@ -1086,7 +1114,7 @@ mod tests {
 
     #[test]
     fn an_empty_keymap_still_lists_this_clients_own_actions() {
-        let all = entries(&Keymap::default());
+        let all = entries(&Keymap::default(), None);
         assert!(all.len() > 10, "our own actions don't depend on the server");
         assert!(all.iter().all(|entry| entry.keys.is_empty()));
         assert!(named(&all, "client.settings").is_some());

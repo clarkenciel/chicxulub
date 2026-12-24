@@ -1,0 +1,334 @@
+//! Blocks that aren't shells, against a real server and a Lua plugin.
+//!
+//! A plugin's block is drawn as a terminal, but it is not one of the shell's:
+//! its methods have other full names, it can stop to ask for a value in its
+//! own pane, and it goes away with its plugin and comes back with it.
+//!
+//! ```sh
+//! cargo test --test custom_blocks -- --ignored --nocapture
+//! ```
+
+#[path = "common/mod.rs"]
+mod server;
+
+use chicxulub::backend::{self, Command, Event, Origin, Shared};
+use chicxulub::blockinfo::BlockInfo;
+use chicxulub::keymap::{self, Dispatch, Dispatcher, KeyAction, Keymap, Pressed};
+use chicxulub::session::SessionView;
+use iced::futures::StreamExt;
+use iced::futures::channel::mpsc;
+use iced::keyboard::key::{Code, Named, Physical};
+use iced::keyboard::{Key, Modifiers};
+use server::TestServer;
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::Duration;
+
+/// The plugin's module: a note with a name, and one action that asks for it.
+const NOTE_LUA: &str = r#"
+rex.block_type{
+  name = "com.example.note",
+  title = "Note",
+  create = function(self)
+    self.state.name = self.state.name or "untitled"
+  end,
+  methods = {
+    rename = {
+      title = "Rename Note",
+      keys = "s",
+      args = { name = "string?" },
+      run = function(self, args)
+        local name = (args or {}).name or self:input{ title = "New name" }
+        if name then self.state.name = name end
+        return { name = self.state.name }
+      end,
+    },
+  },
+  draw = function(self, frame)
+    frame:print(1, 1, "Name: " .. self.state.name)
+  end,
+}
+"#;
+
+const WITH_PLUGIN: &str = r#"
+rex.plugin{ name = "demo", module = "demo" }
+rex.bind("ctrl+g", "com.example.rename")
+"#;
+
+struct Harness {
+    events: mpsc::Receiver<Event>,
+    commands: Option<tokio::sync::mpsc::UnboundedSender<Command>>,
+    keymap: Option<Arc<Keymap>>,
+    view: Option<Arc<SessionView>>,
+    grids: HashMap<String, Arc<Shared>>,
+    info: HashMap<String, Arc<BlockInfo>>,
+    revision: u32,
+}
+
+impl Harness {
+    fn start(endpoint: &str) -> Self {
+        let (output, events) = mpsc::channel::<Event>(256);
+        let endpoint = endpoint.to_owned();
+        tokio::spawn(async move { backend::run(endpoint, None, output).await });
+        Self {
+            events,
+            commands: None,
+            keymap: None,
+            view: None,
+            grids: HashMap::new(),
+            info: HashMap::new(),
+            revision: 0,
+        }
+    }
+
+    async fn wait_until(&mut self, what: &str, mut ok: impl FnMut(&Harness) -> bool) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+        while !ok(self) {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            assert!(!remaining.is_zero(), "timed out waiting for {what}: {}", self.text());
+            // Short, because a grid says it changed once until it is drawn, and
+            // nothing draws these.
+            let step = remaining.min(Duration::from_millis(100));
+            match tokio::time::timeout(step, self.events.next()).await {
+                Ok(Some(Event::Ready { commands })) => self.commands = Some(commands),
+                Ok(Some(Event::Keymap(keymap))) => self.keymap = Some(keymap),
+                Ok(Some(Event::View(view))) => self.view = Some(view),
+                Ok(Some(Event::Server { revision })) => self.revision = revision,
+                Ok(Some(Event::Block { block_id, shared })) => {
+                    self.grids.insert(block_id, shared);
+                }
+                Ok(Some(Event::BlockGone { block_id })) => {
+                    self.grids.remove(&block_id);
+                }
+                Ok(Some(Event::Info { block_id, info })) => {
+                    self.info.insert(block_id, info);
+                }
+                Ok(Some(Event::Failed(error))) => panic!("failed waiting for {what}: {error}"),
+                Ok(Some(_)) | Err(_) => {}
+                Ok(None) => panic!("the backend stopped while waiting for {what}"),
+            }
+        }
+    }
+
+    /// Every drawn grid's text.
+    fn text(&self) -> String {
+        self.grids
+            .values()
+            .map(|shared| {
+                let screen = shared.terminal.lock().expect("the grid").screen();
+                (0..screen.rows).map(|row| screen.row_text(row)).collect::<Vec<_>>().join("\n")
+            })
+            .collect::<Vec<_>>()
+            .join("\n--\n")
+    }
+
+    fn send(&self, command: Command) {
+        self.commands.as_ref().expect("the command sender").send(command).expect("sending");
+    }
+
+    fn focused_block(&self) -> Option<&chicxulub::session::BlockInfo> {
+        let window = self.view.as_ref()?.active_window()?;
+        window.block(window.focused_block_id.as_deref()?)
+    }
+
+    fn press(&self, code: Code, key: Key, text: Option<&str>) {
+        let event = keymap::key_event(
+            Physical::Code(code),
+            &key,
+            Modifiers::empty(),
+            text,
+            KeyAction::Press,
+        );
+        self.send(Command::Key { event, prefix: Vec::new() });
+    }
+
+    fn answer(&self, letter: &str, code: Code) {
+        self.press(code, Key::Character(letter.into()), Some(letter));
+        self.press(Code::Enter, Key::Named(Named::Enter), None);
+    }
+}
+
+fn plugin_server() -> TestServer {
+    let Some(server) = TestServer::with_config("") else {
+        panic!("no rex binary: set $REX_BIN or put rex on PATH");
+    };
+    server.write_config("demo.lua", NOTE_LUA);
+    server.write_config("init.lua", WITH_PLUGIN);
+    server.reload();
+    server.rex(&["new", "blocks", "--", "cat"]);
+    server
+}
+
+fn open_note(server: &TestServer) -> String {
+    // The plugin registers its block a moment after the reload returns.
+    for _ in 0..50 {
+        let made = server.command().args(["block", "new", "com.example.note"]).output().expect("rex");
+        if made.status.success() {
+            return String::from_utf8_lossy(&made.stdout).trim().to_owned();
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    panic!("the plugin's block never became available");
+}
+
+fn run(test: impl Future<Output = ()>) {
+    tokio::runtime::Runtime::new().expect("a tokio runtime").block_on(test);
+}
+
+#[test]
+#[ignore = "needs a rex binary; run with --ignored"]
+fn a_plugins_block_is_drawn_sized_and_named() {
+    let server = plugin_server();
+    let note = open_note(&server);
+    run(async {
+        let mut client = Harness::start(&server.endpoint);
+        client.wait_until("the note", |client| client.text().contains("Name: untitled")).await;
+        assert!(client.revision >= chicxulub::proto::API_REVISION, "revision {}", client.revision);
+
+        client.wait_until("its name", |client| client.info.contains_key(&note)).await;
+        assert_eq!(client.info[&note].label(), "note");
+
+        // `com.superlogical.terminal.resize` is refused by a block like this.
+        client.send(Command::Resize {
+            block_id: note.clone(),
+            cols: 47,
+            rows: 11,
+            cell_width_px: 10,
+            cell_height_px: 20,
+        });
+        let size = |server: &TestServer| server.rex(&["block", "call", "-b", &note, "size"]);
+        for _ in 0..50 {
+            if size(&server).contains("47") {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let size = size(&server);
+        assert!(size.contains("47") && size.contains("11"), "the note is {size}");
+    });
+}
+
+/// The answer to the question comes through the same client that asked for the
+/// action, so waiting for the action must hold nothing up.
+#[test]
+#[ignore = "needs a rex binary; run with --ignored"]
+fn an_action_that_asks_for_a_value_can_be_answered() {
+    let server = plugin_server();
+    let note = open_note(&server);
+    run(async {
+        let mut client = Harness::start(&server.endpoint);
+        client.wait_until("the note", |client| client.text().contains("Name: untitled")).await;
+        client.send(Command::FocusBlock(note.clone()));
+        client
+            .wait_until("focus", |client| {
+                client.focused_block().is_some_and(|block| block.block_id == note)
+            })
+            .await;
+
+        client.send(Command::ServerAction {
+            action: "com.example.rename".into(),
+            args: None,
+            origin: Origin::Palette,
+        });
+        client.wait_until("the question", |client| client.text().contains("New name")).await;
+        // The window can be resized while the question is up.
+        client.send(Command::Resize {
+            block_id: note.clone(),
+            cols: 50,
+            rows: 12,
+            cell_width_px: 10,
+            cell_height_px: 20,
+        });
+        client.answer("z", Code::KeyZ);
+        client.wait_until("the answer", |client| client.text().contains("Name: z")).await;
+
+        // And from the block's own key, which the server matches.
+        client.press(Code::KeyS, Key::Character("s".into()), Some("s"));
+        client.wait_until("the question again", |client| client.text().contains("New name")).await;
+        client.answer("y", Code::KeyY);
+        client.wait_until("the second answer", |client| client.text().contains("Name: y")).await;
+    });
+}
+
+#[test]
+#[ignore = "needs a rex binary; run with --ignored"]
+fn a_blocks_binding_and_action_stay_with_its_kind_of_block() {
+    let server = plugin_server();
+    open_note(&server);
+    run(async {
+        let mut client = Harness::start(&server.endpoint);
+        client.wait_until("the keymap", |client| client.keymap.is_some()).await;
+        let keymap = client.keymap.clone().expect("a keymap");
+        let mut keys = Dispatcher::default();
+        keys.set_keymap(Arc::clone(&keymap));
+        let ctrl_g = Pressed::new(
+            Physical::Code(Code::KeyG),
+            &Key::Character("g".into()),
+            Modifiers::CTRL,
+        );
+        // Sent either way, but as the program's key in one and the block's in
+        // the other: never performed from here.
+        for block_type in [None, Some("com.superlogical.terminal"), Some("com.example")] {
+            keys.set_block_type(block_type);
+            assert_eq!(keys.dispatch(&ctrl_g), Dispatch::Send { prefix: Vec::new() });
+        }
+
+        let listed = |focused| {
+            chicxulub::palette::entries(&keymap, focused)
+                .into_iter()
+                .find(|entry| entry.name == "com.example.rename")
+        };
+        assert!(listed(Some("com.superlogical.terminal")).is_none());
+        let rename = listed(Some("com.example")).expect("the note's action");
+        assert!(rename.keys.iter().any(|key| key == "S"), "{:?}", rename.keys);
+        assert!(rename.keys.iter().any(|key| key == "Ctrl+G"), "{:?}", rename.keys);
+    });
+}
+
+#[test]
+#[ignore = "needs a rex binary; run with --ignored"]
+fn a_block_goes_with_its_plugin_and_comes_back() {
+    let server = plugin_server();
+    let note = open_note(&server);
+    run(async {
+        let mut client = Harness::start(&server.endpoint);
+        client.wait_until("the note", |client| client.text().contains("Name: untitled")).await;
+        let down = |client: &Harness| {
+            client.view.as_ref().is_some_and(|view| {
+                view.windows
+                    .iter()
+                    .filter_map(|window| window.block(&note))
+                    .any(|block| !block.is_ready())
+            })
+        };
+
+        server.write_config("init.lua", "");
+        server.reload();
+        client.wait_until("the note to go", |client| down(client)).await;
+        client.wait_until("its grid to go", |client| !client.grids.contains_key(&note)).await;
+
+        server.write_config("init.lua", WITH_PLUGIN);
+        server.reload();
+        client.wait_until("the note to be back", |client| !down(client)).await;
+        client.wait_until("its screen", |client| client.text().contains("Name: untitled")).await;
+    });
+}
+
+/// A block paints its own background with the colours the client chose, and a
+/// program can ask for them.
+#[test]
+#[ignore = "needs a rex binary; run with --ignored"]
+fn a_block_hears_this_clients_colours() {
+    let Some(server) = TestServer::start() else {
+        panic!("no rex binary: set $REX_BIN or put rex on PATH");
+    };
+    let ask = "stty raw -echo; while :; do printf '\\033]11;?\\007'; \
+               dd bs=1 count=23 2>/dev/null | tr -dc 'a-z0-9:/' ; sleep 0.3; printf '\\r\\n'; done";
+    server.rex(&["new", "colours", "--", "sh", "-c", ask]);
+    run(async {
+        let mut client = Harness::start(&server.endpoint);
+        let [red, green, blue] = chicxulub::terminal::Palette::default().background;
+        let wanted = format!("rgb:{red:02x}{red:02x}/{green:02x}{green:02x}/{blue:02x}{blue:02x}");
+        client.wait_until("the background", |client| client.text().contains(&wanted)).await;
+    });
+}

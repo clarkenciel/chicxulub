@@ -19,6 +19,35 @@ repeat them.
 
 ---
 
+## 2026-12-24 — Claiming a new API revision changes the arguments, not only what is on offer
+
+**What we found.** The server translates every message into the revision the client claims, so
+raising `API_REVISION` from 31 to 69 is a change of contract. One argument chicxulub sends had been
+renamed on the way: `undoable` became `undoable_for_secs`. The server ignores fields it doesn't
+know, so every close still worked and no close could be undone. Only the undo test noticed.
+
+**Why it matters.** Nothing fails at the call that is wrong. A later "nothing to undo" is the first
+sign.
+
+**What changed.** Closes send both fields, which works at either revision. Before raising the
+revision again, compare the old and new reference field by field for every method the client calls;
+here that was the only field removed. The server tests also pass against rex 1.0.1.
+
+## 2026-12-24 — A block can ask a question in its own pane, so nothing may wait for an action
+
+**What we found.** A plugin's method can stop at `self:input` until the person answers in the
+block. `client.action` holds back every later `client.key` on the same connection until the method
+returns, so an answer typed in the client that ran the action never arrives. `block.method` holds
+nothing back. A key that runs a method is also answered only once the method returns, though a
+question asked that way does get its keys.
+
+**Why it matters.** Awaiting an action in the backend's loop, or sending a plugin's action through
+`client.action`, both end in a pane that asks and can't be answered.
+
+**What changed.** Plugin actions go through `block.method`. The shell's own actions and the
+configuration file's stay on `client.action`, to keep their place among the keys. No key or action
+is waited for in the loop: the request takes its place in line and a task waits for the answer.
+
 ## 2026-12-21 — A preview of a pane the window isn't drawing needs a stream of its own
 
 **What we found.** The popup previews panes in sessions the main window isn't showing. The client

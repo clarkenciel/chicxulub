@@ -222,11 +222,51 @@ struct Outgoing {
 impl ControlClient {
     /// Calls a method and waits for its response.
     pub async fn call(&self, method: &str, payload: Value) -> Result<CallResult> {
+        self.request(method, payload).await
+    }
+
+    /// Sends a request now, and returns the wait for its response.
+    ///
+    /// The request takes its place in line here, before anything is awaited,
+    /// so a caller can leave the waiting to a task and still know that the
+    /// next request follows this one.
+    pub fn request(
+        &self,
+        method: &str,
+        payload: Value,
+    ) -> impl Future<Output = Result<CallResult>> + Send + use<> {
         let (reply, answer) = oneshot::channel();
-        self.requests
-            .send(Outgoing { method: method.to_owned(), payload, reply })
-            .map_err(|_| anyhow!("the control task has stopped"))?;
-        answer.await.map_err(|_| anyhow!("the control task dropped the request"))?
+        let sent = self.requests.send(Outgoing { method: method.to_owned(), payload, reply });
+        async move {
+            sent.map_err(|_| anyhow!("the control task has stopped"))?;
+            answer.await.map_err(|_| anyhow!("the control task dropped the request"))?
+        }
+    }
+
+    /// Calls a block's method by its short name, whoever makes the block.
+    ///
+    /// Every block with a terminal UI has the methods a terminal renderer
+    /// needs (`resize`, `format`, `title` and so on), but a method's full
+    /// name starts with its creator, and `com.superlogical.terminal.resize`
+    /// is refused by a block of any other. `block.method` finds the method on
+    /// the block itself. It does not wait in line with `client.key`.
+    pub async fn call_method(
+        &self,
+        method: &str,
+        session_id: &str,
+        block_id: &str,
+        args: Value,
+    ) -> Result<CallResult> {
+        self.call(
+            "block.method",
+            json!({
+                "session_id": session_id,
+                "block_id": block_id,
+                "method": method,
+                "args": args,
+            }),
+        )
+        .await
     }
 
     /// Calls a block method, which takes `session_id` and `block_id` beside its

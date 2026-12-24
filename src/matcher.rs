@@ -361,7 +361,7 @@ mod tests {
     fn the_empty_query_lists_commands_then_targets_with_recents_first() {
         let mut worker = Worker::default();
         worker.apply(Job::Targets(vec![pane("a", "one"), pane("b", "two")]));
-        worker.apply(Job::Commands(palette::entries(&Default::default())));
+        worker.apply(Job::Commands(palette::entries(&Default::default(), None)));
         let recency: Recency = [(palette::pane_id("b"), 0)].into();
         worker.apply(Job::Query { generation: 1, text: String::new(), recency });
         let rows = worker.answer().unwrap().rows;

@@ -24,7 +24,7 @@ pub const BYTES_SUBPROTOCOL: &str = "rex.data.bytes.v1";
 /// The revision this client is written against. The server picks the newest
 /// revision both sides speak and translates its messages to it, so claiming a
 /// revision the server doesn't have is safe.
-pub const API_REVISION: u32 = 31;
+pub const API_REVISION: u32 = 69;
 
 /// Every server allows at least this much, whatever its welcome says.
 pub const MIN_MESSAGE_BYTES: u64 = 65536;

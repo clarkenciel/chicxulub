@@ -67,6 +67,18 @@ impl TestServer {
         Some(server)
     }
 
+    /// Writes a file beside `init.lua`, such as a plugin's module, for the
+    /// next [`TestServer::reload`] to load.
+    pub fn write_config(&self, name: &str, lua: &str) {
+        let config = self.dir.join("config").join("rex");
+        std::fs::create_dir_all(&config).expect("the server's config directory");
+        std::fs::write(config.join(name), lua).expect("writing a configuration file");
+    }
+
+    pub fn reload(&self) {
+        self.rex(&["config", "reload"]);
+    }
+
     pub fn command(&self) -> Command {
         let mut command = Command::new(&self.rex);
         command

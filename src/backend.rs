@@ -6,7 +6,7 @@
 
 use crate::actions::{self, Action, Direction};
 use crate::blockinfo::BlockInfo;
-use crate::control::{ControlClient, ControlConnection};
+use crate::control::{CallResult, ControlClient, ControlConnection};
 use crate::data::{
     self, DataConnection, RejectReason, StreamEnd, StreamItem,
 };
@@ -41,6 +41,10 @@ const RECONNECT_WAIT_MAX: std::time::Duration = std::time::Duration::from_secs(5
 /// How many times to try to continue a dropped stream before starting it over.
 /// The server holds a stream for 60 seconds, so there is room to be patient.
 const RESUME_ATTEMPTS: u32 = 4;
+
+/// How long a close can be undone for, which is what servers before the choice
+/// was the client's always gave it.
+const UNDO_SECS: u32 = 60;
 
 /// How far a key moves a border: a twentieth of the split it is in.
 const RESIZE_STEP: f32 = 0.05;
@@ -154,6 +158,9 @@ pub enum Event {
     /// Who this client is, and what every client calls itself, so a pane can
     /// tell its owner is someone else and say who. Sent at every attach.
     Client { id: String, labels: HashMap<String, String> },
+    /// The newest API revision the server speaks. One newer than this client's
+    /// may have kinds of block it hides from us. Sent at every attach.
+    Server { revision: u32 },
     /// The shown session's structure, whenever it changes.
     View(Arc<SessionView>),
     /// The structure of a session that is *not* shown, whenever it changes.
@@ -415,6 +422,7 @@ async fn serve(
 
     let view = open_session(&control, &bootstrap, requested).await?;
 
+    let (performed, mut asked) = mpsc::unbounded_channel();
     let mut state = Backend {
         transport,
         control,
@@ -433,8 +441,14 @@ async fn serve(
         work: VecDeque::new(),
         preview: None,
         minimized_here: Vec::new(),
+        performed,
     };
 
+    let revision = bootstrap
+        .pointer("/server_status/api_revision")
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    let _ = output.send(Event::Server { revision: revision as u32 }).await;
     state.apply_view(output).await?;
     state.send_sessions(output).await;
     // Every reconnect reads the keymap again: a server that restarted has a
@@ -469,6 +483,12 @@ async fn serve(
                 }
                 for command in coalesce(batch) {
                     state.on_command(command, output).await;
+                }
+            }
+            // `state` holds a sender, so this never ends before the loop does.
+            Some(action) = asked.recv() => {
+                if let Err(error) = state.act(action, output).await {
+                    eprintln!("chicxulub: {action:?}: {error:#}");
                 }
             }
             _ = std::future::ready(()), if state.has_work() => {
@@ -735,6 +755,8 @@ struct Backend {
     /// `pane.restore_floating` to bring back the latest of. Another client's
     /// are not here: the shelf shows them, but this key is about ours.
     minimized_here: Vec<String>,
+    /// Actions of this client's own that a finished server action asked for.
+    performed: mpsc::UnboundedSender<Action>,
 }
 
 /// One piece of background reading about a session that is not shown.
@@ -884,6 +906,11 @@ impl Backend {
         // Every structural change is followed by `session_view_changed`, so
         // that one event is enough to keep the view current. It can arrive out
         // of order, so only a higher revision is worth a fetch.
+        // A block's plugin went down or came back, which the view says too but
+        // doesn't count as a change to it.
+        if session_event.event.name == "block_availability_changed" {
+            return self.refresh_view(output).await;
+        }
         if session_event.event.name == "session_view_changed" {
             let revision = session_event
                 .event
@@ -1086,8 +1113,8 @@ impl Backend {
         loop {
             let reply = self
                 .control
-                .call_block(
-                    "com.superlogical.terminal.clipboard_read",
+                .call_method(
+                    "clipboard_read",
                     &self.session_id,
                     block_id,
                     json!({ "id": id, "offset": offset }),
@@ -1122,7 +1149,28 @@ impl Backend {
     /// to follow. A block that answers none of them still gets an empty entry,
     /// so its events have somewhere to land.
     async fn fetch_info(&mut self, session_id: &str, block_id: &str, output: &mut Output) {
+        let view = if session_id == self.session_id {
+            Some(&self.view)
+        } else {
+            self.outlines.views.get(session_id)
+        };
+        let block = view
+            .and_then(|view| view.windows.iter().find_map(|window| window.block(block_id)))
+            .cloned();
+        let ready = block.as_ref().is_none_or(|block| block.is_ready());
         let mut info = BlockInfo::default();
+        // A shell with nothing to say is named by its process. Another
+        // creator's block may have none, so it has its own name to fall back on.
+        if let Some(block) = block.filter(|block| !block.is_shell()) {
+            info.name = block.name().to_owned();
+        }
+        // Its plugin is down, so every call would fail. It keeps its name, and
+        // is not held as read, so the view that brings it back reads the rest.
+        if !ready {
+            let info = Arc::new(info);
+            let _ = output.send(Event::Info { block_id: block_id.to_owned(), info }).await;
+            return;
+        }
 
         if let Ok(reply) = self.block_call(session_id, "title", block_id).await {
             info.set_title(Some(&reply));
@@ -1168,16 +1216,11 @@ impl Backend {
             .map(|_| ())
     }
 
-    /// One `com.superlogical.terminal` method on a block, with no arguments.
+    /// One of a block's own methods, by its short name, with no arguments.
     async fn block_call(&self, session_id: &str, method: &str, block_id: &str) -> Result<Value> {
         Ok(self
             .control
-            .call_block(
-                &format!("com.superlogical.terminal.{method}"),
-                session_id,
-                block_id,
-                json!({}),
-            )
+            .call_method(method, session_id, block_id, json!({}))
             .await?
             .payload)
     }
@@ -1406,9 +1449,7 @@ impl Backend {
                 self.restore(&layer_id, true).await
             }
 
-            // `undoable`, because a person closed it: the server then holds
-            // the block for about a minute so `client.undo_close` can bring
-            // it back.
+            // `undoable`, because a person closed it.
             Action::ClosePane => {
                 let Some(block_id) = focused else { return Ok(()) };
                 if self.view.has_one_block() {
@@ -1417,11 +1458,10 @@ impl Backend {
                 self.control
                     .call(
                         "block.close",
-                        json!({
+                        undoable(json!({
                             "session_id": session_id,
                             "block_id": block_id,
-                            "undoable": true,
-                        }),
+                        })),
                     )
                     .await
                     .map(|_| ())
@@ -1505,11 +1545,10 @@ impl Backend {
                 .control
                 .call(
                     "session.close_window",
-                    json!({
+                    undoable(json!({
                         "session_id": session_id,
                         "window_id": window_id,
-                        "undoable": true,
-                    }),
+                    })),
                 )
                 .await
                 .map(|_| ()),
@@ -1639,7 +1678,7 @@ impl Backend {
         }
         let reply = self
             .control
-            .call_block("com.superlogical.terminal.process", &self.session_id, block_id, json!({}))
+            .call_method("process", &self.session_id, block_id, json!({}))
             .await
             .ok()?;
         process_cwd(&reply.payload)
@@ -1944,7 +1983,7 @@ impl Backend {
         self.control
             .call(
                 "session.destroy",
-                json!({ "session_id": self.session_id, "undoable": true }),
+                undoable(json!({ "session_id": self.session_id })),
             )
             .await
             .map(|_| ())
@@ -2019,17 +2058,22 @@ impl Backend {
                 self.view
                     .active_window()
                     .and_then(|window| window.block(block_id))
-                    // Only terminals have a rio-vt grid and a terminal stream.
-                    .is_some_and(|block| block.is_terminal())
+                    // Only terminals have a rio-vt grid and a terminal stream,
+                    // and one whose plugin is down has no stream to open.
+                    .is_some_and(|block| block.is_terminal() && block.is_ready())
             })
             .collect();
 
-        // Stop the streams of blocks that are no longer drawn.
+        // Stop the streams of blocks that are no longer drawn, and drop those
+        // that ended by themselves: a plugin that restarted between two views
+        // leaves its block drawn with nothing behind it.
         let gone: Vec<String> = self
             .streams
-            .keys()
-            .filter(|block_id| !visible.contains(block_id))
-            .cloned()
+            .iter()
+            .filter(|(block_id, stream)| {
+                !visible.contains(block_id) || stream.task.is_finished()
+            })
+            .map(|(block_id, _)| block_id.clone())
             .collect();
         for block_id in gone {
             if let Some(stream) = self.streams.remove(&block_id) {
@@ -2147,7 +2191,25 @@ impl Backend {
         // saves a `data.connect` round trip.
         let ticket = self.tickets.remove(block_id);
         let session_id = self.session_id.clone();
-        self.stream_in(&session_id, block_id, ticket, output).await
+        let stream = self.stream_in(&session_id, block_id, ticket, output).await?;
+        self.send_theme(block_id).await;
+        Ok(stream)
+    }
+
+    /// Tells a block the colours this client draws with.
+    ///
+    /// The server applies them once this client owns the block, as it does a
+    /// size. Without them a block that paints its own background, as a file
+    /// browser does, paints the server's built-in one, and a program that
+    /// asks for the colours hears the wrong ones.
+    async fn send_theme(&self, block_id: &str) {
+        if let Err(error) = self
+            .control
+            .call_method("set_theme", &self.session_id, block_id, theme_args(&Palette::default()))
+            .await
+        {
+            eprintln!("chicxulub: setting the colours of {block_id}: {error:#}");
+        }
     }
 
     /// Opens a block's stream in any session this connection is attached to,
@@ -2265,6 +2327,65 @@ impl Backend {
             .map(|_| ())
     }
 
+    /// Starts an action of the server's, and leaves the wait for it to a task.
+    ///
+    /// An action can stop to ask the person something, and the answer comes
+    /// through this client: waiting here would keep the very keys that end
+    /// the wait from being sent.
+    fn control_action(&self, action: &str, payload: Value, focused: Option<&str>) {
+        let control = self.control.clone();
+        let performed = self.performed.clone();
+        let action = action.to_owned();
+        let method = match plugin_method(&action) {
+            None => None,
+            Some((creator, method)) => {
+                let block = focused.and_then(|block_id| {
+                    self.view.windows.iter().find_map(|window| window.block(block_id))
+                });
+                // An action of one kind of block means nothing to another,
+                // and a short name could be somebody else's method.
+                let Some(block) = block
+                    .filter(|block| block.creator_name.as_deref() == Some(creator))
+                else {
+                    eprintln!("chicxulub: {action}: the focused block has no such action");
+                    return;
+                };
+                Some((method.to_owned(), block.block_id.clone()))
+            }
+        };
+
+        // Both requests are in line before this returns.
+        let Some((method, block_id)) = method else {
+            let reply = control.request("client.action", payload);
+            tokio::spawn(async move { finish_action(&action, reply.await, &performed) });
+            return;
+        };
+        // A plugin's method can ask for a value with `self:input`, in the
+        // block's own pane. `client.action` holds back every later
+        // `client.key` on this connection until the method returns, so the
+        // answer could never be typed. `block.method` holds nothing back.
+        let reply = control.request(
+            "block.method",
+            json!({
+                "session_id": self.session_id,
+                "block_id": block_id,
+                "method": method,
+                "args": payload.get("args").cloned().unwrap_or_else(|| json!({})),
+            }),
+        );
+        tokio::spawn(async move {
+            let reply = match reply.await {
+                // An action that isn't named after its method: one that runs
+                // it with fixed arguments. Only the server knows those.
+                Err(error) if is_missing_method(&error) => {
+                    control.call("client.action", payload).await
+                }
+                reply => reply,
+            };
+            finish_action(&action, reply, &performed);
+        });
+    }
+
     async fn on_command(&mut self, command: Command, output: &mut Output) {
         let focused = self
             .view
@@ -2286,7 +2407,16 @@ impl Backend {
                 if !prefix.is_empty() {
                     payload["prefix"] = json!(prefix);
                 }
-                self.control.call("client.key", payload).await.map(|_| ())
+                // In line before this returns, so keys keep their order. Not
+                // waited for: a key can run a method of the block's, and the
+                // answer comes only once that has finished.
+                let reply = self.control.request("client.key", payload);
+                tokio::spawn(async move {
+                    if let Err(error) = reply.await {
+                        eprintln!("chicxulub: key: {error:#}");
+                    }
+                });
+                Ok(())
             }
 
             Command::Paste(text) => match focused {
@@ -2331,11 +2461,10 @@ impl Backend {
                 .control
                 .call(
                     "session.close_window",
-                    json!({
+                    undoable(json!({
                         "session_id": self.session_id,
                         "window_id": window_id,
-                        "undoable": true,
-                    }),
+                    })),
                 )
                 .await
                 .map(|_| ()),
@@ -2398,39 +2527,8 @@ impl Backend {
                 if let Some(args) = args {
                     payload["args"] = args;
                 }
-                match self.control.call("client.action", payload).await {
-                    Ok(reply) => {
-                        // The action may have asked this client to perform
-                        // actions of its own, with `rex.client.queue`.
-                        let queued: Vec<(String, Option<Value>)> = reply
-                            .payload
-                            .get("client_actions")
-                            .and_then(Value::as_array)
-                            .map(|queued| {
-                                queued
-                                    .iter()
-                                    .filter_map(|one| {
-                                        Some((
-                                            one.get("action")?.as_str()?.to_owned(),
-                                            one.get("args").cloned(),
-                                        ))
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        for (name, args) in queued {
-                            // A name we don't know is ignored, as the
-                            // reference says to.
-                            if let Some(action) = Action::parse(&name, args.as_ref())
-                                && let Err(error) = self.act(action, output).await
-                            {
-                                eprintln!("chicxulub: {name}: {error:#}");
-                            }
-                        }
-                        Ok(())
-                    }
-                    Err(error) => Err(error),
-                }
+                self.control_action(&action, payload, focused.as_deref());
+                Ok(())
             }
 
             Command::Reply { call_id, result } => self
@@ -2479,8 +2577,8 @@ impl Backend {
                     terminal.resize(cols as usize, rows as usize);
                 }
                 self.control
-                    .call_block(
-                        "com.superlogical.terminal.resize",
+                    .call_method(
+                        "resize",
                         &self.session_id,
                         &block_id,
                         json!({
@@ -2511,6 +2609,60 @@ impl Drop for Backend {
     }
 }
 
+/// The arguments of a close that a person made: the server holds what it closed
+/// for a while, so that `client.undo_close` can bring it back.
+///
+/// `undoable_for_secs` took the place of `undoable` between revisions 31 and
+/// 69. Each server ignores the one it doesn't know, so both are sent.
+fn undoable(mut close: Value) -> Value {
+    close["undoable_for_secs"] = json!(UNDO_SECS);
+    close["undoable"] = json!(true);
+    close
+}
+
+/// A plugin's action, split into its creator and the method's short name.
+///
+/// `None` for a configuration file's action, whose name has no dot, and for
+/// the shell's own, which never ask anything and keep their place among the
+/// keys through `client.action`.
+fn plugin_method(action: &str) -> Option<(&str, &str)> {
+    action
+        .rsplit_once('.')
+        .filter(|(creator, _)| *creator != crate::session::TERMINAL_CREATOR)
+}
+
+/// Whether a call failed because the block has no method by that name.
+fn is_missing_method(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<proto::ApiError>().is_some_and(|error| error.code == "method_not_found")
+}
+
+/// Reports how an action of the server's went, and hands on what it asked
+/// this client to do with `rex.client.queue`.
+fn finish_action(
+    action: &str,
+    reply: Result<CallResult>,
+    performed: &mpsc::UnboundedSender<Action>,
+) {
+    let reply = match reply {
+        Ok(reply) => reply.payload,
+        Err(error) => {
+            eprintln!("chicxulub: {action}: {error:#}");
+            return;
+        }
+    };
+    let queued = reply.get("client_actions").and_then(Value::as_array);
+    for one in queued.into_iter().flatten() {
+        // A name we don't know is ignored, as the reference says to.
+        if let Some(action) = one
+            .get("action")
+            .and_then(Value::as_str)
+            .and_then(|name| Action::parse(name, one.get("args")))
+        {
+            let _ = performed.send(action);
+        }
+    }
+}
+
 /// The server's own screen, as the escape sequences that redraw it.
 ///
 /// This is both the first thing a grid gets and the way back when it drifts:
@@ -2523,8 +2675,8 @@ async fn seed_bytes(
     block_id: &str,
 ) -> Result<Vec<u8>> {
     let seed = control
-        .call_block(
-            "com.superlogical.terminal.format",
+        .call_method(
+            "format",
             session_id,
             block_id,
             json!({
@@ -2870,6 +3022,23 @@ async fn pump(task: &mut StreamTask) -> StreamEnd {
             mark_dirty(shared, block_id, output).await;
         }
     }
+}
+
+/// A palette as `set_theme` takes it. Only the 16 colours a theme chooses are
+/// named: the rest of the 256 are the standard ones on both sides.
+fn theme_args(palette: &Palette) -> Value {
+    let hex = |[red, green, blue]: [u8; 3]| format!("{red:02x}{green:02x}{blue:02x}");
+    let ansi: Vec<String> = palette.ansi[..16]
+        .iter()
+        .enumerate()
+        .map(|(index, color)| format!("{index}={}", hex(*color)))
+        .collect();
+    json!({
+        "foreground": hex(palette.foreground),
+        "background": hex(palette.background),
+        "cursor": hex(palette.cursor),
+        "palette": ansi,
+    })
 }
 
 fn apply_theme(palette: &mut Palette, theme: &crate::stream::Theme) {

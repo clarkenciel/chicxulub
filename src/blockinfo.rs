@@ -21,6 +21,9 @@ const SEPARATOR: &str = "—";
 /// Everything the client knows about one terminal block.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct BlockInfo {
+    /// What the server calls the block, for one that isn't a shell. The last
+    /// resort for a label: a plugin's block may report no title and no process.
+    pub name: String,
     /// The title a program set, as `title` and `title_changed` report it.
     pub title: String,
     /// The directory a program reported: a `file://` URL from OSC 7, or a
@@ -67,7 +70,8 @@ impl BlockInfo {
                 .foreground
                 .as_ref()
                 .map(Process::label)
-                .unwrap_or_default()
+                .filter(|label| !label.is_empty())
+                .unwrap_or(&self.name)
                 .to_owned(),
         }
     }

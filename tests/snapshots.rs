@@ -2199,7 +2199,7 @@ fn folding_and_toggling_are_actions_and_settings_is_in_the_palette() {
     for name in ["client.sidebar.toggle", "session.fold", "client.settings", "session.new", "client.tab.new"] {
         assert!(catalogue().iter().any(|declared| declared.name == name), "{name} is declared");
     }
-    let entries = chicxulub::palette::entries(&Default::default());
+    let entries = chicxulub::palette::entries(&Default::default(), None);
     assert!(entries.iter().any(|entry| entry.name == "client.settings"), "Settings is in the palette");
     assert!(
         !scene.act("no-settings-button", |ui| ui.find("settings").is_ok()).2,
@@ -4044,7 +4044,7 @@ mod context_menu {
         assert!(has(&wired, "ctrl+b"), "the first key of a sequence is a chip of its own");
         assert!(has(&wired, "%"), "and so is the second");
         // The same chips the palette shows for the same action.
-        let palette = chicxulub::palette::entries(wired.scene.app().keymap());
+        let palette = chicxulub::palette::entries(wired.scene.app().keymap(), None);
         let split = palette.iter().find(|entry| entry.name == "pane.split.right").expect("in the palette");
         assert_eq!(split.chips.first().cloned(), Some(vec!["ctrl+b".to_owned(), "%".to_owned()]));
     }
@@ -6143,4 +6143,67 @@ fn a_minimized_layer_waits_on_the_shelf_under_the_panes() {
     // The entry's top border, a little in from its rounded corner.
     let edge = render.at(Point::new(canvas.x + 40.0, shelf_top + 0.25));
     assert_eq!(edge, tokens().line, "the entry's border{}", render.sketch());
+}
+
+// ---------------------------------------------------------------------------
+// What this client can't draw
+// ---------------------------------------------------------------------------
+
+/// A picture's cells hold a character no font has. One flat panel stands where
+/// the picture would be, and the text round it is untouched.
+#[test]
+fn a_picture_is_one_panel_not_a_field_of_missing_glyphs() {
+    let view = stacked("block:top");
+    let bounds = bounds_of(&view, "block:top");
+    let row = "\u{10EEEE}\u{305}\u{305}".repeat(40);
+    let feed = format!("\x1b[?25l\x1b[2;3H{row}\x1b[3;3H{row}\x1b[4;3H{row}\x1b[5;3H{row}\x1b[7;3Hafter");
+    let scene = Scene::new()
+        .resized(WINDOW)
+        .view(view.clone())
+        .block("block:top", Grid::filling(bounds).background(DARK).foreground(INK).feed(feed))
+        .block("block:bottom", Grid::filling(bounds_of(&view, "block:bottom")).background(DARK));
+    let render = scene.render("picture-placeholder");
+
+    let tokens = theme::Theme::dark();
+    let cells = |col: usize, row: usize, cols: usize, rows: usize| {
+        let first = cell_bounds(bounds, col, row);
+        let last = cell_bounds(bounds, col + cols - 1, row + rows - 1);
+        first.union(&last)
+    };
+    // The first and last rows have no words in them.
+    assert_filled(&render, inset(cells(2, 1, 40, 1), 1.0), tokens.raised, "the picture's first row");
+    assert_filled(&render, inset(cells(2, 4, 40, 1), 1.0), tokens.raised, "the picture's last row");
+    // The words are in the middle, and only there.
+    let words = cells(2, 2, 40, 2);
+    assert!(render.ink(words, tokens.raised) > 0.01, "it says what is missing");
+    assert_filled(&render, inset(cells(44, 1, 10, 4), 1.0), DARK, "the cells beside it");
+    assert!(render.contains(cells(2, 6, 5, 1), INK), "the text after it");
+}
+
+/// A block of a kind this client doesn't know keeps its pane, and the pane
+/// says so. So does one whose plugin is down.
+#[test]
+fn a_pane_that_cannot_draw_its_block_says_so() {
+    let mut view = stacked("block:top");
+    let blocks = &mut view.windows[0].layers[0].blocks;
+    blocks[0].creator_name = Some("com.example".to_owned());
+    blocks[0].label = "Weather".to_owned();
+    blocks[0].ui = vec!["hologram".to_owned()];
+    blocks[1].label = "Note".to_owned();
+    blocks[1].availability = serde_json::from_value(serde_json::json!({
+        "state": "unavailable", "reason": "creator_missing", "message": "the plugin was removed",
+    }))
+    .expect("an availability");
+    let render = Scene::new().resized(WINDOW).view(view.clone()).render("cannot-draw");
+
+    let tokens = theme::Theme::dark();
+    for block_id in ["block:top", "block:bottom"] {
+        let bounds = bounds_of(&view, block_id);
+        let ground = render.at(Point::new(bounds.x + 4.0, bounds.y + 4.0));
+        let ink = render.ink_bounds(bounds, ground).expect("a line of text");
+        assert!(render.contains(ink, tokens.fg), "{block_id}: the line");
+        // In the middle of the pane, whatever its size.
+        assert!((ink.center_x() - bounds.center_x()).abs() < 12.0, "{block_id}: {ink:?}");
+        assert!((ink.center_y() - bounds.center_y()).abs() < 12.0, "{block_id}: {ink:?}");
+    }
 }

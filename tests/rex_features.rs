@@ -330,6 +330,9 @@ fn terminals_in_other_windows_are_read_too() {
 
     let runtime = tokio::runtime::Runtime::new().expect("a tokio runtime");
     runtime.block_on(async {
+        // Both must have reached their `sleep`: the program is read once, when
+        // the client first sees the terminal.
+        tokio::time::sleep(Duration::from_secs(1)).await;
         let (output, events) = mpsc::channel::<Event>(256);
         let endpoint = server.endpoint.clone();
         tokio::spawn(async move { backend::run(endpoint, None, output).await });

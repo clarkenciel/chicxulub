@@ -1157,6 +1157,63 @@ pub(crate) struct Panes<'a> {
     pub staged_link_hover: bool,
     /// Show the development overlays (`--debug-overlays`).
     pub debug_overlays: bool,
+    /// The server is newer than this client.
+    pub server_newer: bool,
+}
+
+/// What a pane says instead of drawing its block: a line, and a quieter one
+/// under it. `None` for a block that is drawn.
+pub(crate) fn instead_of(block: &session::BlockInfo, server_newer: bool) -> Option<(String, String)> {
+    let name = match block.name() {
+        "" => "This block",
+        name => name,
+    };
+    // A block that is down says so first: what it would look like doesn't
+    // matter until it is back.
+    if let Some(down) = &block.availability {
+        if down.is_starting() {
+            return Some((format!("{name} is starting\u{2026}"), String::new()));
+        }
+        let why = if down.message.is_empty() { down.reason.replace('_', " ") } else { down.message.clone() };
+        let mut letters = why.chars();
+        let why = letters.next().map_or_else(String::new, |first| {
+            first.to_uppercase().chain(letters).collect()
+        });
+        return Some((format!("{name} isn't available"), why));
+    }
+    if block.renderer().is_some() {
+        return None;
+    }
+    let why = if server_newer {
+        "The Rex server is newer than chicxulub. Updating chicxulub may help.".to_owned()
+    } else {
+        block.flavor.clone().unwrap_or_default()
+    };
+    Some((format!("chicxulub can't show {name} blocks yet"), why))
+}
+
+/// A pane's body when there is no block to draw in it.
+fn notice<'a>(block_id: &str, (what, why): (String, String)) -> Element<'a, Message> {
+    let tokens = tokens();
+    let line = |content: String, color| {
+        text(content)
+            .font(BODY.font)
+            .size(BODY.size)
+            .line_height(Pixels(BODY.line_height))
+            .color(rgb(color))
+            .align_x(iced::Alignment::Center)
+    };
+    let mut lines = column![line(what, tokens.fg)].spacing(space::S1).align_x(iced::Alignment::Center);
+    if !why.is_empty() {
+        lines = lines.push(line(why, tokens.muted));
+    }
+    let body = container(lines)
+        .padding(space::S3)
+        .center_x(Length::Fill)
+        .center_y(Length::Fill)
+        .clip(true);
+    // There is no grid here to take the click that focuses a pane.
+    mouse_area(body).on_press(Message::FocusBlock(block_id.to_owned())).into()
 }
 
 impl<'a> Panes<'a> {
@@ -1234,8 +1291,12 @@ impl<'a> Panes<'a> {
         };
         let head = menu::context(head, Target::PaneHeader(id.clone()));
 
-        let body = container(
-            GridBody {
+        let instead = window
+            .and_then(|window| window.block(&pane.block_id))
+            .and_then(|block| instead_of(block, self.server_newer));
+        let body: Element<_> = match instead {
+            Some(lines) => notice(&pane.block_id, lines),
+            None => GridBody {
                 block_id: pane.block_id.clone(),
                 screen: block.map(|block| &block.screen),
                 offset: self.scroll.get(&pane.block_id).copied().unwrap_or(0.0),
@@ -1244,11 +1305,13 @@ impl<'a> Panes<'a> {
                 staged_hover: self.staged_link_hover && pane.focused,
                 owned: None,
                 read_only: false,
-            },
-        )
-        .padding(body_padding())
-        .width(Length::Fill)
-        .height(Length::Fill);
+            }
+            .into(),
+        };
+        let body = container(body)
+            .padding(body_padding())
+            .width(Length::Fill)
+            .height(Length::Fill);
 
         let content = column![head, body].width(Length::Fill).height(Length::Fill);
         let framed: Element<_> = if pane.zoomed {
@@ -1839,6 +1902,41 @@ mod tests {
             ratio_at(&short, AREA, Point::new(900.0, 0.0), 0.0),
         );
         assert!(least <= most && least > 0.0 && most < 1.0, "{least} {most}");
+    }
+
+    #[test]
+    fn a_block_that_cannot_be_drawn_says_why() {
+        let block = |extra: serde_json::Value| {
+            let mut value = serde_json::json!({
+                "block_id": "b", "label": "Weather", "flavor": "com.example.weather",
+                "creator_name": "com.example",
+            });
+            for (key, extra) in extra.as_object().expect("an object") {
+                value[key] = extra.clone();
+            }
+            serde_json::from_value::<session::BlockInfo>(value).expect("a block")
+        };
+        let terminal = serde_json::json!({"ui": ["terminal"]});
+        assert_eq!(instead_of(&block(terminal), true), None);
+
+        let unknown = block(serde_json::json!({"ui": ["hologram"]}));
+        let (what, why) = instead_of(&unknown, false).expect("a notice");
+        assert_eq!(what, "chicxulub can't show Weather blocks yet");
+        assert_eq!(why, "com.example.weather");
+        // Only a newer server makes an update worth suggesting.
+        let (_, why) = instead_of(&unknown, true).expect("a notice");
+        assert!(why.contains("Updating chicxulub"), "{why}");
+
+        // Being down comes first, in the server's own words.
+        let down = block(serde_json::json!({
+            "availability": {"state": "unavailable", "reason": "x", "message": "the plugin crashed"},
+        }));
+        assert_eq!(
+            instead_of(&down, true),
+            Some(("Weather isn't available".to_owned(), "The plugin crashed".to_owned()))
+        );
+        let starting = block(serde_json::json!({"availability": {"state": "starting"}}));
+        assert_eq!(instead_of(&starting, true).expect("a notice").0, "Weather is starting\u{2026}");
     }
 
     #[test]

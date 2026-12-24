@@ -224,7 +224,7 @@ fn the_keymap_comes_back_resolved_and_this_client_can_match_it() {
 
         // The server's own actions come back with the reply, which is what
         // the command palette lists beside this client's.
-        let palette = chicxulub::palette::entries(&keymap);
+        let palette = chicxulub::palette::entries(&keymap, None);
         assert!(
             palette.iter().any(|entry| entry.name == "ask_name"),
             "a configuration file action belongs in the palette"

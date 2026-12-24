@@ -367,6 +367,11 @@ pub struct App {
     /// The sessions, windows and panes the matcher was last given, so that an
     /// event that changes nothing the palette lists costs no new corpus.
     sent_targets: Option<Vec<palette::Target>>,
+    /// The kind of block the commands sent to the matcher were listed for.
+    commands_for: Option<String>,
+    /// The server speaks a newer API than this client, so it may hide things
+    /// from us, such as a kind of `ui`.
+    server_newer: bool,
     /// Return was pressed in the palette before the answer to what was typed
     /// had come back. It runs the first answer that does.
     submit_pending: bool,
@@ -708,6 +713,8 @@ impl App {
             find: None,
             matcher: matcher::Matcher::default(),
             sent_targets: None,
+            commands_for: None,
+            server_newer: false,
             submit_pending: false,
             state: state::State::default(),
             state_location: None,
@@ -910,6 +917,10 @@ impl App {
         if changes_panes {
             self.sync_pane_notices();
             self.sync_targets();
+            // The palette lists the actions of the focused kind of block.
+            if self.commands_for.as_deref() != self.focused_type() {
+                self.sync_commands();
+            }
             self.remember_focus();
             self.forget_gone_panes();
         }
@@ -942,6 +953,9 @@ impl App {
             Message::Backend(backend::Event::Client { id, labels }) => {
                 self.client_id = Some(id);
                 self.client_labels = labels;
+            }
+            Message::Backend(backend::Event::Server { revision }) => {
+                self.server_newer = revision > crate::proto::API_REVISION;
             }
             Message::Backend(backend::Event::Sessions { sessions, current }) => {
                 // A session that is gone takes what we remember of it along.
@@ -1131,7 +1145,9 @@ impl App {
                     }
                     return Task::none();
                 }
-                match self.keys.dispatch(&pressed) {
+                let block_type = self.focused_type().map(str::to_owned);
+                self.keys.set_block_type(block_type.as_deref());
+                match self.keys.dispatch(&pressed.typing(text.as_deref())) {
                     // Nothing is bound: the key is the program's.
                     Dispatch::Send { prefix } => {
                         // Typing belongs on the live screen: a key sent while
@@ -1689,9 +1705,11 @@ impl App {
     }
 
     /// The commands the palette lists, to the matcher.
-    fn sync_commands(&self) {
+    fn sync_commands(&mut self) {
         if self.matcher.is_ready() {
-            self.matcher.commands(palette::entries(self.keys.keymap()));
+            let focused = self.focused_type().map(str::to_owned);
+            self.matcher.commands(palette::entries(self.keys.keymap(), focused.as_deref()));
+            self.commands_for = focused;
         }
     }
 
@@ -1754,6 +1772,8 @@ impl App {
                         info.title.clone()
                     } else if !program.is_empty() {
                         program.clone()
+                    } else if !info.name.is_empty() {
+                        info.name.clone()
                     } else {
                         "Terminal".to_owned()
                     };
@@ -3243,6 +3263,7 @@ impl App {
             cell: self.cell(),
             staged_link_hover: self.staged_link_hover,
             debug_overlays: self.debug_overlays,
+            server_newer: self.server_newer,
         };
         // The window ground shows through the 8px round the panes (right and
         // bottom; the sidebar's own padding is the left) and between them.
@@ -4015,6 +4036,12 @@ impl App {
             .active_window()?
             .focused_block_id
             .as_deref()
+    }
+
+    /// The kind of block that has focus, as its creator's name.
+    fn focused_type(&self) -> Option<&str> {
+        let window = self.view.as_deref()?.active_window()?;
+        window.block(window.focused_block_id.as_deref()?)?.creator_name.as_deref()
     }
 
     /// One cell, at this window's scale.

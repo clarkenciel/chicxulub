@@ -196,6 +196,11 @@ pub struct Binding {
     /// skipped.
     #[serde(default)]
     pub mode: Option<String>,
+    /// The kind of block this binding belongs to, as its creator's name. The
+    /// server matches the key and performs the action, so this client only has
+    /// to leave the key alone while a block of that kind has focus.
+    #[serde(default)]
+    pub block_type: Option<String>,
 }
 
 /// Something the server wants shown about the keymap: a binding to an action
@@ -254,9 +259,37 @@ pub struct ActionInfo {
     pub args: Option<Value>,
     #[serde(default)]
     pub source: Option<String>,
+    /// The keys that perform it inside a block of its kind: the block's own
+    /// defaults, as the configuration file changed them.
+    #[serde(default, deserialize_with = "crate::session::null_as_empty")]
+    pub keys: Vec<ActionKey>,
+}
+
+/// One key that performs an action inside a block.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ActionKey {
+    /// The character the key types, such as `G` or `ctrl+f`, or its name.
+    pub key: String,
+    #[serde(default)]
+    pub args: Option<Value>,
 }
 
 impl ActionInfo {
+    /// The keys that perform it with no arguments, spelled as an ordinary
+    /// binding's are, for [`describe_keys`] and [`chip_keys`].
+    pub fn own_keys(&self) -> Vec<Vec<String>> {
+        self.keys
+            .iter()
+            .filter(|key| key.args.is_none())
+            .map(|key| vec![block_key_as_binding(&key.key)])
+            .collect()
+    }
+
+    /// The kind of block it is for, or `None` for a configuration file's own.
+    pub fn block_type(&self) -> Option<&str> {
+        (self.kind == "block").then(|| self.name.rsplit_once('.')).flatten().map(|(creator, _)| creator)
+    }
+
     /// Whether it can be run with no arguments at all.
     ///
     /// A schema with required fields can't: the palette has nothing to put in
@@ -310,7 +343,11 @@ impl Keymap {
     ) -> impl Iterator<Item = &'a Binding> {
         self.bindings
             .iter()
-            .filter(move |binding| binding.mode.is_none() && binding.action == action)
+            .filter(move |binding| {
+                // A block's own keys are listed with its action instead, and
+                // written another way.
+                binding.mode.is_none() && binding.block_type.is_none() && binding.action == action
+            })
             .filter(move |binding| match (args, &binding.args) {
                 // An action bound with arguments is a different thing on each
                 // of them: `client.tab.goto` with 1 is not the key for 2.
@@ -328,9 +365,13 @@ impl Keymap {
     /// keymap's or the program's", which is what the settings panel's probe
     /// asks. Bindings are in the order the server would try them, and the
     /// first that matches is the one that would run.
+    ///
+    /// A binding that belongs to a kind of block is not this client's to run,
+    /// so it is not an answer.
     pub fn lookup(&self, pressed: &Pressed) -> Option<&Binding> {
         self.bindings.iter().find(|binding| {
             binding.mode.is_none()
+                && binding.block_type.is_none()
                 && binding
                     .keys
                     .first()
@@ -520,20 +561,110 @@ const F_KEYS: [&str; 25] = [
     "f14", "f15", "f16", "f17", "f18", "f19", "f20", "f21", "f22", "f23", "f24", "f25",
 ];
 
+/// A key of a block's, in the spelling an ordinary binding would have.
+///
+/// The two formats differ in how they treat a letter: a block's names the
+/// character typed, so `G` is what a binding calls `shift+g`.
+fn block_key_as_binding(key: &str) -> String {
+    let (mods, name) = split_mods(key);
+    let mut parts: Vec<&str> =
+        mods.iter().map(|part| if *part == "super" { "cmd" } else { *part }).collect();
+    let mut chars = name.chars();
+    let name = match (chars.next(), chars.next()) {
+        (Some(one), None) if one.is_uppercase() => {
+            // `shift` comes before `cmd` in the server's order.
+            let at = parts.iter().position(|part| *part == "cmd").unwrap_or(parts.len());
+            parts.insert(at, "shift");
+            one.to_lowercase().to_string()
+        }
+        _ => block_key_name(name).to_owned(),
+    };
+    parts.push(&name);
+    parts.join("+")
+}
+
+/// The modifiers before a key's name, and the name, which can be `+` itself.
+fn split_mods(spelling: &str) -> (Vec<&str>, &str) {
+    let mut mods = Vec::new();
+    let mut rest = spelling;
+    while let Some((part, tail)) = rest.split_once('+') {
+        if tail.is_empty() || part.is_empty() {
+            break;
+        }
+        mods.push(part);
+        rest = tail;
+    }
+    (mods, rest)
+}
+
+/// Names a block writes differently from a binding.
+fn block_key_name(name: &str) -> &str {
+    match name {
+        "pgup" => "pageup",
+        "pgdown" => "pagedown",
+        "escape" => "esc",
+        other => other,
+    }
+}
+
 /// The key that was pressed, in the shape a binding is matched against.
 #[derive(Debug, Clone)]
 pub struct Pressed {
     pub code: String,
     pub unshifted: Option<char>,
     pub mods: Modifiers,
+    /// The character it types with shift applied, which is what a block's
+    /// own keys are written as.
+    pub typed: Option<char>,
 }
 
 impl Pressed {
     pub fn new(physical: Physical, key: &Key, mods: Modifiers) -> Self {
-        Self {
-            code: code_name(physical),
-            unshifted: char::from_u32(unshifted_codepoint(key)),
-            mods,
+        let unshifted = char::from_u32(unshifted_codepoint(key));
+        let typed = match key {
+            Key::Character(text) if mods.shift() => text.chars().next().map(|ch| {
+                // A desktop may name the key without its shift. A letter's
+                // other case is known; anything else needs `typing`.
+                ch.to_uppercase().next().unwrap_or(ch)
+            }),
+            Key::Character(text) => text.chars().next(),
+            _ => None,
+        };
+        Self { code: code_name(physical), unshifted, mods, typed }
+    }
+
+    /// The same key, with the text the desktop says it typed. Ctrl turns that
+    /// into a control character, which names nothing.
+    pub fn typing(mut self, text: Option<&str>) -> Self {
+        if let Some(ch) = typed_text(text).chars().next() {
+            self.typed = Some(ch);
+        }
+        self
+    }
+
+    /// Whether a block's own key is this one. A spelling this client can't
+    /// read is not: the key then goes to the block all the same, unless a
+    /// binding of the client's has it.
+    fn matches_block_key(&self, spelling: &str) -> bool {
+        let (names, name) = split_mods(spelling);
+        let mut mods = Modifiers::empty();
+        for part in names {
+            mods |= match part {
+                "ctrl" => Modifiers::CTRL,
+                "alt" => Modifiers::ALT,
+                "shift" => Modifiers::SHIFT,
+                "super" => Modifiers::LOGO,
+                _ => return false,
+            };
+        }
+        match KeyRef::parse(block_key_name(name)) {
+            KeyRef::Code(code) => code == self.code && mods == self.mods,
+            // The character already says whether shift was held.
+            KeyRef::Char(wanted) => {
+                self.typed == Some(wanted)
+                    && mods - Modifiers::SHIFT == self.mods - Modifiers::SHIFT
+            }
+            KeyRef::Unreadable => false,
         }
     }
 
@@ -634,6 +765,8 @@ pub struct Dispatcher {
     pending: Vec<String>,
     /// The parsed form of `pending`, to match the next key against.
     matched: Vec<KeySpec>,
+    /// The kind of block that has focus, as its creator's name.
+    block_type: Option<String>,
 }
 
 impl Dispatcher {
@@ -644,6 +777,13 @@ impl Dispatcher {
 
     pub fn keymap(&self) -> &Keymap {
         &self.keymap
+    }
+
+    /// Says which kind of block the next keys are typed into.
+    pub fn set_block_type(&mut self, block_type: Option<&str>) {
+        if self.block_type.as_deref() != block_type {
+            self.block_type = block_type.map(str::to_owned);
+        }
     }
 
     /// Whether a sequence is half typed.
@@ -674,6 +814,18 @@ impl Dispatcher {
             // Modes are a set of bindings a client turns on; this one turns
             // none on, so a binding in one can never run.
             if binding.mode.is_some() || binding.keys.len() <= depth {
+                continue;
+            }
+            if let Some(block_type) = &binding.block_type {
+                // The block's own key, in its own block: the server matches it
+                // and performs the action, or the block takes it as text. In
+                // any other block it is not bound at all.
+                if self.block_type.as_ref() == Some(block_type)
+                    && pressed.matches_block_key(&binding.keys[depth])
+                {
+                    self.clear();
+                    return Dispatch::Send { prefix: Vec::new() };
+                }
                 continue;
             }
             let specs: Vec<KeySpec> =
@@ -1030,11 +1182,12 @@ mod keymap_tests {
             code: snake_case(&code),
             unshifted: Some(ch),
             mods,
+            typed: Some(if mods.shift() { ch.to_ascii_uppercase() } else { ch }),
         }
     }
 
     fn named(code: Code, mods: Modifiers) -> Pressed {
-        Pressed { code: code_name(Physical::Code(code)), unshifted: None, mods }
+        Pressed { code: code_name(Physical::Code(code)), unshifted: None, mods, typed: None }
     }
 
     #[test]
@@ -1156,6 +1309,78 @@ mod keymap_tests {
         assert_eq!(
             dispatcher.dispatch(&letter('d', Modifiers::CTRL)),
             Dispatch::Send { prefix: Vec::new() }
+        );
+    }
+
+    /// The server matches a block's own keys, so this client only gets out of
+    /// their way, and only while a block of that kind has focus.
+    #[test]
+    fn a_blocks_own_key_is_bound_only_in_its_own_kind_of_block() {
+        let mut dispatcher = Dispatcher::default();
+        dispatcher.set_keymap(keymap(json!([
+            {"keys": ["ctrl+g"], "action": "com.example.rename", "block_type": "com.example"},
+            {"keys": ["G"], "action": "com.example.last", "block_type": "com.example"},
+            {"keys": ["ctrl+g"], "action": "pane.split.right"},
+            {"keys": ["shift+g"], "action": "pane.split.down"},
+        ])));
+        let send = Dispatch::Send { prefix: Vec::new() };
+        let ctrl_g = letter('g', Modifiers::CTRL);
+        let shift_g = letter('g', Modifiers::SHIFT);
+
+        // Anywhere else the binding isn't there, and the next one is.
+        for elsewhere in [None, Some("com.superlogical.terminal")] {
+            dispatcher.set_block_type(elsewhere);
+            assert_eq!(
+                dispatcher.dispatch(&ctrl_g),
+                Dispatch::Perform(Action::Split(Direction::Right))
+            );
+            assert_eq!(
+                dispatcher.dispatch(&shift_g),
+                Dispatch::Perform(Action::Split(Direction::Down))
+            );
+        }
+
+        // In its own block it comes before the client's, and goes to the server.
+        dispatcher.set_block_type(Some("com.example"));
+        assert_eq!(dispatcher.dispatch(&ctrl_g), send);
+        // `G` is the character, which is `g` with shift and not `g` alone.
+        assert_eq!(dispatcher.dispatch(&shift_g), send);
+        assert_eq!(dispatcher.dispatch(&letter('g', Modifiers::empty())), send);
+        assert!(!letter('g', Modifiers::empty()).matches_block_key("G"));
+    }
+
+    #[test]
+    fn a_blocks_keys_are_read_as_the_characters_they_type() {
+        // `?` is on a different key on every layout; the text says which.
+        let slash = Pressed::new(
+            Physical::Code(Code::Slash),
+            &Key::Character("/".into()),
+            Modifiers::SHIFT,
+        );
+        assert!(slash.typing(Some("?")).matches_block_key("?"));
+        assert!(letter('k', Modifiers::LOGO).matches_block_key("super+k"));
+        assert!(letter('k', Modifiers::LOGO).matches_block_key("super+[KeyK]"));
+        assert!(!letter('k', Modifiers::empty()).matches_block_key("super+k"));
+        // Ctrl types a control character, which is no name for a key.
+        assert!(letter('f', Modifiers::CTRL).typing(Some("\u{6}")).matches_block_key("ctrl+f"));
+        assert!(named(Code::PageDown, Modifiers::empty()).matches_block_key("pgdown"));
+        assert!(named(Code::Enter, Modifiers::empty()).matches_block_key("enter"));
+        assert!(!named(Code::Enter, Modifiers::empty()).matches_block_key("nonsense"));
+    }
+
+    #[test]
+    fn an_actions_own_keys_are_shown_in_a_bindings_spelling() {
+        let action: ActionInfo = serde_json::from_value(json!({
+            "name": "com.example.rename", "kind": "block", "title": "Rename Note",
+            "keys": [{"key": "G"}, {"key": "ctrl+f"}, {"key": "pgdown"}, {"key": "super+K"},
+                     {"key": "x", "args": {"by": 2}}],
+        }))
+        .expect("an action");
+        assert_eq!(action.block_type(), Some("com.example"));
+        // The one with arguments does something else.
+        assert_eq!(
+            action.own_keys(),
+            [["shift+g"], ["ctrl+f"], ["pagedown"], ["shift+cmd+k"]]
         );
     }
 

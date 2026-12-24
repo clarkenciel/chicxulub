@@ -287,6 +287,25 @@ writes", with no framing that separates graphics from other output, so Kitty gra
 reach the client as ordinary VT bytes. Whether to *render* them is a rio-vt question, not a protocol
 one.
 
+### Pictures that were already open (rex 1.1.0-preview.4)
+
+A client that attaches after a picture was shown gets the placeholder cells from `format`, and no
+picture in the VT output that follows. The picture is in the Ghostty snapshot that starts the
+stream, for a shell and for the file viewer alike. The snapshot is a header (`GHOSTSNP`, `u16`
+version 1) and then records of `u16` type, `u32` length, `u32` CRC and payload, all little-endian.
+What the picture records hold was worked out from captures, not from a specification:
+
+- Type 8 comes before the pictures and carries their IDs, placements and sizes.
+- Type 9 is one picture: 18 bytes that start with the screen and the picture's ID, then its pixels
+  as uncompressed RGBA. A 1024×768 picture is 3,145,746 bytes.
+
+Two pictures read this way matched what was on screen. The libghostty documentation calls version 1
+of the format a work in progress with no compatibility promise, so a reader has to check the version
+and every length and CRC, and keep the "Picture not shown" panel for whatever it can't read.
+
+The file viewer also sends its whole picture again after its `reload` method. A resize only places
+the picture again, by ID. Nothing makes an ordinary shell program send its picture twice.
+
 ## Consequences for the design
 
 1. **The terminal core needs a pre-parser in front of rio-vt.** It splits the stream into the

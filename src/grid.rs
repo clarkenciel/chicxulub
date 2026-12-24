@@ -21,6 +21,7 @@ use iced::mouse::{self, Cursor};
 use iced::widget::canvas::{Frame, Text};
 use iced::{Color, Element, Event, Length, Pixels, Point, Rectangle, Renderer, Size, Theme, Vector};
 use rio_vt::ansi::CursorShape;
+use rio_vt::ansi::graphics::KITTY_PLACEHOLDER;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
@@ -687,11 +688,71 @@ fn draw_screen(
                     color(fg),
                 );
             }
-            draw_glyph(frame, cell.ch, x, y, cell_h, color(fg));
+            if cell.ch != KITTY_PLACEHOLDER {
+                draw_glyph(frame, cell.ch, x, y, cell_h, color(fg));
+            }
         }
     }
 
+    draw_pictures(frame, screen, (cell_w, cell_h), cols, height, offset);
     draw_cursor(frame, screen, (cell_w, cell_h), cols, height, offset);
+}
+
+/// What stands where a picture would be, which this client can't draw yet.
+const PICTURE: &str = "Picture not shown";
+
+/// Marks the cells a program left for a picture.
+///
+/// A program that shows one in a terminal prints a placeholder character in
+/// every cell the picture covers, and sends the picture itself beside the
+/// text. No font has that character, so without this a picture is a field of
+/// missing-glyph boxes.
+fn draw_pictures(
+    frame: &mut Frame,
+    screen: &Screen,
+    (cell_w, cell_h): (f32, f32),
+    cols: usize,
+    height: f32,
+    offset: f32,
+) {
+    let tokens = theme::Theme::dark();
+    // One rectangle for each picture: runs that line up from row to row.
+    let mut pictures: Vec<(usize, usize, f32, f32)> = Vec::new();
+    for (row, y) in drawn_rows(screen, height, cell_h, offset) {
+        let cells = row_cells(screen, row);
+        let mut col = 0;
+        while col < cols {
+            if cells.get(col).is_none_or(|cell| cell.ch != KITTY_PLACEHOLDER) {
+                col += 1;
+                continue;
+            }
+            let start = col;
+            while col < cols && cells.get(col).is_some_and(|cell| cell.ch == KITTY_PLACEHOLDER) {
+                col += 1;
+            }
+            let above = pictures
+                .iter_mut()
+                .find(|(from, to, _, bottom)| (*from, *to) == (start, col) && (*bottom - y).abs() < 0.5);
+            match above {
+                Some((_, _, _, bottom)) => *bottom = y + cell_h,
+                None => pictures.push((start, col, y, y + cell_h)),
+            }
+        }
+    }
+    for (from, to, top, bottom) in pictures {
+        let (x, width) = (from as f32 * cell_w, (to - from) as f32 * cell_w);
+        frame.fill_rectangle(Point::new(x, top), Size::new(width, bottom - top), color(tokens.raised));
+        // The words only where they fit, on a whole cell so they stay sharp.
+        let len = PICTURE.chars().count();
+        if to - from < len + 2 {
+            continue;
+        }
+        let row = ((bottom - top) / cell_h / 2.0).ceil() - 1.0;
+        let at = x + ((to - from - len) / 2) as f32 * cell_w;
+        for (index, ch) in PICTURE.chars().enumerate() {
+            draw_glyph(frame, ch, at + index as f32 * cell_w, top + row * cell_h, cell_h, color(tokens.muted));
+        }
+    }
 }
 
 /// The cursor: its rectangle, and the glyph a block cursor draws over.

@@ -151,12 +151,85 @@ pub struct BlockInfo {
     /// The client that owns the block, if any.
     #[serde(default)]
     pub owner: Option<String>,
+    /// The kinds of user interface the block presents, in the order it prefers
+    /// them. Empty when it presents none, and from a server older than
+    /// revision 47, which never sends it.
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub ui: Vec<String>,
+    /// Why the block can't be used right now. `None` while it can.
+    #[serde(default)]
+    pub availability: Option<Availability>,
 }
 
+/// Why a block can't be used, as the server says it: its plugin crashed, or
+/// nothing offers its flavor any more.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Availability {
+    /// `starting` or `unavailable`. Anything else counts as `unavailable`.
+    pub state: String,
+    #[serde(default)]
+    pub reason: String,
+    /// The reason as a sentence for a person.
+    #[serde(default)]
+    pub message: String,
+}
+
+impl Availability {
+    pub fn is_starting(&self) -> bool {
+        self.state == "starting"
+    }
+}
+
+/// A way this client knows of drawing a block. A new kind of `ui` that is
+/// worth supporting becomes a new variant here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Renderer {
+    /// A rio-vt grid, fed by the block's terminal data stream.
+    Terminal,
+}
+
+/// The creator of every ordinary shell.
+pub const TERMINAL_CREATOR: &str = "com.superlogical.terminal";
+
 impl BlockInfo {
-    /// Only terminals get a rio-vt grid and a terminal data stream.
+    /// How to draw the block: the first kind in its `ui` that this client
+    /// knows, or `None` when it knows none of them.
+    pub fn renderer(&self) -> Option<Renderer> {
+        if self.ui.is_empty() {
+            // A server that predates `ui` leaves it out of every block, and
+            // the reference says to go by the creator then.
+            return self.is_shell().then_some(Renderer::Terminal);
+        }
+        self.ui.iter().find_map(|kind| match kind.as_str() {
+            "terminal" => Some(Renderer::Terminal),
+            _ => None,
+        })
+    }
+
+    /// Whether the block is drawn as a terminal, whoever makes it: a shell, a
+    /// file browser, a plugin's block.
     pub fn is_terminal(&self) -> bool {
-        self.creator_name.as_deref() == Some("com.superlogical.terminal")
+        self.renderer() == Some(Renderer::Terminal)
+    }
+
+    /// Whether this is an ordinary shell rather than another creator's block.
+    pub fn is_shell(&self) -> bool {
+        self.creator_name.as_deref() == Some(TERMINAL_CREATOR)
+    }
+
+    /// Whether the block can be drawn and called now.
+    pub fn is_ready(&self) -> bool {
+        self.availability.is_none()
+    }
+
+    /// What to call the block when it says nothing of itself. Its label is the
+    /// short name of its flavor unless somebody chose another.
+    pub fn name(&self) -> &str {
+        if !self.label.is_empty() {
+            return &self.label;
+        }
+        let flavor = self.flavor.as_deref().unwrap_or_default();
+        flavor.rsplit('.').next().unwrap_or_default()
     }
 }
 
@@ -991,6 +1064,39 @@ mod tests {
         let zoomed = window.zoomed_block_id.clone().unwrap();
         let drawn = window.panes().iter().filter(|p| p.block_id == zoomed).count();
         assert_eq!(drawn, 1);
+    }
+
+    #[test]
+    fn a_block_is_drawn_by_the_first_ui_this_client_knows() {
+        let block = |value: serde_json::Value| -> BlockInfo {
+            serde_json::from_value(value).expect("a block")
+        };
+        // Whoever makes it.
+        let browser = block(serde_json::json!({
+            "block_id": "b", "creator_name": "com.superlogical.fs", "ui": ["hologram", "terminal"],
+        }));
+        assert_eq!(browser.renderer(), Some(Renderer::Terminal));
+        assert!(!browser.is_shell());
+        let unknown = block(serde_json::json!({
+            "block_id": "b", "creator_name": "com.example", "ui": ["hologram"],
+        }));
+        assert_eq!(unknown.renderer(), None);
+        // A server too old to say leaves the creator to go by.
+        let old = |creator: &str| block(serde_json::json!({"block_id": "b", "creator_name": creator}));
+        assert_eq!(old(TERMINAL_CREATOR).renderer(), Some(Renderer::Terminal));
+        assert_eq!(old("com.example").renderer(), None);
+    }
+
+    #[test]
+    fn a_block_that_is_down_says_so_and_has_a_name() {
+        let block: BlockInfo = serde_json::from_value(serde_json::json!({
+            "block_id": "b", "flavor": "com.example.weather", "ui": null,
+            "availability": {"state": "unavailable", "reason": "creator_missing", "message": "gone"},
+        }))
+        .expect("a block");
+        assert!(!block.is_ready());
+        assert_eq!(block.name(), "weather");
+        assert_eq!(block.availability.expect("a reason").message, "gone");
     }
 
     #[test]
