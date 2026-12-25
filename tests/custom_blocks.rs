@@ -15,6 +15,7 @@ mod server;
 
 use chicxulub::backend::{Command, Origin};
 use chicxulub::keymap::{Dispatch, Dispatcher, Pressed};
+use chicxulub::paths::Item;
 use client::{Harness, run};
 use iced::keyboard::key::{Code, Physical};
 use iced::keyboard::{Key, Modifiers};
@@ -280,4 +281,38 @@ fn any_block_the_server_offers_can_be_made() {
         client.wait_until("the refusal", |client| !client.refused.is_empty()).await;
         assert!(client.refused[0].contains("wasn't opened: Block flavor not found"), "{:?}", client.refused);
     });
+}
+
+#[test]
+#[ignore = "needs a rex binary; run with --ignored"]
+fn a_file_opens_beside_a_pane_in_the_servers_choice_of_block_or_ones_own() {
+    let server = plugin_server();
+    let folder = std::env::temp_dir().join(format!("chicxulub-open-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("a folder");
+    let file = folder.join("notes.txt");
+    std::fs::write(&file, "what the notes say\n").expect("a file");
+    run(async {
+        let mut client = Harness::start(&server.endpoint);
+        client.wait_until("a pane", |client| client.grids.len() == 1).await;
+        let shell = client.grids.keys().next().expect("a pane").clone();
+        let open = |path: std::path::PathBuf, with: Option<&str>| Command::OpenItem {
+            item: Item { directory: path.is_dir(), path },
+            beside: Some(shell.clone()),
+            with: with.map(str::to_owned),
+        };
+        client.send(open(file.clone(), None));
+        client.wait_until("the file", |client| client.text().contains("what the notes say")).await;
+        client.send(open(folder.clone(), Some("com.superlogical.viewer.file")));
+        client.wait_until("the folder", |client| client.grids.len() == 3).await;
+        assert_eq!(client.refused, [] as [String; 0]);
+
+        client.send(open(folder.join("gone.txt"), None));
+        client.wait_until("the refusal", |client| client.refused.len() == 1).await;
+        // One that opens nothing at all.
+        client.send(open(file.clone(), Some("com.example.note")));
+        client.wait_until("the refusal", |client| client.refused.len() == 2).await;
+        assert!(client.refused[0].starts_with("gone.txt wasn't opened: "), "{:?}", client.refused);
+        assert!(client.refused[1].contains("do not open items"), "{:?}", client.refused);
+    });
+    let _ = std::fs::remove_dir_all(&folder);
 }

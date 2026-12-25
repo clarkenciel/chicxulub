@@ -47,9 +47,36 @@ pub struct Flavor {
     pub options_schema: Option<Value>,
     #[serde(default, deserialize_with = "null_as_empty")]
     pub ui: Vec<String>,
+    /// The types of item its blocks can open.
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub open: Vec<Claim>,
+}
+
+/// Types of item that a flavor's blocks open.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Claim {
+    /// `text/csv`, `image/*` or `*/*`.
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub types: Vec<String>,
 }
 
 impl Flavor {
+    /// How closely the flavor claims a media type: 2 for the very type, 1 for
+    /// all of its kind, 0 for everything, and `None` for not at all. An
+    /// unknown type may be any, so every claim could cover it.
+    fn claims(&self, mime: Option<&str>) -> Option<u8> {
+        let types = self.open.iter().flat_map(|claim| &claim.types);
+        let Some(mime) = mime else { return types.map(|_| 0).max() };
+        let kind = mime.split('/').next().unwrap_or_default();
+        types
+            .filter_map(|claimed| match claimed.split_once('/')? {
+                ("*", "*") => Some(0),
+                (of, "*") => (of == kind).then_some(1),
+                _ => (claimed == mime).then_some(2),
+            })
+            .max()
+    }
+
     /// What to call it: its title, or the last part of its name.
     pub fn title(&self) -> &str {
         if self.title.is_empty() {
@@ -80,6 +107,21 @@ impl Flavor {
 impl Creators {
     pub fn flavor(&self, name: &str) -> Option<&Flavor> {
         self.creators.iter().flat_map(|creator| &creator.flavors).find(|flavor| flavor.flavor == name)
+    }
+
+    /// The flavors that say they can open an item of this type, the closest
+    /// claim first. `None` is a type nobody knows yet.
+    pub fn openers(&self, mime: Option<&str>) -> Vec<&Flavor> {
+        let mut found: Vec<(u8, &Flavor)> = self
+            .creators
+            .iter()
+            .filter(|creator| creator.availability.is_none())
+            .flat_map(|creator| &creator.flavors)
+            .filter(|flavor| renderer_of(&flavor.ui).is_some())
+            .filter_map(|flavor| Some((flavor.claims(mime)?, flavor)))
+            .collect();
+        found.sort_by_key(|(closeness, _)| std::cmp::Reverse(*closeness));
+        found.into_iter().map(|(_, flavor)| flavor).collect()
     }
 
     /// The flavors to offer in a list of blocks to make: those this client can
@@ -148,12 +190,31 @@ mod tests {
             description: String::new(),
             options_schema: Some(schema),
             ui: Vec::new(),
+            open: Vec::new(),
         };
         let browser = flavor(json!({ "properties": { "working_dir": { "type": "string" } } }));
         assert_eq!(browser.options_in("/tmp"), Some(json!({ "working_dir": "/tmp" })));
         assert_eq!(flavor(json!(true)).options_in("/tmp"), None);
         assert_eq!(flavor(json!({ "properties": { "path": {} } })).options_in("/tmp"), None);
         assert_eq!(browser.title(), "note", "with no title of its own");
+    }
+
+    #[test]
+    fn a_file_can_be_opened_with_whatever_claims_its_type() {
+        let list = creators(json!({ "creators": [{ "name": "com.example", "flavors": [
+            { "flavor": "any", "ui": ["terminal"], "open": [{ "types": ["*/*"], "rank": "fallback" }] },
+            { "flavor": "csv", "ui": ["terminal"], "open": [{ "types": ["odd", "text/csv"] }] },
+            { "flavor": "text", "ui": ["terminal"], "open": [{ "types": null }, { "types": ["text/*"] }] },
+            { "flavor": "hidden", "open": [{ "types": ["*/*"] }] },
+            { "flavor": "none", "ui": ["terminal"] },
+        ] }] }));
+        let openers = |mime| -> Vec<&str> {
+            list.openers(mime).into_iter().map(|flavor| flavor.flavor.as_str()).collect()
+        };
+        assert_eq!(openers(Some("text/csv")), ["csv", "text", "any"]);
+        assert_eq!(openers(Some("text/plain")), ["text", "any"]);
+        assert_eq!(openers(Some("inode/directory")), ["any"]);
+        assert_eq!(openers(None), ["any", "csv", "text"]);
     }
 
     #[test]

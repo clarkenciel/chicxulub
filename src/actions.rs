@@ -105,6 +105,9 @@ pub enum Action {
     /// it `session.rename`. It only opens the field: the name itself goes to
     /// the server as a command of its own, since an action carries no text.
     RenameSession,
+    /// Ask for a file to open beside the focused pane. It only opens the
+    /// field, as renaming does. This client's name.
+    OpenFile,
     /// Rebuild the focused pane's grid from the server's own screen.
     Resync,
     /// Open the command palette, or close it when it is already open.
@@ -210,6 +213,7 @@ impl Action {
             "client.undo_close" => Self::UndoClose,
             "session.new" => Self::NewSession,
             "session.rename" => Self::RenameSession,
+            "client.open_file" => Self::OpenFile,
             "client.resync" => Self::Resync,
             "client.palette.toggle" => Self::TogglePalette,
             "client.settings" => Self::Settings,
@@ -440,6 +444,10 @@ pub fn catalogue() -> Vec<Declared> {
         declare("session.rename", "Rename Session\u{2026}", "Session").about(
             "Give the session being shown a new name, or clear it for the one the server chose.",
             "rename session name label title",
+        ),
+        declare("client.open_file", "Open File\u{2026}", "Pane").about(
+            "Show a file or a folder in a new pane.",
+            "open file folder directory view viewer path",
         ),
         declare("client.sidebar.toggle", "Toggle Sidebar", "View").about(
             "Switch the session list between the tree and the narrow rail.",

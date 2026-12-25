@@ -13,6 +13,7 @@ use crate::data::{
 };
 use crate::ghostty::Saved;
 use crate::keymap::{KeyEvent, Keymap};
+use crate::paths::Item;
 use crate::prompt::{self, Prompt};
 use crate::proto::{
     self, BlockEvent, ClientBlockEvent, ClientInfo, EventMessage, Mouse, MouseAction, Wheel,
@@ -102,6 +103,9 @@ pub enum Command {
     Act(Action),
     /// Make a block of this flavor in a new pane beside the focused one.
     NewBlock(String),
+    /// Open a file or directory in a new pane beside this block, in a block of
+    /// the flavor `with`, or of the server's choice.
+    OpenItem { item: Item, beside: Option<String>, with: Option<String> },
     /// One of this client's own actions, applied to this block instead of the
     /// focused one: what a pane's own controls ask for, which is not always
     /// the pane that has focus.
@@ -1645,6 +1649,7 @@ impl Backend {
             | Action::Quit
             | Action::FoldSession
             | Action::RenameSession
+            | Action::OpenFile
             | Action::ForwardKey => Ok(()),
         }
     }
@@ -1692,6 +1697,33 @@ impl Backend {
             block["options"] = options;
         }
         self.split(beside, Direction::Auto, json!({ "block": block })).await
+    }
+
+    /// Opens an item in a new pane. Left to a task: a block may take seconds
+    /// to accept it, and the server doesn't hold later requests back for it.
+    fn open_item(&self, item: Item, opener: Option<String>, with: Option<String>, output: &Output) {
+        let mut arguments = json!({
+            "session_id": self.session_id,
+            "items": [{
+                "kind": if item.directory { "directory" } else { "file" },
+                "name": item.name(),
+                "path": item.path.to_string_lossy(),
+            }],
+        });
+        if let Some(opener) = opener {
+            arguments["opener"] = json!(opener);
+        }
+        if let Some(with) = with {
+            arguments["with"] = json!(with);
+        }
+        let control = self.control.clone();
+        let mut output = output.clone();
+        tokio::spawn(async move {
+            if let Err(error) = control.call("session.open_items", arguments).await {
+                let what = format!("{} wasn't opened", item.name());
+                let _ = output.send(Event::Refused { what, why: reason(&error) }).await;
+            }
+        });
     }
 
     /// A `layout` of one new shell, started in the directory of the pane it
@@ -2553,6 +2585,10 @@ impl Backend {
                     let _ = output.send(Event::Refused { what, why: reason(error) }).await;
                 }
                 result
+            }
+            Command::OpenItem { item, beside, with } => {
+                self.open_item(item, beside.or(focused), with, output);
+                Ok(())
             }
             // Nothing is waiting to be cut short while connected.
             Command::RetryNow => Ok(()),

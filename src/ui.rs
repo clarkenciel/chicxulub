@@ -10,6 +10,7 @@ use crate::matcher;
 use crate::menu::{self, Menu, Target};
 use crate::notices::{self, Cause, Notices};
 use crate::palette::{self, Run};
+use crate::paths::{self, Base, Item};
 use crate::state;
 use crate::panes::{self, Panes, color, state_color};
 use crate::prompt::{Answer, Kind, Prompt};
@@ -44,6 +45,8 @@ const PALETTE_FIELD: &str = "palette";
 const FIND_FIELD: &str = "find";
 /// The rename field, for the same reason.
 const RENAME_FIELD: &str = "rename";
+/// The field for a file to open.
+const OPEN_FILE_FIELD: &str = "open-file";
 /// The palette's list of matches, so the highlight can be kept in view.
 const PALETTE_LIST: &str = "palette-list";
 /// The same for a pick prompt's choices.
@@ -154,6 +157,11 @@ fn open_panel(what: &str) -> Task<Message> {
             .chain(Task::done(Message::PaletteTyped(rest.to_owned()))),
         "settings" => Task::done(Message::OpenSettings),
         "rename" => Task::done(Message::Perform(Action::RenameSession)),
+        // Once there is a pane to open a file beside.
+        "open-file" => Task::future(tokio::time::sleep(std::time::Duration::from_millis(1500)))
+            .discard()
+            .chain(Task::done(Message::Perform(Action::OpenFile)))
+            .chain(Task::done(Message::OpenFileTyped(rest.to_owned()))),
         "pick" => prompt(serde_json::json!({
             "call_id": "demo", "timeout_ms": 600000,
             "prompt": {"kind": "pick", "title": "Open project", "items": [
@@ -293,7 +301,7 @@ pub struct App {
     panel: Option<Panel>,
     /// The link under the last right-click on a grid, with its block, taken
     /// by the menu that click opens. Never kept for a menu a key opens.
-    link_under: Option<(String, String)>,
+    under: Option<Under>,
     /// `--open link:…`: draw the focused pane's first link hovered.
     staged_link_hover: bool,
     /// A pane is being dragged to a new place, so Escape calls that off.
@@ -605,12 +613,28 @@ pub enum Message {
     OpenDemoDrag(String),
     /// A right-click landed on a pane's grid, over this link or over none:
     /// what the menu that follows is about.
-    LinkUnder { block_id: String, uri: Option<String> },
+    /// `text` is what the click could mean if it was on a path.
+    LinkUnder { block_id: String, uri: Option<String>, text: Vec<String> },
+    /// Open this file or folder in a new pane beside a block, in a block of
+    /// the flavor `with` or of the server's choice.
+    OpenItem { block_id: String, item: Item, with: Option<String> },
+    /// What has been typed into the field for a file to open.
+    OpenFileTyped(String),
     /// Open a link, from its menu item and from nowhere else.
     OpenLink(String),
     /// Stage a link's states where the real window can be looked at, for
     /// `--open link:…`.
     OpenDemoLink(String),
+}
+
+/// What the pointer was on in a pane when its menu was asked for.
+#[derive(Debug, Clone)]
+struct Under {
+    block_id: String,
+    /// An OSC 8 link's target.
+    uri: Option<String>,
+    /// What the text there could name, if it is a path.
+    text: Vec<String>,
 }
 
 /// What is open over the panes.
@@ -625,6 +649,8 @@ enum Panel {
     /// Its own panel rather than a prompt: a prompt is a question the server
     /// is waiting on, and nothing is waiting on this.
     Rename { typed: String },
+    /// A path to open beside a pane, as far as it has been typed.
+    OpenFile { typed: String, block_id: String },
 }
 
 /// The last key the settings panel saw, and what the keymap says about it.
@@ -682,7 +708,7 @@ impl App {
             connected: false,
             scroll: HashMap::new(),
             wheel_carry: HashMap::new(),
-            link_under: None,
+            under: None,
             staged_link_hover: false,
             dragging_pane: false,
             keys: Dispatcher::default(),
@@ -1487,7 +1513,15 @@ impl App {
             Message::OpenDemoSelect(kind) => self.open_demo_select(&kind),
             Message::OpenDemoDrag(what) => self.open_demo_drag(&what),
             Message::OpenDemoLink(what) => self.open_demo_link(&what),
-            Message::LinkUnder { block_id, uri } => self.link_under = uri.map(|uri| (block_id, uri)),
+            Message::LinkUnder { block_id, uri, text } => self.under = Some(Under { block_id, uri, text }),
+            Message::OpenItem { block_id, item, with } => {
+                self.send(Command::OpenItem { item, beside: Some(block_id), with });
+            }
+            Message::OpenFileTyped(text) => {
+                if let Some(Panel::OpenFile { typed, .. }) = &mut self.panel {
+                    *typed = text;
+                }
+            }
             Message::OpenLink(url) => {
                 if let Err(refused) = crate::link::open(&url) {
                     eprintln!("not opening {}: {refused}", crate::link::display(&url, 120));
@@ -1550,6 +1584,16 @@ impl App {
                     let typed = typed.clone();
                     self.panel = None;
                     self.send(Command::RenameSession(typed));
+                    Task::none()
+                }
+                _ => Task::none(),
+            },
+            Some(Panel::OpenFile { typed, block_id }) => match key {
+                Key::Named(Named::Enter) => {
+                    self.taken.push(key.clone());
+                    let (typed, block_id) = (typed.trim().to_owned(), block_id.clone());
+                    self.panel = None;
+                    self.open_typed(&typed, block_id);
                     Task::none()
                 }
                 _ => Task::none(),
@@ -2464,6 +2508,13 @@ impl App {
                 // the caret after the last character.
                 return iced::widget::operation::focus(RENAME_FIELD);
             }
+            Action::OpenFile => {
+                let Some(block_id) = self.focused_block().map(str::to_owned) else {
+                    return Task::none();
+                };
+                self.panel = Some(Panel::OpenFile { typed: String::new(), block_id });
+                return iced::widget::operation::focus(OPEN_FILE_FIELD);
+            }
             // Not ours: the backend turns it into session methods.
             other => self.send(Command::Act(other)),
         }
@@ -2848,7 +2899,7 @@ impl App {
                     .find_map(|(col, row)| screen.link_at(col, row))
                     .map(|(_, link)| link.uri.clone())
             });
-            self.link_under = uri.map(|uri| (block_id, uri));
+            self.under = Some(Under { block_id, uri, text: Vec::new() });
             self.open_demo_menu("pane");
         }
     }
@@ -2871,16 +2922,15 @@ impl App {
     fn open_menu(&mut self, target: Target, at: Point, keyboard: bool) {
         // Taken either way, so a link is never carried over to a later menu.
         // One a key opens has no pointer, so no link either.
-        let under = self.link_under.take();
+        let under = self.under.take();
         // A question or a panel has the keyboard, and is above the menu.
         if self.prompt.is_some() || self.panel.is_some() {
             return;
         }
-        let link = match (&target, &under) {
-            (Target::Pane(id), Some((block, uri))) if !keyboard && block == id => Some(uri.as_str()),
-            _ => None,
-        };
-        let Some(mut menu) = self.menu_for(target.clone(), at, link).filter(|menu| !menu.is_empty()) else {
+        let under = under.filter(|under| {
+            !keyboard && matches!(&target, Target::Pane(id) if *id == under.block_id)
+        });
+        let Some(mut menu) = self.menu_for(target.clone(), at, under.as_ref()).filter(|menu| !menu.is_empty()) else {
             self.menu = None;
             return;
         };
@@ -2905,8 +2955,57 @@ impl App {
             return Task::none();
         };
         let run = item.run.clone();
+        let by_key = self.menu.as_ref().is_some_and(|menu| menu.selected == Some(index));
         self.menu = None;
-        self.update(run)
+        let task = self.update(run);
+        // An item that opens another menu leaves the keyboard in it.
+        if let Some(menu) = self.menu.as_mut().filter(|_| by_key) {
+            menu.step(true);
+        }
+        task
+    }
+
+    /// The file or folder a menu asked for on a pane is about: where a link
+    /// goes, what is selected, or the path that was clicked on.
+    fn item_under(&self, under: &Under) -> Option<Item> {
+        if let Some(uri) = &under.uri {
+            return Item::at(paths::from_url(uri, &self.host)?);
+        }
+        let directory = self.info.get(&under.block_id).map(|info| info.path()).unwrap_or_default();
+        let home = std::env::var("HOME").ok();
+        let base = Base { directory: &directory, home: home.as_deref() };
+        let selected = self.selected_text(&under.block_id).filter(|text| !text.contains('\n'));
+        base.find(selected.as_deref().map(str::trim).into_iter().chain(under.text.iter().map(String::as_str)))
+    }
+
+    fn selected_text(&self, block_id: &str) -> Option<String> {
+        self.blocks.get(block_id)?.shared.terminal.lock().ok()?.selection_text()
+    }
+
+    /// Opens the path typed into the field. The server says so when nothing is
+    /// there.
+    fn open_typed(&mut self, typed: &str, block_id: String) {
+        if typed.is_empty() {
+            return;
+        }
+        let directory = self.info.get(&block_id).map(|info| info.path()).unwrap_or_default();
+        let home = std::env::var("HOME").ok();
+        let base = Base { directory: &directory, home: home.as_deref() };
+        let path = base.resolve(typed).unwrap_or_else(|| typed.into());
+        let item = Item::at(path.clone()).unwrap_or(Item { path, directory: false });
+        self.send(Command::OpenItem { item, beside: Some(block_id), with: None });
+    }
+
+    /// The items that open a file, for the menu of the pane it was found in.
+    fn open_items(&self, block_id: &str, item: &Item, at: Point) -> Vec<menu::Item> {
+        let open = Message::OpenItem { block_id: block_id.to_owned(), item: item.clone(), with: None };
+        let mut items = vec![menu::Item::new("Open in new pane", open)];
+        // With one kind of block to choose, the server chooses it anyway.
+        if self.creators.openers(paths::guess_type(item)).len() > 1 {
+            let target = Target::OpenWith { block_id: block_id.to_owned(), item: item.clone() };
+            items.push(menu::Item::new("Open with\u{2026}", Message::Menu(menu::Msg::Open { target, at })));
+        }
+        items
     }
 
     /// The keys a menu answers to itself, which is all of them.
@@ -2969,10 +3068,12 @@ impl App {
     /// (paths, reordering, closing another session) and
     /// are left out rather than drawn dead.
     ///
-    /// `link` is the OSC 8 target under the pointer when a pane's menu was
-    /// asked for by it. It adds its own group above the pane's, and a caption
-    /// that spells out where the link really goes.
-    fn menu_for(&self, target: Target, at: Point, link: Option<&str>) -> Option<Menu> {
+    /// `under` is what the pointer was on when a pane's menu was asked for by
+    /// it. A link or a path adds its own group above the pane's, and a caption
+    /// that spells out where the link really goes, or the whole path.
+    fn menu_for(&self, target: Target, at: Point, under: Option<&Under>) -> Option<Menu> {
+        let link = under.and_then(|under| under.uri.as_deref());
+        let file = under.and_then(|under| self.item_under(under));
         let keymap = self.keys.keymap();
         let item = |label: &str, action: &str, run: Message| {
             let keys = keymap.chips_for(action, None).into_iter().next().unwrap_or_default();
@@ -3017,13 +3118,19 @@ impl App {
                         // The link under the pointer, above the pane's own.
                         // Open is there but dead for a target that is not
                         // safe to hand to the desktop; Copy always works.
-                        link.map_or_else(Vec::new, |url| {
-                            let open = menu::Item::new("Open link", Message::OpenLink(url.to_owned()));
-                            vec![
-                                if crate::link::check(url).is_ok() { open } else { open.disabled() },
-                                menu::Item::new("Copy link", Message::CopyText(url.to_owned())),
-                            ]
-                        }),
+                        {
+                            let mut first =
+                                file.as_ref().map_or_else(Vec::new, |item| self.open_items(id, item, at));
+                            if let Some(url) = link {
+                                let open = menu::Item::new("Open link", Message::OpenLink(url.to_owned()));
+                                first.push(if crate::link::check(url).is_ok() { open } else { open.disabled() });
+                                first.push(menu::Item::new("Copy link", Message::CopyText(url.to_owned())));
+                            } else if let Some(item) = &file {
+                                let path = item.path.to_string_lossy().into_owned();
+                                first.push(menu::Item::new("Copy path", Message::CopyText(path)));
+                            }
+                            first
+                        },
                         // Copy has something to copy only while something is
                         // selected. Select all is always there.
                         {
@@ -3041,6 +3148,19 @@ impl App {
                     ],
                     _ => vec![layout, find, close],
                 }
+            }
+            Target::OpenWith { block_id, item } => {
+                let openers = self.creators.openers(paths::guess_type(item));
+                let items = openers.into_iter().map(|flavor| {
+                    let open = Message::OpenItem {
+                        block_id: block_id.clone(),
+                        item: item.clone(),
+                        with: Some(flavor.flavor.clone()),
+                    };
+                    menu::Item::new(flavor.title(), open)
+                });
+                let menu = Menu::new(target.clone(), at, vec![items.collect()]);
+                return Some(menu.caption(crate::link::display(&item.path.to_string_lossy(), 300)));
             }
             Target::Session(id) => {
                 self.sessions.iter().find(|session| session.session_id == *id)?;
@@ -3121,7 +3241,10 @@ impl App {
                 Ok(()) => crate::link::display(url, 300),
                 Err(refused) => format!("{} ({refused})", crate::link::display(url, 300)),
             }),
-            None => menu,
+            None => match file {
+                Some(item) => menu.caption(crate::link::display(&item.path.to_string_lossy(), 300)),
+                None => menu,
+            },
         })
     }
 
@@ -3447,6 +3570,10 @@ impl App {
                 Some(over_panes(self.settings_card(probe.as_ref())))
             }
             Panel::Rename { typed } => Some(over_panes(rename_card(typed))),
+            Panel::OpenFile { typed, block_id } => {
+                let directory = self.info.get(block_id).map(|info| info.path()).unwrap_or_default();
+                Some(over_panes(open_file_card(typed, &directory)))
+            }
         }
     }
 
@@ -4178,6 +4305,32 @@ impl App {
             });
         }
     }
+}
+
+/// The field for a file to open. `directory` is what a relative path starts
+/// from, and is empty when nobody knows.
+fn open_file_card<'a>(typed: &str, directory: &str) -> Element<'a, Message> {
+    let tokens = components::tokens();
+    // No `on_submit`, as for the rename field.
+    let field = components::bare_input("Path", typed)
+        .on_input(Message::OpenFileTyped)
+        .id(OPEN_FILE_FIELD);
+    let from = if directory.is_empty() {
+        "A whole path, or one that starts with ~.".to_owned()
+    } else {
+        format!("A whole path, or one from {directory}.")
+    };
+    components::dialog(
+        column![
+            components::question_row("Open File", field.into()),
+            iced::widget::container(
+                components::muted(from).wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+            )
+            .padding(iced::Padding::from([theme::space::S2, theme::space::S4])),
+            components::footer(&[("enter", "open".to_owned()), ("esc", "cancel".to_owned())]),
+        ],
+        tokens.panel_shadow,
+    )
 }
 
 /// The rename field: the name so far, and what leaving it empty does.

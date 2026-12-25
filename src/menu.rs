@@ -13,6 +13,7 @@ use crate::blockinfo::State;
 use crate::components::{self, kbd, kbd_faded};
 use crate::icons::{self, Glyph};
 use crate::notices::Cause;
+use crate::paths::Item as File;
 use crate::theme::{self, BODY, Theme as Tokens, metrics, space};
 use crate::ui::Message;
 use iced::advanced::widget::{Operation, Tree};
@@ -38,6 +39,9 @@ pub enum Target {
     Pane(String),
     /// A pane's header.
     PaneHeader(String),
+    /// The kinds of block that can open a file, asked for from the menu of the
+    /// pane the file was found in.
+    OpenWith { block_id: String, item: File },
     /// A session's row in the sidebar, expanded or on the rail.
     Session(String),
     /// A window's row under its session, or its tab in the title bar.

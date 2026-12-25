@@ -283,8 +283,12 @@ fn a_silent_terminal_is_named_after_its_foreground_program() {
         tokio::spawn(async move { backend::run(endpoint, None, output).await });
         let mut app = Harness::new(events);
 
+        // The foreground is the shell at first, and for a moment a copy of the
+        // shell that is about to become the command.
         app.wait_until("the foreground process", |app| {
-            app.only().is_some_and(|info| info.foreground.is_some())
+            let info = app.only();
+            info.and_then(|info| info.running()).is_some_and(|running| running.label() == "sleep")
+                && info.and_then(|info| info.child.as_ref()).is_some_and(|child| child.label() == "sh")
         })
         .await;
 

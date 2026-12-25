@@ -9,6 +9,7 @@
 //! `with_layer` does clip, text included, and only a widget can reach it.
 
 use crate::terminal::{Cell, Link, MARK_CURRENT, MARK_MATCH, Rgb, Screen, SelectKind};
+use crate::paths;
 use crate::pictures::{CellRect, Picture};
 use crate::theme::{self, TERMINAL};
 use crate::proto::{Buttons, Mouse, MouseAction, MouseButton};
@@ -291,7 +292,15 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
             // press goes on to that menu: this does not take it.
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
                 let uri = self.hovered_link(cursor, bounds).map(|(_, link)| link.uri.clone());
-                shell.publish(Message::LinkUnder { block_id: self.block_id.clone(), uri });
+                let text = match (self.screen, cursor.position()) {
+                    (Some(screen), Some(position)) => {
+                        let (col, row, _, _) = self.locate(position, bounds);
+                        let line = usize::try_from(row).map_or_else(|_| screen.lead_text(), |row| screen.row_text(row));
+                        paths::candidates_at(&line, col)
+                    }
+                    _ => Vec::new(),
+                };
+                shell.publish(Message::LinkUnder { block_id: self.block_id.clone(), uri, text });
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 // Clicking a pane focuses it, which the server then tells

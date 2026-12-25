@@ -22,6 +22,7 @@ pub mod ghostty;
 pub mod grid;
 pub mod panel;
 pub mod panes;
+pub mod paths;
 pub mod pictures;
 pub mod popup;
 pub mod prompt;

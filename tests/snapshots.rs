@@ -5898,7 +5898,7 @@ mod hyperlinks {
     }
 
     fn menu_on(wired: &mut Wired, uri: Option<&str>) {
-        wired.scene.send_message(Message::LinkUnder { block_id: TOP.to_owned(), uri: uri.map(str::to_owned) });
+        wired.scene.send_message(Message::LinkUnder { block_id: TOP.to_owned(), uri: uri.map(str::to_owned), text: Vec::new() });
         wired.scene.send_message(Message::Menu(chicxulub::menu::Msg::Open {
             target: Target::Pane(TOP.to_owned()),
             at: p(300.0, 200.0),
@@ -5935,10 +5935,102 @@ mod hyperlinks {
         assert!(!labels(&wired).iter().any(|label| label.ends_with("link")));
     }
 
+    /// A path that was clicked on opens in a pane, and what else can open it is
+    /// offered when there is more than one kind of block that can.
+    #[test]
+    fn a_path_under_the_pointer_can_be_opened() {
+        let folder = std::env::temp_dir().join(format!("chicxulub-menu-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("a.csv");
+        std::fs::write(&file, "1,2").unwrap();
+        let line = format!("see {}:3", file.display());
+        let mut wired = window_with(line.as_bytes());
+        let creators = |flavors: serde_json::Value| {
+            let list = serde_json::json!({ "creators": [{ "name": "com.example", "flavors": flavors }] });
+            backend::Event::Creators(std::sync::Arc::new(serde_json::from_value(list).unwrap()))
+        };
+        let viewer = serde_json::json!({
+            "flavor": "com.example.any", "title": "Viewer", "ui": ["terminal"], "open": [{ "types": ["*/*"] }],
+        });
+        let table = serde_json::json!({
+            "flavor": "com.example.csv", "title": "Table", "ui": ["terminal"], "open": [{ "types": ["text/csv"] }],
+        });
+        let right_click = |wired: &mut Wired| {
+            wired.scene.send_message(Message::Menu(chicxulub::menu::Msg::Close));
+            let mut pointer = Pointer::new(&wired.scene);
+            pointer.move_to(centre(6, 0));
+            pointer.press_right();
+            let said = pointer.take();
+            drop(pointer);
+            for message in said {
+                wired.scene.send_message(message);
+            }
+        };
+
+        wired.scene.send(creators(serde_json::json!([viewer])));
+        right_click(&mut wired);
+        assert_eq!(labels(&wired)[..3], ["Open in new pane", "Copy path", "Paste"]);
+        let caption = wired.scene.app().menu().unwrap().caption.clone();
+        assert_eq!(caption.as_deref(), file.to_str(), "the path without its line");
+
+        wired.scene.send(creators(serde_json::json!([viewer, table])));
+        right_click(&mut wired);
+        assert_eq!(labels(&wired)[..3], ["Open in new pane", "Open with\u{2026}", "Copy path"]);
+        let _ = wired.render("path-menu");
+        let _ = wired.drain();
+        wired.scene.send_message(Message::Menu(chicxulub::menu::Msg::Run(1)));
+        let _ = wired.render("open-with-menu");
+        assert_eq!(labels(&wired), ["Table", "Viewer"]);
+        wired.scene.send_message(Message::Menu(chicxulub::menu::Msg::Run(0)));
+        let item = chicxulub::paths::Item { path: file.clone(), directory: false };
+        let opened = backend::Command::OpenItem {
+            item,
+            beside: Some(TOP.to_owned()),
+            with: Some("com.example.csv".to_owned()),
+        };
+        assert!(wired.drain().contains(&opened));
+
+        std::fs::remove_dir_all(&folder).unwrap();
+        right_click(&mut wired);
+        assert_eq!(labels(&wired)[0], "Paste", "a file that has gone is only text");
+    }
+
+    #[test]
+    fn a_typed_path_is_opened_beside_the_focused_pane() {
+        use chicxulub::actions::Action;
+        use iced::keyboard::Modifiers;
+        use iced::keyboard::key::{Code, Named};
+        let mut wired = window();
+        wired.scene.send(backend::Event::Info {
+            block_id: TOP.to_owned(),
+            info: std::sync::Arc::new(chicxulub::blockinfo::BlockInfo { pwd: "/usr".to_owned(), ..Default::default() }),
+        });
+        let _ = wired.drain();
+        let mut opened = |name: &str, typed: &str| {
+            wired.scene.send_message(Message::Perform(Action::OpenFile));
+            let _ = wired.render(name);
+            wired.scene.send_message(Message::OpenFileTyped(typed.to_owned()));
+            wired.press_named(Code::Enter, Named::Enter, Modifiers::empty());
+            let sent = wired.drain();
+            assert!(!wired.scene.act(&format!("{name}-done"), |ui| ui.find("Open File").is_ok()).2, "the field closes");
+            sent
+        };
+        let open = |path: &str, directory: bool| {
+            vec![backend::Command::OpenItem {
+                item: chicxulub::paths::Item { path: path.into(), directory },
+                beside: Some(TOP.to_owned()),
+                with: None,
+            }]
+        };
+        assert_eq!(opened("open-file", " bin "), open("/usr/bin", true), "from the pane's directory");
+        assert_eq!(opened("open-file-missing", "/no/such/file"), open("/no/such/file", false), "the server says it isn't there");
+        assert_eq!(opened("open-file-empty", ""), []);
+    }
+
     #[test]
     fn a_link_for_another_pane_is_not_offered_here() {
         let mut wired = window();
-        wired.scene.send_message(Message::LinkUnder { block_id: "block:bottom".into(), uri: Some(A.into()) });
+        wired.scene.send_message(Message::LinkUnder { block_id: "block:bottom".into(), uri: Some(A.into()), text: Vec::new() });
         wired.scene.send_message(Message::Menu(chicxulub::menu::Msg::Open {
             target: Target::Pane(TOP.to_owned()),
             at: p(300.0, 200.0),
@@ -5949,7 +6041,7 @@ mod hyperlinks {
     #[test]
     fn the_header_menu_never_has_the_link_group() {
         let mut wired = window();
-        wired.scene.send_message(Message::LinkUnder { block_id: TOP.into(), uri: Some(A.into()) });
+        wired.scene.send_message(Message::LinkUnder { block_id: TOP.into(), uri: Some(A.into()), text: Vec::new() });
         wired.scene.send_message(Message::Menu(chicxulub::menu::Msg::Open {
             target: Target::PaneHeader(TOP.to_owned()),
             at: p(300.0, 200.0),
