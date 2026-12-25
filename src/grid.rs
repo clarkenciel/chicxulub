@@ -9,10 +9,12 @@
 //! `with_layer` does clip, text included, and only a widget can reach it.
 
 use crate::terminal::{Cell, Link, MARK_CURRENT, MARK_MATCH, Rgb, Screen, SelectKind};
+use crate::menu;
 use crate::paths;
 use crate::pictures::{CellRect, Picture};
-use crate::theme::{self, TERMINAL};
+use crate::theme::{self, TERMINAL, metrics};
 use crate::proto::{Buttons, Mouse, MouseAction, MouseButton};
+use crate::touch::{self, Contact, Flick, Phase, Step};
 use crate::ui::Message;
 use iced::advanced::graphics::geometry::Renderer as _;
 use iced::advanced::image::{self, Renderer as _};
@@ -116,6 +118,10 @@ struct State {
     /// cell is not sent again.
     reported_cell: Option<(u32, u32)>,
     lift: Option<Lift>,
+    /// The finger on this grid, if one is.
+    contact: Option<Contact>,
+    /// How fast that finger is sliding, and then the scroll it left going.
+    flick: Option<Flick>,
 }
 
 /// Draws one block's grid, and turns a click or the wheel over it into
@@ -186,13 +192,13 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
 
     fn draw(
         &self,
-        _tree: &Tree,
+        tree: &Tree,
         renderer: &mut Renderer,
         _theme: &Theme,
         _style: &renderer::Style,
         layout: Layout<'_>,
         cursor: Cursor,
-        _viewport: &Rectangle,
+        viewport: &Rectangle,
     ) {
         let bounds = layout.bounds();
         let Some(screen) = self.screen.or(self.owned.as_ref()) else { return };
@@ -224,6 +230,11 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
                 }
             });
         }
+        if let Some(contact) = &tree.state.downcast_ref::<State>().contact
+            && contact.is_held()
+        {
+            touch::draw_ring(renderer, *viewport, contact.at);
+        }
     }
 
     fn update(
@@ -253,25 +264,23 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
         }
 
         let bounds = layout.bounds();
+        if self.touched(state, event, cursor, bounds, shell) {
+            shell.capture_event();
+            return;
+        }
         // A press that may be the start of a drag is followed wherever the
         // pointer goes. Once it is known not to be one, it is made after all,
         // where it was, and the event goes on below as for any press.
-        if let Some(lift) = &mut state.lift {
+        if let Some(lift) = &mut state.lift
+            && state.contact.is_none()
+        {
             let nothing = lift.asked.is_some() && lift.asked == self.nothing_lifted;
             match event {
                 Event::Mouse(mouse::Event::CursorMoved { position }) if !nothing => {
                     if lift.asked.is_some() {
                         shell.publish(Message::LiftMoved(*position));
                     } else if position.distance(lift.from) >= DRAG_STARTS {
-                        let number = LIFTS.fetch_add(1, Ordering::Relaxed);
-                        lift.asked = Some(number);
-                        let cell = self.report_cell(lift.from, bounds);
-                        shell.publish(Message::Lift {
-                            block_id: self.block_id.clone(),
-                            number,
-                            cell,
-                            at: *position,
-                        });
+                        *lift = self.ask_for_lift(lift.from, *position, bounds, shell);
                     }
                     shell.capture_event();
                     return;
@@ -354,24 +363,12 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
             // the pane's menu being asked for, so the menu can offer it. The
             // press goes on to that menu: this does not take it.
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
-                let uri = self.hovered_link(cursor, bounds).map(|(_, link)| link.uri.clone());
-                let text = match (self.screen, cursor.position()) {
-                    (Some(screen), Some(position)) => {
-                        let (col, row, _, _) = self.locate(position, bounds);
-                        let line = usize::try_from(row).map_or_else(|_| screen.lead_text(), |row| screen.row_text(row));
-                        paths::candidates_at(&line, col)
-                    }
-                    _ => Vec::new(),
-                };
-                shell.publish(Message::LinkUnder { block_id: self.block_id.clone(), uri, text });
+                if let Some(position) = cursor.position() {
+                    self.say_what_is_under(position, bounds, shell);
+                }
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
-                // Clicking a pane focuses it, which the server then tells
-                // every client.
-                if !self.focused {
-                    shell.publish(Message::FocusBlock(self.block_id.clone()));
-                    shell.capture_event();
-                }
+                self.focus(shell);
                 // A program that asked for the mouse has it, the click that
                 // focused the pane included, as tmux and WezTerm do; Shift
                 // takes it back for a selection of ours.
@@ -406,8 +403,9 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle))
                 if self.program_has_mouse(state) =>
             {
-                let Some(position) = cursor.position() else { return };
-                self.report_press(state, position, bounds, MouseButton::Middle, shell);
+                if let Some(position) = cursor.position() {
+                    self.report_press(state, position, bounds, MouseButton::Middle, shell);
+                }
             }
             // A move with nothing held, for a program that wants every move
             // (mode 1003). One that wants only presses and drags is not sent
@@ -507,6 +505,214 @@ impl GridBody<'_> {
             block_id: self.block_id.clone(),
             mouse: Mouse { action, button, buttons, x, y },
         });
+    }
+
+    /// Clicking or tapping a pane focuses it, which the server then tells
+    /// every client.
+    fn focus(&self, shell: &mut Shell<'_, Message>) {
+        if !self.focused {
+            shell.publish(Message::FocusBlock(self.block_id.clone()));
+            shell.capture_event();
+        }
+    }
+
+    /// The left button, or a finger's tap, came up at `position`.
+    fn release(&self, state: &mut State, position: Point, bounds: Rectangle, shell: &mut Shell<'_, Message>) {
+        if state.reporting.held(MouseButton::Left) {
+            state.reporting.set(MouseButton::Left, false);
+            let cell = self.report_cell(position, bounds);
+            state.reported_cell = Some(cell);
+            self.report(shell, MouseAction::Release, Some(MouseButton::Left), state.reporting, cell);
+        }
+        if state.dragging {
+            state.dragging = false;
+            self.select(SelectOp::End, shell);
+        }
+    }
+
+    fn select(&self, op: SelectOp, shell: &mut Shell<'_, Message>) {
+        shell.publish(Message::Select { block_id: self.block_id.clone(), op });
+    }
+
+    /// A finger, and the scroll one left going. Whether the event was theirs.
+    ///
+    /// A slide scrolls, by the wheel's own path, so a program that takes the
+    /// wheel is sent notches of it. A hold and then a slide selects, a hold let
+    /// go opens the pane's menu, and a tap is a click.
+    fn touched(
+        &self,
+        state: &mut State,
+        event: &Event,
+        cursor: Cursor,
+        bounds: Rectangle,
+        shell: &mut Shell<'_, Message>,
+    ) -> bool {
+        if let Event::Window(iced::window::Event::RedrawRequested(now)) = event
+            && state.contact.is_none()
+            && let Some(flick) = &mut state.flick
+        {
+            match flick.step(*now) {
+                Some(by) => {
+                    if by != 0.0 {
+                        self.scroll(state.modifiers, by, bounds.center(), bounds, shell);
+                    }
+                    shell.request_redraw();
+                }
+                None => state.flick = None,
+            }
+        }
+
+        let Some(mut contact) = state.contact else {
+            // The inset round the grid counts as the grid: a finger is no
+            // judge of 8px. The header is right above, so not there.
+            let inset = metrics::PANE_INSET;
+            let reach = Rectangle {
+                x: bounds.x - inset,
+                y: bounds.y,
+                width: bounds.width + 2.0 * inset,
+                height: bounds.height + inset,
+            };
+            let Some((finger, position)) = touch::pressed_in(event, cursor, reach) else { return false };
+            let contact = Contact::new(finger, position, Instant::now());
+            shell.request_redraw_at(contact.holds_at());
+            state.contact = Some(contact);
+            // Coming down on a scroll that is still going stops it.
+            state.flick = None;
+            return true;
+        };
+
+        let now = Instant::now();
+        let step = contact.follow(event, now);
+        state.contact = Some(contact);
+        match step {
+            // A redraw is everyone's.
+            Step::None => return false,
+            Step::Held => {
+                shell.request_redraw();
+                return false;
+            }
+            Step::Slid { held: false, first, by } => {
+                let flick = state.flick.get_or_insert_with(|| Flick::new(now));
+                if !first {
+                    flick.moved(by.y, now);
+                    self.scroll(state.modifiers, by.y, contact.from, bounds, shell);
+                }
+            }
+            Step::Slid { held: true, first, .. } => {
+                // Where things can be dragged out, that is what a hold picks
+                // up. Text is selected if the block has nothing there.
+                if first && self.drags && !state.modifiers.shift() {
+                    state.lift = Some(self.ask_for_lift(contact.from, contact.at, bounds, shell));
+                    return true;
+                }
+                let nothing = state.lift.is_some_and(|lift| lift.asked == self.nothing_lifted);
+                if state.lift.is_some() && !nothing {
+                    shell.publish(Message::LiftMoved(contact.at));
+                    return true;
+                }
+                if state.lift.take().is_some() || first {
+                    let (col, row, right, _) = self.locate(contact.from, bounds);
+                    self.select(SelectOp::Start { kind: SelectKind::Simple, col, row, right }, shell);
+                }
+                let (col, row, right, overshoot) = self.locate(contact.at, bounds);
+                self.select(SelectOp::Drag { col, row, right, overshoot }, shell);
+            }
+            Step::Lifted(phase) => {
+                state.contact = None;
+                if let Some(lift) = state.lift.take() {
+                    if lift.asked == self.nothing_lifted {
+                        self.open_menu(contact.at, bounds, shell);
+                    } else {
+                        shell.publish(Message::LiftDropped);
+                    }
+                    shell.request_redraw();
+                    return true;
+                }
+                match phase {
+                    Phase::Down => {
+                        self.focus(shell);
+                        if self.screen.is_some() {
+                            self.press_left(state, contact.at, bounds, shell);
+                            self.release(state, contact.at, bounds, shell);
+                        }
+                    }
+                    Phase::Held => self.open_menu(contact.at, bounds, shell),
+                    Phase::Sliding { held: true } => {
+                        self.select(SelectOp::End, shell);
+                        self.open_menu(contact.at, bounds, shell);
+                    }
+                    Phase::Sliding { held: false } => {
+                        // Only this client's own scrollback goes on by
+                        // itself: a program would be sent wheel turns nobody
+                        // is making.
+                        let ours = self.screen.is_some_and(|screen| {
+                            !screen.alt_screen && (!screen.mouse_reporting || state.modifiers.shift())
+                        });
+                        state.flick = state.flick.take().and_then(|flick| flick.let_go(now)).filter(|_| ours);
+                    }
+                }
+                shell.request_redraw();
+            }
+            Step::Lost => {
+                state.contact = None;
+                state.flick = None;
+                if state.lift.take().is_some() {
+                    shell.publish(Message::LiftLost);
+                } else if contact.phase == (Phase::Sliding { held: true }) {
+                    self.select(SelectOp::End, shell);
+                }
+                shell.request_redraw();
+            }
+        }
+        true
+    }
+
+    /// Scrolls as the wheel does, `down` pixels with the content following.
+    fn scroll(
+        &self,
+        modifiers: keyboard::Modifiers,
+        down: f32,
+        at: Point,
+        bounds: Rectangle,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        shell.publish(Message::Wheel {
+            block_id: self.block_id.clone(),
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: down },
+            cell: self.report_cell(at, bounds),
+            shift: modifiers.shift(),
+        });
+    }
+
+    /// Says which link is at `at`, and which words there may be a path, for
+    /// the menu about to open.
+    fn say_what_is_under(&self, at: Point, bounds: Rectangle, shell: &mut Shell<'_, Message>) {
+        let uri = self.hovered_link(Cursor::Available(at), bounds).map(|(_, link)| link.uri.clone());
+        let text = self.screen.map_or_else(Vec::new, |screen| {
+            let (col, row, _, _) = self.locate(at, bounds);
+            let line = usize::try_from(row).map_or_else(|_| screen.lead_text(), |row| screen.row_text(row));
+            paths::candidates_at(&line, col)
+        });
+        shell.publish(Message::LinkUnder { block_id: self.block_id.clone(), uri, text });
+    }
+
+    /// Asks the block what can be dragged from `from`, for a drag now at `at`.
+    fn ask_for_lift(&self, from: Point, at: Point, bounds: Rectangle, shell: &mut Shell<'_, Message>) -> Lift {
+        let number = LIFTS.fetch_add(1, Ordering::Relaxed);
+        shell.publish(Message::Lift {
+            block_id: self.block_id.clone(),
+            number,
+            cell: self.report_cell(from, bounds),
+            at,
+        });
+        Lift { from, asked: Some(number) }
+    }
+
+    /// Asks for the pane's menu at `at`, saying first which link is under it,
+    /// as a right-click does.
+    fn open_menu(&self, at: Point, bounds: Rectangle, shell: &mut Shell<'_, Message>) {
+        self.say_what_is_under(at, bounds, shell);
+        shell.publish(Message::Menu(menu::Msg::Open { target: menu::Target::Pane(self.block_id.clone()), at }));
     }
 
     fn report_press(

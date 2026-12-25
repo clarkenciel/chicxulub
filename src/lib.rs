@@ -37,5 +37,6 @@ pub mod tabs;
 pub mod stream;
 pub mod terminal;
 pub mod theme;
+pub mod touch;
 pub mod transport;
 pub mod ui;

@@ -1547,7 +1547,7 @@ fn the_controls_take_the_same_width_shown_or_hidden() {
 
     assert_eq!(hidden.ink(controls, tokens().bg), 0.0, "nothing is drawn while hidden");
     assert!(shown.ink(controls, tokens().bg) > 0.0, "the controls draw while hovered");
-    // Four 24px buttons: ink in each slot, none outside the reserved width.
+    // Five 24px buttons: ink in each slot, none outside the reserved width.
     let reach = shown.ink_bounds(controls, tokens().bg).expect("ink");
     assert!(reach.x >= controls.x && reach.x + reach.width <= controls.x + controls.width);
     assert_eq!(
@@ -3994,7 +3994,7 @@ mod context_menu {
                     .disabled(),
             ]],
         );
-        let render = snapshot::render_element(menu::view(&menu), "context-menu-disabled");
+        let render = snapshot::render_element(menu::view(&menu, false), "context-menu-disabled");
         let rows = rows_at(&menu, p(100.0, 100.0));
         assert!(render.contains(rows[0].0, T.fg), "an enabled label is fg");
         assert!(!render.contains(rows[1].0, T.fg), "a disabled one is not");
@@ -4354,7 +4354,7 @@ mod context_menu_width {
     }
 
     fn width_of(menu: &Menu, name: &str) -> (snapshot::Render, f32) {
-        let render = snapshot::render_element(menu::view(menu), name);
+        let render = snapshot::render_element(menu::view(menu, false), name);
         let mut x = menu.at.x + 100.0;
         while !snapshot::near(render.at(Point::new(x, menu.at.y + 12.0)), T.accent, 2) && x < 1020.0 {
             x += 0.5;
@@ -6590,6 +6590,57 @@ mod carrying {
         assert_eq!(sent, [MouseAction::Press, MouseAction::Motion, MouseAction::Release]);
     }
 
+    /// Holds a finger on the browser's first row and slides it.
+    fn pick_up(wired: &mut Wired) -> Hand {
+        let mut hand = Hand::default();
+        with(wired, &mut hand, |pointer| pointer.hold(1, at(TOP, 3, 0)));
+        with(wired, &mut hand, |pointer| pointer.slide(1, at(TOP, 6, 0)));
+        assert!(wired.drain().contains(&Command::Lift { block_id: TOP.to_owned(), at: (3, 0) }));
+        hand
+    }
+
+    #[test]
+    fn a_held_finger_carries_a_file_to_another_pane() {
+        let mut wired = window("here");
+        let mut hand = pick_up(&mut wired);
+        lifted(&mut wired, vec![thing("file")]);
+        with(&mut wired, &mut hand, |pointer| pointer.slide(1, at(BOTTOM, 4, 2)));
+        wired.render("carried-by-touch");
+        with(&mut wired, &mut hand, |pointer| pointer.lift(1, at(BOTTOM, 4, 2)));
+        assert!(wired.scene.app().menu().is_none(), "a drop is not a hold let go");
+        let sent = wired.drain();
+        assert!(mouse(&sent).is_empty(), "{sent:?}");
+        let sent = drops(sent);
+        assert!(matches!(&sent[..], [Command::Drop { block_id, at: (4, 2), .. }] if block_id == BOTTOM), "{sent:?}");
+    }
+
+    #[test]
+    fn a_second_finger_calls_a_carried_file_off() {
+        let mut wired = window("here");
+        let mut hand = pick_up(&mut wired);
+        lifted(&mut wired, vec![thing("file")]);
+        with(&mut wired, &mut hand, |pointer| pointer.slide(1, at(BOTTOM, 4, 2)));
+        with(&mut wired, &mut hand, |pointer| pointer.touch(2, at(BOTTOM, 9, 3)));
+        with(&mut wired, &mut hand, |pointer| pointer.lift(1, at(BOTTOM, 4, 2)));
+        assert_eq!(drops(wired.drain()), []);
+    }
+
+    #[test]
+    fn a_held_slide_over_nothing_to_carry_selects_as_anywhere_else() {
+        let mut wired = window("here");
+        let mut hand = pick_up(&mut wired);
+        lifted(&mut wired, Vec::new());
+        let mut pointer = Pointer::resume(&wired.scene, std::mem::take(&mut hand));
+        pointer.slide(1, at(TOP, 8, 0));
+        pointer.lift(1, at(TOP, 8, 0));
+        let messages = pointer.take();
+        drop(pointer);
+        let has = |what: fn(&Message) -> bool| messages.iter().any(what);
+        assert!(has(|message| matches!(message, Message::Select { .. })), "{messages:?}");
+        assert!(has(|message| matches!(message, Message::Menu(_))), "{messages:?}");
+        assert!(!has(|message| matches!(message, Message::LiftDropped)), "{messages:?}");
+    }
+
     #[test]
     fn files_from_the_desktop_land_where_they_are_let_go_of() {
         let mut wired = window("here");
@@ -6607,5 +6658,498 @@ mod carrying {
         wired.scene.send_message(dropped(at(BOTTOM, 1, 1), Vec::new()));
         let (_, _, told) = wired.scene.act("nothing-dropped", |ui| ui.find("Nothing was dropped").is_ok());
         assert!(told);
+    }
+}
+
+/// Fingers: what a tap, a slide, a hold and a hold and slide each do.
+mod touch {
+    use super::*;
+    use chicxulub::backend::Command;
+    use chicxulub::grid::SelectOp;
+    use chicxulub::menu::{self, Target};
+    use chicxulub::proto::MouseAction;
+    use chicxulub::session::{Direction, Side};
+    use iced::mouse::ScrollDelta;
+    use snapshot::{Pointer, Wired};
+
+    const T: theme::Theme = theme::Theme::dark();
+    const BLOCKS: [&str; 3] = ["block:left", "block:top", "block:bottom"];
+
+    /// Left, and right split top over bottom, in the first of three tabs.
+    fn view() -> SessionView {
+        let other = |id: &str| {
+            format!(
+                r#"{{"window_id":"window:{id}","label":"{id}","focused_block_id":"block:{id}","layers":[
+                    {{"layer_id":"layer:{id}","kind":"tiled","bounds":[0,0,1,1],
+                      "layout":{{"rect":[0,0,1,1],"block_id":"block:{id}"}},"blocks":[{{"block_id":"block:{id}"}}]}}]}}"#
+            )
+        };
+        serde_json::from_str(&format!(
+            r#"{{"revision":3,"session_id":"session:touch","label":"touch","active_window_id":"window:one",
+             "windows":[{{"window_id":"window:one","label":"one","focused_block_id":"block:left",
+               "layers":[
+                {{"layer_id":"layer:tiled","kind":"tiled","bounds":[0,0,1,1],
+                 "layout":{{"rect":[0,0,1,1],"split":{{"split_id":"split:1","direction":"horizontal","ratio":0.5,
+                   "before":{{"rect":[0,0,0.5,1],"block_id":"block:left"}},
+                   "after":{{"rect":[0.5,0,0.5,1],"split":{{"split_id":"split:2","direction":"vertical","ratio":0.5,
+                     "before":{{"rect":[0.5,0,0.5,0.5],"block_id":"block:top"}},
+                     "after":{{"rect":[0.5,0.5,0.5,0.5],"block_id":"block:bottom"}}}}}}}}}},
+                 "blocks":[{{"block_id":"block:left","creator_name":"com.superlogical.terminal"}},{{"block_id":"block:top","creator_name":"com.superlogical.terminal"}},{{"block_id":"block:bottom","creator_name":"com.superlogical.terminal"}}]}}]}},
+               {},{}]}}"#,
+            other("two"),
+            other("three"),
+        ))
+        .expect("a view to touch")
+    }
+
+    /// `left` runs `feed`; the others hold plain text.
+    fn wired(feed: &str) -> Wired {
+        wired_in(Scene::new(), feed)
+    }
+
+    fn wired_in(scene: Scene, feed: &str) -> Wired {
+        let view = view();
+        let mut scene = scene
+            .sessions(&[("session:touch", "touch")], "session:touch")
+            .resized(WINDOW)
+            .view(view.clone());
+        for id in BLOCKS {
+            let text = if id == "block:left" { feed.to_owned() } else { "plain\r\n".repeat(12) };
+            scene = scene.block(id, Grid::filling(bounds_of(&view, id)).background(DARK).feed(text));
+        }
+        let mut wired = Wired::new(scene);
+        wired.scene.send(backend::Event::Status(backend::Status::Online));
+        let _ = wired.drain();
+        wired
+    }
+
+    fn pane(id: &str) -> Rectangle {
+        snapshot::pane_bounds(&pane_of(&view(), id), WINDOW)
+    }
+
+    fn header(id: &str) -> Point {
+        let at = pane(id);
+        Point::new(at.x + 40.0, at.y + 2.0 + theme::metrics::PANE_HEADER_HEIGHT / 2.0)
+    }
+
+    fn body(id: &str) -> Point {
+        bounds_of(&view(), id).center()
+    }
+
+    fn by(at: Point, x: f32, y: f32) -> Point {
+        Point::new(at.x + x, at.y + y)
+    }
+
+    /// The middle of the tab with this name.
+    fn tab(wired: &Wired, test: &str, name: &str) -> Point {
+        let (_, _, label) = wired.scene.act(&format!("{test}-find-{name}"), |ui| {
+            ui.find(name).unwrap_or_else(|_| panic!("no tab {name}")).visible_bounds().expect("on screen")
+        });
+        label.center()
+    }
+
+    /// What the fingers did: what the widgets said, and what was sent on.
+    fn drive(wired: &mut Wired, act: impl FnOnce(&mut Pointer<'_>)) -> (Vec<Message>, Vec<Command>) {
+        let messages = {
+            let mut pointer = Pointer::new(&wired.scene);
+            act(&mut pointer);
+            pointer.take()
+        };
+        for message in messages.clone() {
+            wired.scene.send_message(message);
+        }
+        (messages, wired.drain())
+    }
+
+    fn opened(messages: &[Message]) -> Vec<Target> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Menu(menu::Msg::Open { target, .. }) => Some(target.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn scrolled(messages: &[Message]) -> Vec<f32> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Wheel { block_id, delta: ScrollDelta::Pixels { y, .. }, .. } if block_id == "block:left" => {
+                    Some(*y)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn selects(messages: &[Message]) -> Vec<SelectOp> {
+        messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::Select { op, .. } => Some(*op),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_slide_on_a_terminal_scrolls_it_and_selects_nothing() {
+        let mut wired = wired(&"line\r\n".repeat(200));
+        let at = body("block:left");
+        let (messages, sent) = drive(&mut wired, |finger| {
+            finger.touch(1, at);
+            finger.slide(1, by(at, 0.0, 10.0));
+            finger.slide(1, by(at, 0.0, 40.0));
+            finger.slide(1, by(at, 3.0, 25.0));
+            finger.lift(1, by(at, 3.0, 25.0));
+        });
+        assert_eq!(scrolled(&messages), [30.0, -15.0], "with the finger, once it is a slide");
+        assert!(selects(&messages).is_empty() && opened(&messages).is_empty(), "{messages:?}");
+        assert!(sent.is_empty(), "the scrollback is this client's own: {sent:?}");
+    }
+
+    #[test]
+    fn a_flick_goes_on_scrolling_and_a_touch_stops_it() {
+        let wired = wired(&"line\r\n".repeat(200));
+        let at = body("block:left");
+        let wait = || std::thread::sleep(std::time::Duration::from_millis(16));
+        let flick = |finger: &mut Pointer<'_>| {
+            finger.touch(1, at);
+            for step in 1..6 {
+                wait();
+                finger.slide(1, by(at, 0.0, 20.0 * step as f32));
+            }
+            finger.lift(1, by(at, 0.0, 100.0));
+            finger.take();
+            wait();
+            finger.frame();
+        };
+        let mut finger = Pointer::new(&wired.scene);
+        flick(&mut finger);
+        let on = scrolled(&finger.take());
+        assert!(on.len() == 1 && on[0] > 0.0, "{on:?}");
+        finger.touch(1, at);
+        finger.take();
+        wait();
+        finger.frame();
+        assert!(scrolled(&finger.take()).is_empty(), "stopped");
+    }
+
+    #[test]
+    fn a_program_with_the_wheel_gets_notches_and_nothing_after_the_finger_lifts() {
+        let mut wired = wired("\x1b[?1049h\x1b[?1000h\x1b[?1006hfull screen");
+        let at = body("block:left");
+        let (messages, sent) = drive(&mut wired, |finger| {
+            finger.touch(1, at);
+            for step in 1..=6 {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                finger.slide(1, by(at, 0.0, -20.0 * step as f32));
+            }
+            finger.lift(1, by(at, 0.0, -120.0));
+            std::thread::sleep(std::time::Duration::from_millis(16));
+            finger.frame();
+        });
+        assert_eq!(scrolled(&messages).len(), 5, "none from a flick");
+        let wheels = sent.iter().filter(|command| matches!(command, Command::Wheel { .. })).count();
+        assert_eq!((wheels, sent.len()), (2, 2), "100px is two notches of 48, and no press: {sent:?}");
+    }
+
+    #[test]
+    fn a_tap_is_a_click_for_focus_and_for_a_program_with_the_mouse() {
+        let mut calm = wired("text");
+        let (_, sent) = drive(&mut calm, |finger| finger.tap(body("block:top")));
+        assert_eq!(sent, [Command::FocusBlock("block:top".into())]);
+
+        let mut program = wired("\x1b[?1000h\x1b[?1006hbuttons");
+        let (_, sent) = drive(&mut program, |finger| finger.tap(body("block:left")));
+        let actions: Vec<MouseAction> = sent
+            .iter()
+            .filter_map(|command| match command {
+                Command::Mouse { mouse, .. } => Some(mouse.action),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(actions, [MouseAction::Press, MouseAction::Release], "{sent:?}");
+    }
+
+    #[test]
+    fn a_held_terminal_shows_a_ring_and_opens_its_menu_only_when_let_go() {
+        let mut wired = wired("text");
+        let at = body("block:left");
+        let (messages, _) = drive(&mut wired, |finger| {
+            finger.hold(1, at);
+            assert!(opened(&finger.messages).is_empty(), "not while it is down");
+            finger.lift(1, at);
+        });
+        assert_eq!(opened(&messages), [Target::Pane("block:left".into())]);
+        assert!(selects(&messages).is_empty());
+
+        wired.scene.send_message(Message::Menu(menu::Msg::Close));
+        let ring = |hold: bool| {
+            let (render, ..) = wired.scene.act(if hold { "touch-ring-held" } else { "touch-ring-down" }, |ui| {
+                ui.point_at(at);
+                let _ = ui.simulate([snapshot::finger_down(1, at)]);
+                if hold {
+                    std::thread::sleep(chicxulub::touch::HOLD);
+                }
+                let _ = ui.simulate([snapshot::frame()]);
+            });
+            render.at(by(at, 0.0, -42.5))
+        };
+        assert_eq!(ring(true), T.fg);
+        assert_ne!(ring(false), T.fg);
+    }
+
+    #[test]
+    fn a_hold_and_slide_on_a_terminal_selects_then_offers_the_menu() {
+        let mut wired = wired(&"some words here\r\n".repeat(10));
+        let grid = bounds_of(&view(), "block:left");
+        let at = by(grid.position(), 4.0, 8.0);
+        let (messages, _) = drive(&mut wired, |finger| {
+            finger.hold(1, at);
+            finger.slide(1, by(at, 60.0, 16.0));
+            assert!(opened(&finger.messages).is_empty(), "no menu while it slides");
+            finger.lift(1, by(at, 60.0, 16.0));
+        });
+        let ops = selects(&messages);
+        assert!(matches!(ops[0], SelectOp::Start { col: 0, row: 0, .. }), "{ops:?}");
+        assert!(matches!(ops[1], SelectOp::Drag { row: 1, .. }), "{ops:?}");
+        assert_eq!(ops.last(), Some(&SelectOp::End));
+        assert_eq!(opened(&messages), [Target::Pane("block:left".into())]);
+        assert!(scrolled(&messages).is_empty());
+        let first = wired.scene.app().menu().expect("open").rows[0].clone();
+        assert!(matches!(first, menu::Row::Item(item) if item.label == "Copy"));
+    }
+
+    #[test]
+    fn a_header_moves_its_pane_only_after_a_hold() {
+        let mut wired = wired("text");
+        let to = by(body("block:bottom"), 0.0, 60.0);
+        let (messages, sent) = drive(&mut wired, |finger| {
+            finger.touch(1, header("block:left"));
+            finger.slide(1, to);
+            finger.lift(1, to);
+        });
+        assert!(opened(&messages).is_empty());
+        assert!(!sent.iter().any(|command| matches!(command, Command::MovePane { .. })), "a swipe: {sent:?}");
+
+        let (messages, sent) = drive(&mut wired, |finger| {
+            finger.hold(1, header("block:left"));
+            finger.slide(1, to);
+            finger.slide(1, by(to, 0.0, 4.0));
+            finger.lift(1, by(to, 0.0, 4.0));
+        });
+        assert!(opened(&messages).is_empty(), "a pane that moved has no menu to open");
+        assert!(
+            sent.contains(&Command::MovePane {
+                block_id: "block:left".into(),
+                anchor: "block:bottom".into(),
+                direction: Direction::Vertical,
+                side: Side::After,
+            }),
+            "{sent:?}"
+        );
+    }
+
+    #[test]
+    fn a_second_finger_calls_a_move_off() {
+        let mut wired = wired("text");
+        let to = by(body("block:bottom"), 0.0, 60.0);
+        let (messages, sent) = drive(&mut wired, |finger| {
+            finger.hold(1, header("block:left"));
+            finger.slide(1, to);
+            finger.touch(2, body("block:top"));
+            finger.lift(1, to);
+            finger.lift(2, body("block:top"));
+        });
+        assert!(!sent.iter().any(|command| matches!(command, Command::MovePane { .. })), "{sent:?}");
+        let dragging: Vec<bool> = messages
+            .iter()
+            .filter_map(|message| match message {
+                Message::DraggingPane(on) => Some(*on),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(dragging, [true, false]);
+    }
+
+    #[test]
+    fn a_held_header_lifts_and_opens_its_menu_when_let_go() {
+        let mut wired = wired("text");
+        let at = header("block:top");
+        let (messages, _) = drive(&mut wired, |finger| {
+            finger.hold(1, at);
+            assert!(opened(&finger.messages).is_empty());
+            finger.lift(1, at);
+        });
+        assert_eq!(opened(&messages), [Target::PaneHeader("block:top".into())]);
+
+        wired.scene.send_message(Message::Menu(menu::Msg::Close));
+        let (render, ..) = wired.scene.act("touch-header-held", |ui| {
+            ui.point_at(at);
+            let _ = ui.simulate([snapshot::finger_down(1, at)]);
+            std::thread::sleep(chicxulub::touch::HOLD);
+            let _ = ui.simulate([snapshot::frame()]);
+        });
+        let top = pane("block:top");
+        let shadow = Rectangle { x: top.x + 20.0, y: top.y + top.height + 1.0, width: 60.0, height: 2.0 };
+        assert_filled(&render, shadow, T.pop_shadow_lg.color, "the drag's shadow");
+    }
+
+    #[test]
+    fn a_finger_near_a_gap_resizes_at_once_and_a_tap_there_does_nothing() {
+        let mut wired = wired("text");
+        let left = pane("block:left");
+        // 6px short of the gap, over the pane's own edge.
+        let at = Point::new(left.x + left.width - 6.0, left.y + 200.0);
+        let (_, sent) = drive(&mut wired, |finger| {
+            finger.touch(1, at);
+            finger.slide(1, by(at, -100.0, 0.0));
+            finger.lift(1, by(at, -100.0, 0.0));
+        });
+        assert!(sent.iter().any(|command| matches!(command, Command::ResizePane { .. })), "{sent:?}");
+        let (_, sent) = drive(&mut wired, |finger| finger.tap(at));
+        assert!(sent.is_empty(), "{sent:?}");
+    }
+
+    #[test]
+    fn a_held_tab_opens_its_menu_and_is_not_switched_to() {
+        // Its row in the sidebar does the same.
+        for (test, scene) in [("held-tab", Scene::horizontal()), ("held-row", Scene::new())] {
+            let mut wired = wired_in(scene, "text");
+            let at = tab(&wired, test, "two");
+            let (messages, sent) = drive(&mut wired, |finger| {
+                finger.hold(1, at);
+                assert!(opened(&finger.messages).is_empty());
+                finger.lift(1, at);
+            });
+            let target = Target::Window { session_id: "session:touch".into(), window_id: "window:two".into() };
+            assert_eq!(opened(&messages), [target]);
+            assert!(sent.is_empty(), "{sent:?}");
+            wired.scene.send_message(Message::Menu(menu::Msg::Close));
+            let (messages, _) = drive(&mut wired, |finger| finger.tap(at));
+            assert!(messages.iter().any(|message| matches!(message, Message::FocusWindowIn { .. })), "a tap does");
+        }
+    }
+
+    #[test]
+    fn a_tab_is_put_elsewhere_by_a_held_finger_or_by_the_pointer() {
+        let mut wired = wired_in(Scene::horizontal(), "text");
+        let (from, last) = (tab(&wired, "move-tab", "one"), tab(&wired, "move-tab", "three"));
+        let past = by(last, 60.0, 0.0);
+        let moved = |sent: &[Command]| -> Vec<Command> {
+            sent.iter().filter(|command| matches!(command, Command::MoveWindow { .. })).cloned().collect()
+        };
+        let to_end = Command::MoveWindow { window_id: "window:one".into(), before: None };
+
+        let (messages, sent) = drive(&mut wired, |finger| {
+            finger.hold(1, from);
+            finger.slide(1, past);
+            finger.lift(1, past);
+        });
+        assert_eq!(moved(&sent), [to_end.clone()]);
+        assert!(opened(&messages).is_empty());
+
+        let (messages, sent) = drive(&mut wired, |finger| {
+            finger.touch(1, from);
+            finger.slide(1, past);
+            finger.lift(1, past);
+        });
+        assert!(sent.is_empty(), "not without a hold: {sent:?} {messages:?}");
+
+        let (messages, sent) = drive(&mut wired, |pointer| {
+            pointer.move_to(from);
+            pointer.press();
+            pointer.move_to(past);
+            pointer.release();
+        });
+        assert_eq!(moved(&sent), [to_end]);
+        assert!(!messages.iter().any(|message| matches!(message, Message::FocusWindowIn { .. })), "not also a click");
+
+        let (_, sent) = drive(&mut wired, |pointer| {
+            pointer.move_to(last);
+            pointer.press();
+            pointer.move_to(from);
+            pointer.escape();
+            pointer.release();
+        });
+        assert!(moved(&sent).is_empty(), "Escape calls it off");
+        let (_, sent) = drive(&mut wired, |pointer| {
+            pointer.move_to(last);
+            pointer.press();
+            pointer.move_to(by(from, -20.0, 0.0));
+            pointer.release();
+        });
+        assert_eq!(
+            moved(&sent),
+            [Command::MoveWindow { window_id: "window:three".into(), before: Some("window:one".into()) }]
+        );
+    }
+
+    #[test]
+    fn a_dragged_tab_carries_the_drags_shadow_and_a_mark_shows_where_it_lands() {
+        let wired = wired_in(Scene::horizontal(), "text");
+        let (from, last) = (tab(&wired, "drag-tab", "one"), tab(&wired, "drag-tab", "three"));
+        let to = by(last, 60.0, 0.0);
+        let (render, ..) = wired.scene.act("touch-tab-dragged", |ui| {
+            ui.point_at(from);
+            let _ = ui.simulate([snapshot::finger_down(1, from)]);
+            std::thread::sleep(chicxulub::touch::HOLD);
+            let _ = ui.simulate([snapshot::frame()]);
+            ui.point_at(to);
+            let _ = ui.simulate([snapshot::finger_moved(1, to)]);
+        });
+        let under = Rectangle { x: to.x - 10.0, y: 39.0, width: 20.0, height: 2.0 };
+        assert_filled(&render, under, T.pop_shadow_lg.color, "the shadow under the tab");
+    }
+
+    #[test]
+    fn after_a_touch_the_controls_fold_into_two_larger_ones_and_a_pointer_brings_them_back() {
+        let mut wired = wired("text");
+        let head = header_of(pane("block:left"));
+        let bg = tokens().bg;
+        let end = head.x + head.width - 4.0;
+        let split = Rectangle { x: end - 128.0, width: 24.0, ..head };
+        assert!(wired.scene.render("controls-pointer").ink(split, bg) > 0.0);
+
+        let (messages, _) = drive(&mut wired, |finger| finger.tap(body("block:left")));
+        assert!(messages.iter().any(|message| matches!(message, Message::Touching(true))));
+        let folded = wired.scene.render("controls-touch");
+        assert_eq!(folded.ink(split, bg), 0.0, "split and zoom are in the menu");
+        let more = Rectangle { x: end - 74.0, width: 36.0, ..head };
+        assert!(folded.ink(more, bg) > 0.0);
+
+        // A tap at its very corner, and the menu has rows for a finger.
+        let (messages, _) = drive(&mut wired, |finger| finger.tap(Point::new(more.x + 2.0, more.y + 3.0)));
+        assert_eq!(opened(&messages), [Target::PaneHeader("block:left".into())]);
+        let open = wired.scene.app().menu().expect("open").clone();
+        assert_eq!(open.at, Point::new(more.x, more.y + more.height), "under the button");
+        wired.scene.render("menu-touch");
+        wired.scene.send_message(Message::Menu(menu::Msg::Close));
+
+        let (messages, _) = drive(&mut wired, |pointer| {
+            pointer.move_to(body("block:left"));
+        });
+        assert!(messages.iter().any(|message| matches!(message, Message::Touching(false))));
+        assert!(wired.scene.render("controls-pointer-again").ink(split, bg) > 0.0);
+    }
+
+    /// A pane that says why it can't draw its block still has its menu.
+    #[test]
+    fn a_pane_with_no_grid_opens_its_menu_from_a_hold() {
+        let mut view = view();
+        let block = &mut view.windows[0].layers[0].blocks[0];
+        block.creator_name = Some("com.example".to_owned());
+        block.ui = vec!["hologram".to_owned()];
+        let mut wired = Wired::new(
+            Scene::new().sessions(&[("session:touch", "touch")], "session:touch").resized(WINDOW).view(view),
+        );
+        let at = body("block:left");
+        let (messages, _) = drive(&mut wired, |finger| {
+            finger.hold(1, at);
+            finger.lift(1, at);
+        });
+        assert_eq!(opened(&messages), [Target::Pane("block:left".to_owned())]);
     }
 }

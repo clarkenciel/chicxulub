@@ -943,6 +943,18 @@ pub fn window_ground() -> Rgb {
 // The pointer
 // ---------------------------------------------------------------------------
 
+pub fn finger_down(id: u64, point: Point) -> iced::Event {
+    iced::Event::Touch(iced::touch::Event::FingerPressed { id: iced::touch::Finger(id), position: point })
+}
+
+pub fn finger_moved(id: u64, point: Point) -> iced::Event {
+    iced::Event::Touch(iced::touch::Event::FingerMoved { id: iced::touch::Finger(id), position: point })
+}
+
+pub fn frame() -> iced::Event {
+    iced::Event::Window(iced::window::Event::RedrawRequested(iced::time::Instant::now()))
+}
+
 /// A pointer between two views of the app, and what the widgets remember.
 #[derive(Default)]
 pub struct Hand {
@@ -1008,6 +1020,43 @@ impl<'a> Pointer<'a> {
 
     pub fn release(&mut self) -> iced::mouse::Interaction {
         self.send(iced::mouse::Event::ButtonReleased(iced::mouse::Button::Left))
+    }
+
+    /// Puts a finger down.
+    pub fn touch(&mut self, id: u64, point: Point) {
+        self.cursor = iced::mouse::Cursor::Available(point);
+        self.send_event(finger_down(id, point));
+    }
+
+    /// Slides a finger that is down.
+    pub fn slide(&mut self, id: u64, point: Point) {
+        self.cursor = iced::mouse::Cursor::Available(point);
+        self.send_event(finger_moved(id, point));
+    }
+
+    pub fn lift(&mut self, id: u64, point: Point) {
+        self.cursor = iced::mouse::Cursor::Available(point);
+        self.send_event(iced::Event::Touch(iced::touch::Event::FingerLifted {
+            id: iced::touch::Finger(id),
+            position: point,
+        }));
+    }
+
+    pub fn tap(&mut self, point: Point) {
+        self.touch(1, point);
+        self.lift(1, point);
+    }
+
+    /// Puts a finger down and leaves it until it is a hold.
+    pub fn hold(&mut self, id: u64, point: Point) {
+        self.touch(id, point);
+        std::thread::sleep(chicxulub::touch::HOLD);
+        self.frame();
+    }
+
+    /// Draws a frame, as far as the widgets can tell.
+    pub fn frame(&mut self) {
+        self.send_event(frame());
     }
 
     /// Presses Escape, as the widgets see it.

@@ -15,6 +15,7 @@ use crate::icons::{self, Glyph};
 use crate::notices::Cause;
 use crate::paths::Item as File;
 use crate::theme::{self, BODY, Theme as Tokens, metrics, space};
+use crate::touch::{self, Contact, Phase, Step};
 use crate::ui::Message;
 use iced::advanced::widget::{Operation, Tree};
 use iced::advanced::{Clipboard, Layout, Shell, layout, renderer};
@@ -24,11 +25,14 @@ use iced::{
     Alignment, Background, Border, Color, Element, Event, Length, Padding, Point, Rectangle,
     Renderer, Size, Theme,
 };
+use std::time::Instant;
 
 /// `.rt-menu`'s minimum width, padding included.
 pub const MIN_WIDTH: f32 = 220.0;
 /// `.rt-menu-item`'s height.
 pub const ITEM_HEIGHT: f32 = 28.0;
+/// The same while a finger is what is choosing.
+pub const TOUCH_ITEM_HEIGHT: f32 = 40.0;
 /// The gap after an item's label, before its chips.
 const LABEL_MARGIN: f32 = space::S4;
 
@@ -386,7 +390,7 @@ impl<'a> iced::advanced::Widget<Message, Theme, Renderer> for Ruler<'a> {
 }
 
 /// `.rt-menu-item`.
-fn item_view<'a>(at: usize, item: &Item, selected: bool) -> Element<'a, Message> {
+fn item_view<'a>(at: usize, item: &Item, selected: bool, touch: bool) -> Element<'a, Message> {
     let tokens = tokens();
     let enabled = item.enabled;
     let ink = rgb(if item.danger { tokens.danger } else { tokens.fg });
@@ -396,7 +400,7 @@ fn item_view<'a>(at: usize, item: &Item, selected: bool) -> Element<'a, Message>
 
     let row = button(line)
         .width(Length::Fill)
-        .height(Length::Fixed(ITEM_HEIGHT))
+        .height(Length::Fixed(if touch { TOUCH_ITEM_HEIGHT } else { ITEM_HEIGHT }))
         .padding(Padding::from([0.0, space::S2]))
         .on_press_maybe(enabled.then(|| Message::Menu(Msg::Run(at))))
         .style(move |_, status| {
@@ -423,7 +427,7 @@ fn item_view<'a>(at: usize, item: &Item, selected: bool) -> Element<'a, Message>
 }
 
 /// The menu itself, with nothing round it: `.rt-menu`.
-pub fn card<'a>(menu: &Menu) -> Element<'a, Message> {
+pub fn card<'a>(menu: &Menu, touch: bool) -> Element<'a, Message> {
     let tokens = tokens();
     let mut rows = column![
         // Holds the box to its minimum: the padding takes 4 off each side.
@@ -446,7 +450,7 @@ pub fn card<'a>(menu: &Menu) -> Element<'a, Message> {
     }
     for (at, row) in menu.rows.iter().enumerate() {
         rows = rows.push(match row {
-            Row::Item(item) => item_view(at, item, menu.selected == Some(at)),
+            Row::Item(item) => item_view(at, item, menu.selected == Some(at), touch),
             Row::Separator => separator(),
         });
     }
@@ -472,9 +476,9 @@ pub fn card<'a>(menu: &Menu) -> Element<'a, Message> {
 }
 
 /// The menu over the window: a scrim that closes it, and the card where it
-/// was asked for, flipped to stay inside.
-pub fn view<'a>(menu: &Menu) -> Element<'a, Message> {
-    let card = mouse_area(card(menu))
+/// was asked for, flipped to stay inside. `touch` gives it rows for a finger.
+pub fn view<'a>(menu: &Menu, touch: bool) -> Element<'a, Message> {
+    let card = mouse_area(card(menu, touch))
         .on_press(Message::Menu(Msg::Keep))
         .on_right_press(Message::Menu(Msg::Keep));
     let scrim = mouse_area(Space::new().width(Length::Fill).height(Length::Fill))
@@ -603,21 +607,190 @@ impl<'a> iced::advanced::Widget<Message, Theme, Renderer> for Anchored<'a> {
 // ---------------------------------------------------------------------------
 
 /// Passes a child through unchanged and, on a right-click over it that
-/// nothing inside took, asks for the menu of `target` at the pointer.
+/// nothing inside took, asks for the menu of `target` at the pointer. So does
+/// a finger that rests on it and is let go.
 ///
 /// Whatever is inside gets the click first, so the innermost thing with a menu
 /// of its own wins: a pane's header over the pane that holds it.
 struct Contextual<'a> {
     inner: Element<'a, Message>,
     target: Target,
+    hold: Hold,
+}
+
+/// What a finger's hold does here.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Hold {
+    /// Shows the ring, and opens the menu when let go.
+    Ring,
+    /// Opens the menu when let go. What is held shows it by lifting, because
+    /// it can also be dragged, and whatever drags it draws that.
+    Lifts,
+    /// Nothing here: the terminal grid answers fingers itself.
+    Ignored,
 }
 
 /// Wraps `inner` so that a right-click on it opens the menu of `target`.
 pub fn context<'a>(inner: impl Into<Element<'a, Message>>, target: Target) -> Element<'a, Message> {
-    Element::new(Contextual { inner: inner.into(), target })
+    let hold = if matches!(target, Target::Pane(_)) { Hold::Ignored } else { Hold::Ring };
+    Element::new(Contextual { inner: inner.into(), target, hold })
+}
+
+/// The same for a pane's body where there is no grid to answer a finger.
+pub fn context_of_gridless<'a>(inner: impl Into<Element<'a, Message>>, block_id: &str) -> Element<'a, Message> {
+    let target = Target::Pane(block_id.to_owned());
+    Element::new(Contextual { inner: inner.into(), target, hold: Hold::Ring })
+}
+
+/// The same for something that is dragged once held: a pane's header, or a tab.
+/// Its [`Hold`] draws no ring.
+pub fn context_of_draggable<'a>(inner: impl Into<Element<'a, Message>>, target: Target) -> Element<'a, Message> {
+    Element::new(Contextual { inner: inner.into(), target, hold: Hold::Lifts })
 }
 
 impl<'a> iced::advanced::Widget<Message, Theme, Renderer> for Contextual<'a> {
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::of::<Option<Contact>>()
+    }
+
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        iced::advanced::widget::tree::State::new(None::<Contact>)
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        vec![Tree::new(&self.inner)]
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(std::slice::from_ref(&self.inner));
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.inner.as_widget().size()
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        self.inner.as_widget_mut().layout(&mut tree.children[0], renderer, limits)
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+        self.inner.as_widget_mut().operate(&mut tree.children[0], layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let contact = tree.state.downcast_mut::<Option<Contact>>();
+        let mut let_go = None;
+        if let Some(finger) = contact {
+            match finger.follow(event, Instant::now()) {
+                Step::None => {}
+                Step::Held => shell.request_redraw(),
+                Step::Lifted(phase) => {
+                    let_go = (phase == Phase::Held).then_some(*finger);
+                    *contact = None;
+                    shell.request_redraw();
+                }
+                Step::Slid { .. } | Step::Lost => {
+                    *contact = None;
+                    shell.request_redraw();
+                }
+            }
+        } else if self.hold != Hold::Ignored
+            && let Some((finger, at)) = touch::pressed_in(event, cursor, layout.bounds())
+        {
+            let finger = Contact::new(finger, at, Instant::now());
+            shell.request_redraw_at(finger.holds_at());
+            *contact = Some(finger);
+        }
+        // What was held is not also pressed: a button inside is told that the
+        // finger went, not that it lifted.
+        let gone = let_go.map(|finger| finger.lost());
+        self.inner.as_widget_mut().update(
+            &mut tree.children[0],
+            gone.as_ref().unwrap_or(event),
+            layout,
+            cursor,
+            renderer,
+            clipboard,
+            shell,
+            viewport,
+        );
+        if let Some(finger) = let_go {
+            shell.publish(Message::Menu(Msg::Open { target: self.target.clone(), at: finger.at }));
+            shell.capture_event();
+        }
+        if shell.is_event_captured() {
+            return;
+        }
+        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event
+            && let Some(at) = cursor.position_over(layout.bounds())
+        {
+            shell.publish(Message::Menu(Msg::Open { target: self.target.clone(), at }));
+            shell.capture_event();
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        self.inner.as_widget().mouse_interaction(&tree.children[0], layout, cursor, viewport, renderer)
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.inner.as_widget().draw(&tree.children[0], renderer, theme, style, layout, cursor, viewport);
+        if self.hold == Hold::Ring
+            && let Some(finger) = tree.state.downcast_ref::<Option<Contact>>()
+            && finger.is_held()
+        {
+            touch::draw_ring(renderer, *viewport, finger.at);
+        }
+    }
+}
+
+/// Wraps a button so that a click or a tap on it opens the menu of `target`
+/// under it, left edges aligned. The button has no way to say where it is.
+pub fn opener<'a>(inner: impl Into<Element<'a, Message>>, target: Target) -> Element<'a, Message> {
+    Element::new(Opener { inner: inner.into(), target })
+}
+
+struct Opener<'a> {
+    inner: Element<'a, Message>,
+    target: Target,
+}
+
+impl<'a> iced::advanced::Widget<Message, Theme, Renderer> for Opener<'a> {
+    /// Whether it is pressed.
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::of::<bool>()
+    }
+
+    fn state(&self) -> iced::advanced::widget::tree::State {
+        iced::advanced::widget::tree::State::new(false)
+    }
+
     fn children(&self) -> Vec<Tree> {
         vec![Tree::new(&self.inner)]
     }
@@ -659,14 +832,21 @@ impl<'a> iced::advanced::Widget<Message, Theme, Renderer> for Contextual<'a> {
             shell,
             viewport,
         );
-        if shell.is_event_captured() {
-            return;
-        }
-        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event
-            && let Some(at) = cursor.position_over(layout.bounds())
-        {
-            shell.publish(Message::Menu(Msg::Open { target: self.target.clone(), at }));
-            shell.capture_event();
+        let bounds = layout.bounds();
+        let pressed = tree.state.downcast_mut::<bool>();
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            | Event::Touch(iced::touch::Event::FingerPressed { .. }) => *pressed = cursor.is_over(bounds),
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Touch(iced::touch::Event::FingerLifted { .. }) => {
+                if std::mem::take(pressed) && cursor.is_over(bounds) {
+                    let at = Point::new(bounds.x, bounds.y + bounds.height);
+                    shell.publish(Message::Menu(Msg::Open { target: self.target.clone(), at }));
+                    shell.capture_event();
+                }
+            }
+            Event::Touch(iced::touch::Event::FingerLost { .. }) => *pressed = false,
+            _ => {}
         }
     }
 

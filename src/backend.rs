@@ -100,6 +100,9 @@ pub enum Command {
         direction: crate::session::Direction,
         side: crate::session::Side,
     },
+    /// Move a window of the shown session to just before another, or to the
+    /// end. `session.move_window`.
+    MoveWindow { window_id: String, before: Option<String> },
     /// One of this client's own actions, bound to a key.
     Act(Action),
     /// Make a block of this flavor in a new pane beside the focused one.
@@ -2762,6 +2765,14 @@ impl Backend {
                 )
                 .await
                 .map(|_| ()),
+
+            Command::MoveWindow { window_id, before } => {
+                let mut args = json!({ "session_id": self.session_id, "window_id": window_id });
+                if let Some(before) = before {
+                    args["before_window_id"] = json!(before);
+                }
+                self.control.call("session.move_window", args).await.map(|_| ())
+            }
 
             Command::MovePane { block_id, anchor, direction, side } => {
                 self.move_pane(&block_id, &anchor, direction, side).await

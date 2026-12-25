@@ -104,7 +104,24 @@ Weights are 400 for text, 600 for titles, 700 for headings and bold terminal tex
 - **Owned elsewhere:** a dashed `Size from <client>` chip in the header; clicking it takes ownership.
 - **Connection lost:** the host dot becomes a `danger` ring and a danger `Notice` appears. Panes stay readable and stop taking input.
 - **Disabled:** `opacity-disabled`. **Stale records:** `opacity-hidden`. **Minimized layers:** not drawn; each waits on the MinimizedShelf, at full contrast.
-- **Motion:** none, but for one thing: panes slide to a preview of their new places while one is dragged (see SplitLayout), since a jump would hide which pane went where. Nothing loops or pulses, and the palette and prompts appear without animation. A status changes by redrawing, not by moving.
+- **Motion:** none, but for one thing: panes slide to a preview of their new places while one is dragged (see SplitLayout), since a jump would hide which pane went where. A flick through a pane's scrollback also runs on after the finger lifts, and slows to a stop. Nothing loops or pulses, and the palette and prompts appear without animation. A status changes by redrawing, not by moving.
+
+## Touch
+
+One rule everywhere: **slide for the usual thing, hold to pick something up.** A hold is a finger kept still for 500ms; it has moved once it is 8px from where it landed.
+
+| On | Tap | Slide | Hold, let go | Hold, then slide |
+| --- | --- | --- | --- | --- |
+| Terminal | Click and focus | Scroll | Pane menu | Select text, then the menu with Copy |
+| A file in a file browser | Click and focus | Scroll | Pane menu | Carry it to another pane |
+| Pane header | Focus | Nothing | Header menu | Move the pane |
+| Tab | Switch | Nothing | Tab menu | Reorder |
+| Gap between panes | Nothing | Resize | Nothing | Resize |
+
+- **A menu opens when the finger lifts, never during the hold**, so none appears and then vanishes when the finger goes on to slide. What shows that the hold has registered is a cue: a 2px `fg` ring, 88px across so it clears a fingertip, on a terminal; `pop-shadow-lg` on a pane or tab.
+- **Calling it off:** a second finger, or sliding back to where the pane or tab came from. Escape works too.
+- **Targets grow while a finger is in use:** the pane header folds to two 36×32 buttons, menu rows are 40px, and a gap can be taken from 8px either side. Moving or pressing the mouse puts its own sizes back.
+- Every control without a gesture of its own is tapped like a click.
 
 ## Components
 
@@ -124,7 +141,7 @@ All of them are plain HTML and CSS in `components/bundle.css`, written as the re
 
 ## Iconography
 
-The client draws every control icon from one family, **Icons**: a 16-unit grid with 1.75 round-capped strokes in `currentColor`, at 16px everywhere (12px only for the VerticalTabs row actions and MinimizedShelf entries). That covers plus, close, the fold chevrons, the sidebar toggle, split right and down, zoom, minimize, the bell and the `>_` palette. Never type a glyph in place of one (`+`, `×`, `⌕`). Two sets stand apart on purpose. The window buttons match the system decoration, and the status icons (WorkingIcon, BlockedIcon, the check, the error ×) are filled pops. Programs get no icon: sidebar rows and pane headers name them in words. The app itself has one mark, the AppIcon; in the UI the name is set in type.
+The client draws every control icon from one family, **Icons**: a 16-unit grid with 1.75 round-capped strokes in `currentColor`, at 16px everywhere (12px only for the VerticalTabs row actions and MinimizedShelf entries). That covers plus, close, the fold chevrons, the sidebar toggle, split right and down, zoom, the kebab, minimize, the bell and the `>_` palette. Never type a glyph in place of one (`+`, `×`, `⌕`). Two sets stand apart on purpose. The window buttons match the system decoration, and the status icons (WorkingIcon, BlockedIcon, the check, the error ×) are filled pops. Programs get no icon: sidebar rows and pane headers name them in words. The app itself has one mark, the AppIcon; in the UI the name is set in type.
 
 ## Voice
 

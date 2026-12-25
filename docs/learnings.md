@@ -19,6 +19,24 @@ repeat them.
 
 ---
 
+## 2026-12-25 — A held finger opens its menu on release, or the menu gets in the way
+
+**What we found.** A hold is the start of two things: a menu, and picking something up to move it.
+In the first prototype the menu opened as soon as the hold had lasted long enough, and went away
+if the finger then slid. On a real touchscreen that felt odd: a menu nobody asked for flashed up at
+the start of every drag. Opening it when the finger lifts fixes that, but then nothing says when
+the hold has lasted long enough, so a held terminal shows a ring and a held pane or tab lifts.
+
+Two smaller things about iced 0.14. It can pass the same `RedrawRequested` to the widgets several
+times for one frame, so anything that moves by elapsed time must do nothing when `now` has not
+moved. And a finger makes no hover, so whatever shows on hover needs another way in.
+
+**Why it matters.** Any later gesture that begins with a hold has the same two readings.
+
+**What changed.** `touch::Contact` reports `Held` when the time is up and `Lifted` with what the
+finger had been doing, and menus open only on the second. `touch::Flick::step` returns nothing for
+a `now` it has already seen. Pane headers have a three-dot menu, which needs no hover or hold.
+
 ## 2026-12-24 — On Wayland, a drag is told only to the first data device a program makes
 
 **What we found.** winit 0.30 reports no file drags on Wayland; only its X11 half does. Listening on

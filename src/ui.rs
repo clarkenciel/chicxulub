@@ -317,8 +317,12 @@ pub struct App {
     under: Option<Under>,
     /// `--open link:…`: draw the focused pane's first link hovered.
     staged_link_hover: bool,
-    /// A pane is being dragged to a new place, so Escape calls that off.
+    /// A pane or a tab is being dragged to a new place, so Escape calls that
+    /// off.
     dragging_pane: bool,
+    /// A finger was the last thing to point at the window, so what it presses
+    /// is drawn larger.
+    touch: bool,
     /// The window's size, in pixels. The pane area is what the sidebar and the
     /// control strip leave of it.
     window: Size,
@@ -496,8 +500,13 @@ pub enum Message {
     },
     /// A floating layer was let go of, at these bounds.
     ResizeLayer { layer_id: String, bounds: [f64; 4] },
-    /// A pane is being dragged by its header, or no longer is.
+    /// A pane is being dragged by its header, or a tab along its row, or no
+    /// longer is.
     DraggingPane(bool),
+    /// The window was last pointed at by a finger, or by a pointer.
+    Touching(bool),
+    /// A tab of the shown session was dropped before another, or at the end.
+    MoveTab { window_id: String, before: Option<String> },
     /// A dragged pane was dropped on `side` of `anchor`.
     MovePane {
         block_id: String,
@@ -641,6 +650,8 @@ pub enum Message {
     Lift { block_id: String, number: u64, cell: (u32, u32), at: Point },
     LiftMoved(Point),
     LiftDropped,
+    /// The drag was called off by the finger that was making it.
+    LiftLost,
     /// Drags from the desktop can be heard of from here on.
     DesktopDrags(desktop_drag::Listener),
     DesktopDrag(desktop_drag::Event),
@@ -740,6 +751,7 @@ impl App {
             under: None,
             staged_link_hover: false,
             dragging_pane: false,
+            touch: false,
             keys: Dispatcher::default(),
             prompt: None,
             panel: None,
@@ -1296,6 +1308,8 @@ impl App {
                 self.send(Command::ResizeLayer { layer_id, bounds });
             }
             Message::DraggingPane(dragging) => self.dragging_pane = dragging,
+            Message::Touching(touch) => self.touch = touch,
+            Message::MoveTab { window_id, before } => self.send(Command::MoveWindow { window_id, before }),
             Message::MovePane { block_id, anchor, direction, side } => {
                 self.send(Command::MovePane { block_id, anchor, direction, side });
             }
@@ -1567,6 +1581,9 @@ impl App {
                 Some(carry) if carry.from.is_some() => self.land(),
                 _ => {}
             },
+            Message::LiftLost => {
+                self.carry.take_if(|carry| carry.from.is_some());
+            }
             Message::Backend(backend::Event::Lifted { block_id, things }) => {
                 let Some(carry) = self.carry.as_mut().filter(|carry| carry.from.as_ref() == Some(&block_id)) else {
                     return Task::none();
@@ -3560,6 +3577,8 @@ impl App {
             server_newer: self.server_newer,
             landing: self.landing().map(|(block, _)| block.block_id.as_str()),
             nothing_lifted: self.nothing_lifted,
+            area: self.pane_area(),
+            touch: self.touch,
         };
         // The window ground shows through the 8px round the panes (right and
         // bottom; the sidebar's own padding is the left) and between them.
@@ -3698,7 +3717,7 @@ impl App {
         // The menu is over the notices and the tray, and under a question or
         // a panel, which have the keyboard.
         let screen: Element<'_, Message> = match &self.menu {
-            Some(open) => iced::widget::stack![screen, menu::view(open)].into(),
+            Some(open) => iced::widget::stack![screen, menu::view(open, self.touch)].into(),
             None => screen,
         };
 
@@ -3738,7 +3757,12 @@ impl App {
                 },
                 ..Default::default()
             });
-        let beside = Point::new(carry.at.x + 12.0, carry.at.y + 16.0);
+        // A finger covers what is under it, so there the name goes above.
+        let beside = if self.touch {
+            Point::new((carry.at.x - 24.0).max(0.0), (carry.at.y - 72.0).max(0.0))
+        } else {
+            Point::new(carry.at.x + 12.0, carry.at.y + 16.0)
+        };
         let interaction = match self.landing() {
             Some(_) => iced::mouse::Interaction::Copy,
             None => iced::mouse::Interaction::NoDrop,

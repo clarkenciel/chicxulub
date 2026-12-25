@@ -27,12 +27,21 @@ use crate::sidebar::{
     window_name, window_state, word,
 };
 use crate::theme::{SMALL, metrics, space};
+use crate::touch::{self, Contact, Phase, Step};
 use crate::ui::Message;
+use iced::advanced::renderer::{self, Quad, Renderer as _};
+use iced::advanced::widget::{Operation, Tree, Widget, tree};
+use iced::advanced::{Clipboard, Layout, Shell, layout, overlay};
+use iced::mouse::{self, Cursor};
 use iced::widget::text::Wrapping;
 use iced::widget::{Space, button, column, container, mouse_area, row, text, tooltip};
-use iced::{Alignment, Background, Border, Element, Font, Length, Padding, Pixels, Point};
+use iced::{
+    Alignment, Background, Border, Element, Event, Font, Length, Padding, Pixels, Point, Rectangle, Renderer, Size,
+    Theme, Vector,
+};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 /// The row's padding at each end.
 const PAD: f32 = space::S2;
@@ -310,9 +319,11 @@ impl<'a> Bar<'a> {
         let plan = self.plan();
         let windows = self.windows();
 
-        let mut tabs = row![].spacing(GAP).align_y(Alignment::Center);
+        let mut tabs = Vec::new();
+        let mut ids = Vec::new();
         for &(index, width) in &plan.fit.shown {
-            tabs = tabs.push(self.tab(&windows[index], width));
+            tabs.push(self.tab(&windows[index], width));
+            ids.push(windows[index].window_id.clone());
         }
         if !plan.fit.hidden.is_empty() {
             let ids: Vec<String> = plan.fit.hidden.iter().map(|&index| windows[index].window_id.clone()).collect();
@@ -322,7 +333,7 @@ impl<'a> Bar<'a> {
                 .iter()
                 .filter_map(|&index| window_state(&windows[index], self.info).map(|state| (index, state)))
                 .max_by_key(|(_, state)| urgency(*state));
-            tabs = tabs.push(self.more(ids, state.map(|(index, state)| (window_name(&windows[index], self.info), state)), &plan));
+            tabs.push(self.more(ids, state.map(|(index, state)| (window_name(&windows[index], self.info), state)), &plan));
         }
         let new = tip(
             icon_button(
@@ -336,7 +347,9 @@ impl<'a> Bar<'a> {
             "New tab".to_owned(),
             tooltip::Position::Bottom,
         );
-        tabs = tabs.push(new);
+        tabs.push(new);
+        let order = windows.iter().map(|window| window.window_id.clone()).collect();
+        let tabs = Element::new(Strip { children: tabs, ids, order });
 
         let divider = container(
             container(Space::new().width(DIVIDER).height(DIVIDER_HEIGHT)).style(move |_| container::Style {
@@ -352,7 +365,9 @@ impl<'a> Bar<'a> {
             divider,
             // What is left over is title bar: the tabs, then empty space that
             // moves the window like any other.
-            container(tabs).width(Length::Fill).clip(true),
+            // The row's whole height, or the clip would cut the shadow of a
+            // tab that is being dragged.
+            container(tabs).width(Length::Fill).center_y(Length::Fill).clip(true),
             sidebar::end_controls(self.palette_key.as_deref(), self.integrated, self.has_notices),
         ]
         .spacing(GAP)
@@ -508,7 +523,7 @@ impl<'a> Bar<'a> {
             .on_enter(Message::HoverTab(id.clone()))
             .on_exit(Message::UnhoverTab(id.clone()))
             .on_middle_press(Message::CloseWindow(id.clone()));
-        menu::context(face, Target::Window { session_id: self.current.to_owned(), window_id: id })
+        menu::context_of_draggable(face, Target::Window { session_id: self.current.to_owned(), window_id: id })
     }
 
     /// "+N": the tabs that did not fit, with the most urgent status among
@@ -544,6 +559,434 @@ impl<'a> Bar<'a> {
             None => format!("{count} more {noun}"),
         };
         tip(face, words, tooltip::Position::Bottom)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The tabs as a row that can be put in another order
+// ---------------------------------------------------------------------------
+
+/// How far a pointer goes with a tab held before it is a drag, not a click.
+const DRAG_THRESHOLD: f32 = 6.0;
+/// How far below or above the row a tab can stray and still be over it.
+const STRAY: f32 = 40.0;
+/// How long a dropped tab waits where it was dropped for the server to move it.
+const DROP_WAIT: Duration = Duration::from_secs(2);
+/// The mark where a dragged tab would land.
+const MARK: Size = Size { width: 3.0, height: 24.0 };
+
+/// The tabs, `GAP` apart, then whatever follows them ("+N" and the + button).
+///
+/// A tab is dragged along the row by a pointer, or by a finger that has held
+/// it. It follows the pointer while a bar marks where it would land, and the
+/// others stay put, so the target never moves from under the pointer.
+struct Strip<'a> {
+    /// The tabs first, one for each of `ids`.
+    children: Vec<Element<'a, Message>>,
+    ids: Vec<String>,
+    /// Every window of the session in order, those in "+N" included.
+    order: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+struct Carried {
+    id: String,
+    from: Point,
+    at: Point,
+}
+
+#[derive(Debug, Clone)]
+struct Settling {
+    id: String,
+    by: f32,
+    /// The order it was dropped in: another means the server has answered.
+    order: Vec<String>,
+    since: Instant,
+}
+
+#[derive(Debug, Default)]
+struct Row {
+    /// A tab the pointer is down on, which is not a drag until it moves.
+    pressed: Option<Carried>,
+    finger: Option<(Contact, String)>,
+    drag: Option<Carried>,
+    settling: Option<Settling>,
+}
+
+/// Which window a tab dropped at `x` goes before (`None`: the end), and where
+/// the mark for that is. `None` when it would stay where it is.
+///
+/// `tabs` are the tabs that show, with their left edge and width; `order` is
+/// every window, so a tab dropped after the last one showing goes before the
+/// first of the folded ones, not after them all.
+fn landing(tabs: &[(&str, f32, f32)], order: &[String], id: &str, x: f32) -> Option<(Option<String>, f32)> {
+    let mut rest = tabs.iter().filter(|(tab, ..)| *tab != id);
+    let after = |tab: &str| {
+        let at = order.iter().position(|window| window == tab)?;
+        order[at + 1..].iter().find(|window| *window != id).cloned()
+    };
+    let (before, mark) = match rest.clone().find(|(_, left, width)| x < left + width / 2.0) {
+        Some((tab, left, _)) => (Some((*tab).to_owned()), left - GAP / 2.0),
+        None => {
+            let (tab, left, width) = rest.next_back()?;
+            (after(tab), left + width + GAP / 2.0)
+        }
+    };
+    (before != after(id)).then_some((before, mark))
+}
+
+impl Strip<'_> {
+    fn tab_at(&self, layout: Layout<'_>, point: Point) -> Option<&String> {
+        let index = layout.children().position(|child| child.bounds().contains(point))?;
+        self.ids.get(index)
+    }
+
+    fn landing(&self, layout: Layout<'_>, drag: &Carried) -> Option<(Option<String>, f32)> {
+        let bounds = layout.bounds();
+        if !(bounds.y - STRAY..=bounds.y + bounds.height + STRAY).contains(&drag.at.y) {
+            return None;
+        }
+        let tabs: Vec<(&str, f32, f32)> = self
+            .ids
+            .iter()
+            .zip(layout.children())
+            .map(|(id, child)| (id.as_str(), child.bounds().x, child.bounds().width))
+            .collect();
+        landing(&tabs, &self.order, &drag.id, drag.at.x)
+    }
+
+    fn lift(&self, state: &mut Row, tab: Carried, shell: &mut Shell<'_, Message>) {
+        state.settling = None;
+        state.drag = Some(tab);
+        shell.publish(Message::DraggingPane(true));
+        shell.request_redraw();
+    }
+
+    /// Ends the drag, and asks for the move if it was dropped somewhere new.
+    fn drop(&self, state: &mut Row, layout: Layout<'_>, dropped: bool, shell: &mut Shell<'_, Message>) {
+        let Some(drag) = state.drag.take() else { return };
+        shell.publish(Message::DraggingPane(false));
+        shell.request_redraw();
+        if let Some((before, _)) = self.landing(layout, &drag).filter(|_| dropped) {
+            let now = Instant::now();
+            state.settling = Some(Settling {
+                id: drag.id.clone(),
+                by: drag.at.x - drag.from.x,
+                order: self.order.clone(),
+                since: now,
+            });
+            shell.request_redraw_at(now + DROP_WAIT);
+            shell.publish(Message::MoveTab { window_id: drag.id, before });
+        }
+    }
+
+    /// An event for a drag. What the tabs are to be told in its place, if it
+    /// is not theirs.
+    fn follow(
+        &self,
+        state: &mut Row,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: Cursor,
+        shell: &mut Shell<'_, Message>,
+    ) -> Taken {
+        if let Some(settling) = &state.settling
+            && (settling.order != self.order || settling.since.elapsed() >= DROP_WAIT)
+        {
+            state.settling = None;
+            shell.request_redraw();
+        }
+        let gone = |position: Point| {
+            // What a button takes as "let go, unpressed", whichever pressed it.
+            Event::Touch(iced::touch::Event::FingerLost { id: iced::touch::Finger(0), position })
+        };
+
+        if let Some((mut contact, id)) = state.finger.take() {
+            let step = contact.follow(event, Instant::now());
+            if !matches!(step, Step::Lifted(_) | Step::Lost) {
+                state.finger = Some((contact, id.clone()));
+            }
+            return match step {
+                Step::None => Taken::No,
+                Step::Held => {
+                    shell.request_redraw();
+                    Taken::No
+                }
+                Step::Slid { held, first, .. } => {
+                    if first && held {
+                        self.lift(state, Carried { id, from: contact.from, at: contact.at }, shell);
+                    }
+                    if let Some(drag) = &mut state.drag {
+                        drag.at = contact.at;
+                    }
+                    shell.request_redraw();
+                    if first { Taken::Instead(contact.lost()) } else { Taken::Whole }
+                }
+                Step::Lifted(phase) => {
+                    shell.request_redraw();
+                    self.drop(state, layout, true, shell);
+                    if matches!(phase, Phase::Sliding { .. }) { Taken::Whole } else { Taken::No }
+                }
+                Step::Lost => {
+                    self.drop(state, layout, false, shell);
+                    shell.request_redraw();
+                    Taken::Instead(contact.lost())
+                }
+            };
+        }
+        if let Some((finger, at)) = touch::pressed_in(event, cursor, layout.bounds())
+            && state.drag.is_none()
+            && let Some(id) = self.tab_at(layout, at)
+        {
+            let contact = Contact::new(finger, at, Instant::now());
+            shell.request_redraw_at(contact.holds_at());
+            state.finger = Some((contact, id.clone()));
+            return Taken::No;
+        }
+
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                state.pressed = cursor.position_over(layout.bounds()).and_then(|at| {
+                    Some(Carried { id: self.tab_at(layout, at)?.clone(), from: at, at })
+                });
+                Taken::No
+            }
+            Event::Mouse(mouse::Event::CursorMoved { position }) => {
+                if let Some(drag) = &mut state.drag {
+                    drag.at = *position;
+                    shell.request_redraw();
+                    return Taken::Whole;
+                }
+                match state.pressed.take_if(|tab| tab.from.distance(*position) >= DRAG_THRESHOLD) {
+                    Some(tab) => {
+                        self.lift(state, Carried { at: *position, ..tab }, shell);
+                        Taken::Instead(gone(*position))
+                    }
+                    None => Taken::No,
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                state.pressed = None;
+                if state.drag.is_none() {
+                    return Taken::No;
+                }
+                self.drop(state, layout, true, shell);
+                Taken::Whole
+            }
+            Event::Keyboard(iced::keyboard::Event::KeyPressed {
+                key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
+                ..
+            }) if state.drag.is_some() => {
+                // The app hears the same key apart from this, and keeps it
+                // from the program because a drag is under way; so that is
+                // for it to end.
+                state.drag = None;
+                shell.request_redraw();
+                Taken::Whole
+            }
+            _ => Taken::No,
+        }
+    }
+}
+
+/// Whether a drag took an event from the tabs.
+enum Taken {
+    No,
+    Whole,
+    /// It did, and they are told this in its place.
+    Instead(Event),
+}
+
+impl Widget<Message, Theme, Renderer> for Strip<'_> {
+    fn tag(&self) -> tree::Tag {
+        tree::Tag::of::<Row>()
+    }
+
+    fn state(&self) -> tree::State {
+        tree::State::new(Row::default())
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.children.iter().map(Tree::new).collect()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        tree.diff_children(&self.children);
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Shrink, Length::Shrink)
+    }
+
+    fn layout(&mut self, tree: &mut Tree, renderer: &Renderer, limits: &layout::Limits) -> layout::Node {
+        // Every child has a width of its own, worked out before this: what
+        // does not fit runs past the end and is clipped, as a row's does.
+        let loose = layout::Limits::new(Size::ZERO, Size::new(f32::INFINITY, limits.max().height));
+        let nodes: Vec<layout::Node> = self
+            .children
+            .iter_mut()
+            .zip(&mut tree.children)
+            .map(|(child, tree)| child.as_widget_mut().layout(tree, renderer, &loose))
+            .collect();
+        let height = nodes.iter().map(|node| node.size().height).fold(0.0, f32::max);
+        let mut x = 0.0;
+        let nodes: Vec<layout::Node> = nodes
+            .into_iter()
+            .map(|node| {
+                let size = node.size();
+                let node = node.move_to(Point::new(x, (height - size.height) / 2.0));
+                x += size.width + GAP;
+                node
+            })
+            .collect();
+        layout::Node::with_children(Size::new((x - GAP).max(0.0), height), nodes)
+    }
+
+    fn operate(&mut self, tree: &mut Tree, layout: Layout<'_>, renderer: &Renderer, operation: &mut dyn Operation) {
+        operation.container(None, layout.bounds());
+        operation.traverse(&mut |operation| {
+            for ((child, tree), layout) in self.children.iter_mut().zip(&mut tree.children).zip(layout.children()) {
+                child.as_widget_mut().operate(tree, layout, renderer, operation);
+            }
+        });
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: Cursor,
+        renderer: &Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let taken = self.follow(tree.state.downcast_mut(), event, layout, cursor, shell);
+        let event = match &taken {
+            Taken::No => event,
+            Taken::Whole => {
+                shell.capture_event();
+                return;
+            }
+            Taken::Instead(event) => event,
+        };
+        // None of them is under a pointer that is carrying another.
+        let carrying = tree.state.downcast_ref::<Row>().drag.is_some();
+        let cursor = if carrying { Cursor::Unavailable } else { cursor };
+        for ((child, tree), layout) in self.children.iter_mut().zip(&mut tree.children).zip(layout.children()) {
+            child.as_widget_mut().update(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
+        }
+        if matches!(taken, Taken::Instead(_)) {
+            shell.capture_event();
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: Cursor,
+        viewport: &Rectangle,
+        renderer: &Renderer,
+    ) -> mouse::Interaction {
+        if tree.state.downcast_ref::<Row>().drag.is_some() {
+            return mouse::Interaction::Grabbing;
+        }
+        self.children
+            .iter()
+            .zip(&tree.children)
+            .zip(layout.children())
+            .map(|((child, tree), layout)| {
+                child.as_widget().mouse_interaction(tree, layout, cursor, viewport, renderer)
+            })
+            .max()
+            .unwrap_or_default()
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut Renderer,
+        theme: &Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: Cursor,
+        viewport: &Rectangle,
+    ) {
+        let state = tree.state.downcast_ref::<Row>();
+        // The tab drawn out of its place, how far, and whether it is held.
+        let moved = match (&state.drag, &state.finger, &state.settling) {
+            (Some(drag), ..) => Some((&drag.id, drag.at.x - drag.from.x, true)),
+            (None, Some((contact, id)), _) if contact.is_held() => Some((id, 0.0, true)),
+            (None, _, Some(settling)) => Some((&settling.id, settling.by, false)),
+            _ => None,
+        };
+        let lifted = moved.and_then(|(id, by, held)| Some((self.ids.iter().position(|tab| tab == id)?, by, held)));
+        let dragging = state.drag.is_some();
+        let cursor = if dragging { Cursor::Unavailable } else { cursor };
+        for (index, ((child, tree), layout)) in
+            self.children.iter().zip(&tree.children).zip(layout.children()).enumerate()
+        {
+            if lifted.is_none_or(|(lifted, ..)| lifted != index) {
+                child.as_widget().draw(tree, renderer, theme, style, layout, cursor, viewport);
+            }
+        }
+        let tokens = tokens();
+        if let Some((_, x)) = state.drag.as_ref().and_then(|drag| self.landing(layout, drag)) {
+            let row = layout.bounds();
+            let bounds = Rectangle::new(
+                Point::new(x - MARK.width / 2.0, row.y + (row.height - MARK.height) / 2.0),
+                MARK,
+            );
+            renderer.with_layer(*viewport, |renderer| {
+                renderer.fill_quad(
+                    Quad { bounds, border: Border { radius: 2.0.into(), ..Border::default() }, ..Quad::default() },
+                    rgb(tokens.fg),
+                );
+            });
+        }
+        if let Some((index, by, held)) = lifted
+            && let Some(at) = layout.children().nth(index)
+        {
+            renderer.with_layer(*viewport, |renderer| {
+                renderer.with_translation(Vector::new(by, 0.0), |renderer| {
+                    renderer.fill_quad(
+                        Quad {
+                            bounds: at.bounds(),
+                            border: Border { radius: metrics::RADIUS_POP.into(), ..Border::default() },
+                            shadow: if held { tokens.pop_shadow_lg.to_iced() } else { iced::Shadow::default() },
+                            ..Quad::default()
+                        },
+                        rgb(tokens.raised),
+                    );
+                    self.children[index].as_widget().draw(
+                        &tree.children[index],
+                        renderer,
+                        theme,
+                        style,
+                        at,
+                        Cursor::Unavailable,
+                        &(*viewport - Vector::new(by, 0.0)),
+                    );
+                });
+            });
+        }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, Theme, Renderer>> {
+        // A tooltip over a tab that is being moved would hang where it was.
+        if tree.state.downcast_ref::<Row>().drag.is_some() {
+            return None;
+        }
+        overlay::from_children(&mut self.children, tree, layout, renderer, viewport, translation)
     }
 }
 
@@ -686,5 +1129,25 @@ mod tests {
         let at = bar.more_at(&plan);
         assert_eq!(at.x, PICKER_X + 150.0 + GAP + DIVIDER_BOX + GAP + 100.0 + GAP + 120.0 + GAP);
         assert_eq!(at.y, MENU_Y);
+    }
+
+    #[test]
+    fn a_tab_lands_before_the_one_whose_middle_it_has_not_passed() {
+        let order: Vec<String> = ["a", "b", "c", "d"].map(str::to_owned).into();
+        // `d` is folded into "+N".
+        let tabs = [("a", 0.0, 100.0), ("b", 104.0, 100.0), ("c", 208.0, 100.0)];
+        let at = |id: &str, x: f32| landing(&tabs, &order, id, x);
+        let before = |id: &str| Some(id.to_owned());
+        assert_eq!(at("c", 40.0), Some((before("a"), -2.0)));
+        assert_eq!(at("c", 60.0), Some((before("b"), 102.0)));
+        assert_eq!(at("a", 200.0), Some((before("c"), 206.0)));
+        // Past the last that shows, but not past the folded one.
+        assert_eq!(at("a", 300.0), Some((before("d"), 310.0)));
+        // Where it already is, on either side of itself.
+        assert_eq!(at("b", 60.0), None);
+        assert_eq!(at("b", 200.0), None);
+        assert_eq!(at("c", 900.0), None);
+        // The true end, when nothing is folded.
+        assert_eq!(landing(&tabs, &order[..3], "a", 300.0), Some((None, 310.0)));
     }
 }

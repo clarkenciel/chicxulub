@@ -52,6 +52,8 @@ pub enum Glyph {
     MinimizePane,
     /// A small window over a line: a minimized floating pane, on the shelf.
     Floating,
+    /// Three dots, one above another: a pane's menu.
+    Kebab,
 }
 
 // ---------------------------------------------------------------------------
@@ -429,6 +431,9 @@ pub fn glyph<'a, M: 'a>(kind: Glyph, size: f32, color: Color) -> Element<'a, M> 
             stroked(path(tx, |p| p.rounded_rect(4.0, 2.5, 8.0, 6.5, 1.5)), color, width),
             line(&[(3.0, 13.0), (13.0, 13.0)], false),
         ],
+        Glyph::Kebab => [3.0, 8.0, 13.0]
+            .map(|y| filled(path(tx, |p| p.circle(8.0, y, 1.5)), color))
+            .into(),
         Glyph::Plus => vec![
             line(&[(8.0, 3.0), (8.0, 13.0)], false),
             line(&[(3.0, 8.0), (13.0, 8.0)], false),
