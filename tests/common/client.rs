@@ -23,6 +23,8 @@ pub struct Harness {
     pub creators: Arc<Creators>,
     /// Everything the server refused, as the person would be told it.
     pub refused: Vec<String>,
+    /// The last answer to a drag.
+    pub lifted: Option<Vec<chicxulub::carry::Thing>>,
     pub view: Option<Arc<SessionView>>,
     pub grids: HashMap<String, Arc<Shared>>,
     pub info: HashMap<String, Arc<BlockInfo>>,
@@ -40,6 +42,7 @@ impl Harness {
             keymap: None,
             creators: Arc::default(),
             refused: Vec::new(),
+            lifted: None,
             view: None,
             grids: HashMap::new(),
             info: HashMap::new(),
@@ -60,6 +63,7 @@ impl Harness {
                 Ok(Some(Event::Keymap(keymap))) => self.keymap = Some(keymap),
                 Ok(Some(Event::Creators(creators))) => self.creators = creators,
                 Ok(Some(Event::Refused { what, why })) => self.refused.push(format!("{what}: {why}")),
+                Ok(Some(Event::Lifted { things, .. })) => self.lifted = Some(things),
                 Ok(Some(Event::View(view))) => self.view = Some(view),
                 Ok(Some(Event::Server { revision })) => self.revision = revision,
                 Ok(Some(Event::Block { block_id, shared })) => {

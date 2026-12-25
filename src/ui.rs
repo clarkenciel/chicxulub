@@ -3,7 +3,9 @@
 use crate::backend::{self, Command, Origin, Shared};
 use crate::blockinfo::{BlockInfo, State};
 use crate::actions::{Action, Direction, Scroll};
+use crate::carry::Carry;
 use crate::creators::Creators;
+use crate::desktop_drag;
 use crate::{components, theme};
 use crate::keymap::{self, Dispatch, Dispatcher, KeyAction, Pressed};
 use crate::matcher;
@@ -82,7 +84,7 @@ pub fn run_with(
             // The window's scale factor decides how a cell rounds to device
             // pixels, and iced only hands it over as a task, so ask once the
             // window is up.
-            let scale = opened.then(iced::window::scale_factor).map(Message::Rescaled);
+            let scale = opened.then(window_opened);
             let open = capture.as_ref().and_then(|capture| capture.open.as_deref()).map(open_panel);
             let scale = match open {
                 Some(open) => Task::batch([scale, open]),
@@ -140,6 +142,17 @@ fn is_menu_key(key: &Key, modifiers: Modifiers) -> bool {
         Key::Named(Named::F10) => modifiers.shift() && !modifiers.control() && !modifiers.alt(),
         _ => false,
     }
+}
+
+/// What the main window is asked once it is up: how its cells round, and to
+/// say what is dragged over it.
+fn window_opened(id: iced::window::Id) -> Task<Message> {
+    let drags = iced::window::run(id, desktop_drag::Listener::start).then(|listening| match listening {
+        Some((listener, events)) => Task::done(Message::DesktopDrags(listener))
+            .chain(Task::stream(events).map(Message::DesktopDrag)),
+        None => Task::none(),
+    });
+    Task::batch([iced::window::scale_factor(id).map(Message::Rescaled), drags])
 }
 
 /// Opens a panel as the app starts, for `--open`: a way to put the real
@@ -399,6 +412,14 @@ pub struct App {
     /// The main window, while it is open. `None` while the client runs in
     /// the panel with its window closed, and in an app a test builds.
     main_window: Option<iced::window::Id>,
+    /// What is being dragged over the window, from the desktop or from a pane.
+    carry: Option<Carry>,
+    /// The number of the drag being asked for, and of the last one whose pane
+    /// had nothing there to drag.
+    lift: Option<u64>,
+    nothing_lifted: Option<u64>,
+    /// Hears of drags from the desktop, where that takes hearing for oneself.
+    desktop_drags: Option<desktop_drag::Listener>,
     /// Whether the panel icon is to be shown: on unless the person turned it
     /// off (remembered per client), and never for a screenshot run.
     panel_icon_wanted: bool,
@@ -615,6 +636,14 @@ pub enum Message {
     /// what the menu that follows is about.
     /// `text` is what the click could mean if it was on a path.
     LinkUnder { block_id: String, uri: Option<String>, text: Vec<String> },
+    /// The pointer pulled at a cell of a block that things can be dragged out
+    /// of. `number` tells this try from others, and `at` is in the window.
+    Lift { block_id: String, number: u64, cell: (u32, u32), at: Point },
+    LiftMoved(Point),
+    LiftDropped,
+    /// Drags from the desktop can be heard of from here on.
+    DesktopDrags(desktop_drag::Listener),
+    DesktopDrag(desktop_drag::Event),
     /// Open this file or folder in a new pane beside a block, in a block of
     /// the flavor `with` or of the server's choice.
     OpenItem { block_id: String, item: Item, with: Option<String> },
@@ -751,6 +780,10 @@ impl App {
             state_dirty: false,
             last_focused: None,
             main_window: None,
+            carry: None,
+            lift: None,
+            nothing_lifted: None,
+            desktop_drags: None,
             // Off for an app a test builds: only `run_with` puts one in the
             // panel.
             panel_icon_wanted: false,
@@ -1113,6 +1146,13 @@ impl App {
                 // itself, on the same key; here it is only kept from the
                 // program. Once per drag, so that a drag whose end was never
                 // reported can't hold on to the key.
+                if self.carry.as_ref().is_some_and(|carry| carry.from.is_some())
+                    && matches!(key, Key::Named(Named::Escape))
+                {
+                    self.carry = None;
+                    self.taken.push(key);
+                    return Task::none();
+                }
                 if self.dragging_pane && matches!(key, Key::Named(Named::Escape)) {
                     self.dragging_pane = false;
                     self.taken.push(key);
@@ -1372,10 +1412,7 @@ impl App {
                 self.sync_commands();
             }
             Message::Backend(backend::Event::Refused { what, why }) => {
-                // Cleared first, so that one like it that was dismissed doesn't
-                // keep this one out of the corner.
-                self.notices.clear(&Cause::Refused);
-                self.notices.post(Cause::Refused, notices::refused(&what, &why));
+                self.refuse(&what, &why);
             }
             Message::Matcher(matcher::Event::Ready { jobs }) => {
                 // A new worker knows nothing: it is given the whole corpus,
@@ -1514,6 +1551,38 @@ impl App {
             Message::OpenDemoDrag(what) => self.open_demo_drag(&what),
             Message::OpenDemoLink(what) => self.open_demo_link(&what),
             Message::LinkUnder { block_id, uri, text } => self.under = Some(Under { block_id, uri, text }),
+            Message::Lift { block_id, number, cell, at } => {
+                self.carry = Some(Carry { from: Some(block_id.clone()), things: Vec::new(), at, released: false });
+                self.lift = Some(number);
+                self.send(Command::Lift { block_id, at: cell });
+            }
+            Message::LiftMoved(at) => {
+                if let Some(carry) = self.carry.as_mut().filter(|carry| carry.from.is_some()) {
+                    carry.at = at;
+                }
+            }
+            Message::LiftDropped => match &mut self.carry {
+                // Its pane hasn't said what it is yet, so it lands once that is known.
+                Some(carry) if carry.from.is_some() && carry.things.is_empty() => carry.released = true,
+                Some(carry) if carry.from.is_some() => self.land(),
+                _ => {}
+            },
+            Message::Backend(backend::Event::Lifted { block_id, things }) => {
+                let Some(carry) = self.carry.as_mut().filter(|carry| carry.from.as_ref() == Some(&block_id)) else {
+                    return Task::none();
+                };
+                if things.is_empty() {
+                    self.nothing_lifted = self.lift.take();
+                    self.carry = None;
+                } else {
+                    carry.things = things;
+                    if carry.released {
+                        self.land();
+                    }
+                }
+            }
+            Message::DesktopDrags(listener) => self.desktop_drags = Some(listener),
+            Message::DesktopDrag(event) => self.desktop_drag(event),
             Message::OpenItem { block_id, item, with } => {
                 self.send(Command::OpenItem { item, beside: Some(block_id), with });
             }
@@ -2047,6 +2116,7 @@ impl App {
             return iced::exit();
         }
         let Some(id) = self.main_window.take() else { return Task::none() };
+        self.desktop_drags = None;
         self.in_panel = true;
         // Nothing that belongs to the window outlives it.
         self.menu = None;
@@ -2076,7 +2146,7 @@ impl App {
         self.main_window = Some(id);
         self.in_panel = false;
         self.sync_pane_notices();
-        opened.then(iced::window::scale_factor).map(Message::Rescaled)
+        opened.then(window_opened)
     }
 
     /// What the panel icon heard.
@@ -2965,6 +3035,87 @@ impl App {
         task
     }
 
+    /// Tells the person that something they asked for wasn't done.
+    fn refuse(&mut self, what: &str, why: &str) {
+        // Cleared first, so that one like it that was dismissed doesn't keep
+        // this one out of the corner.
+        self.notices.clear(&Cause::Refused);
+        self.notices.post(Cause::Refused, notices::refused(what, why));
+    }
+
+    /// The pane under a point of the window, and the cell of it.
+    fn pane_at(&self, at: Point) -> Option<(&crate::session::BlockInfo, (u32, u32))> {
+        let window = self.view.as_deref()?.active_window()?;
+        let origin = self.panes_origin();
+        let at = Point::new(at.x - origin.x, at.y - origin.y);
+        // The last drawn is on top.
+        let (pane, rect) = window
+            .panes()
+            .into_iter()
+            .rev()
+            .map(|pane| (panes::pane_rect(pane.rect, self.pane_area(), self.scale), pane))
+            .map(|(rect, pane)| (pane, rect))
+            .find(|(_, rect)| rect.contains(at))?;
+        let block = window.block(&pane.block_id)?;
+        let within = at - (rect.position() + panes::grid_origin(pane.zoomed));
+        let (cell_w, cell_h) = self.cell();
+        let (cols, rows) =
+            self.blocks.get(&pane.block_id).map_or((1, 1), |block| (block.screen.cols, block.screen.rows));
+        let cell = |along: f32, size: f32, count: usize| {
+            ((along / size).max(0.0) as usize).min(count.saturating_sub(1)) as u32
+        };
+        Some((block, (cell(within.x, cell_w, cols), cell(within.y, cell_h, rows))))
+    }
+
+    /// The pane that would take what is being dragged if it were let go of
+    /// now. None while something lies over the panes.
+    fn landing(&self) -> Option<(&crate::session::BlockInfo, (u32, u32))> {
+        let carry = self.carry.as_ref()?;
+        if self.menu.is_some() || self.panel.is_some() || self.prompt.is_some() || !self.connected {
+            return None;
+        }
+        self.pane_at(carry.at)
+            .filter(|(block, _)| block.availability.is_none() && carry.suits(&block.drop))
+    }
+
+    /// What was being dragged is let go of. Nothing happens where it isn't
+    /// taken, as the pointer has been showing.
+    fn land(&mut self) {
+        let landing = self.landing().map(|(block, cell)| (block.block_id.clone(), block.host_id.clone(), cell));
+        let Some(carry) = self.carry.take() else { return };
+        let Some((block_id, host, at)) = landing else { return };
+        let from = carry.from.as_ref().and_then(|from| {
+            self.view.as_deref()?.active_window()?.block(from)?.host_id.clone()
+        });
+        self.send(Command::FocusBlock(block_id.clone()));
+        self.send(Command::Drop { block_id, host, at, things: carry.things, from });
+    }
+
+    fn desktop_drag(&mut self, event: desktop_drag::Event) {
+        let from_desktop = |at, things| Carry { from: None, things, at, released: false };
+        match event {
+            desktop_drag::Event::Moved => {
+                // None once it has left or been let go of, which is told next.
+                let Some(listener) = self.desktop_drags.clone() else { return };
+                if let Some(at) = listener.position() {
+                    self.carry = Some(from_desktop(at, Vec::new()));
+                    listener.accept(self.landing().is_some());
+                }
+            }
+            desktop_drag::Event::Left => {
+                self.carry.take_if(|carry| carry.from.is_none());
+            }
+            desktop_drag::Event::Dropped { items, .. } if items.is_empty() => {
+                self.carry = None;
+                self.refuse("Nothing was dropped", "None of it is a file on this computer.");
+            }
+            desktop_drag::Event::Dropped { at, items } => {
+                self.carry = Some(from_desktop(at, items.into_iter().map(Into::into).collect()));
+                self.land();
+            }
+        }
+    }
+
     /// The file or folder a menu asked for on a pane is about: where a link
     /// goes, what is selected, or the path that was clicked on.
     fn item_under(&self, under: &Under) -> Option<Item> {
@@ -3407,6 +3558,8 @@ impl App {
             staged_link_hover: self.staged_link_hover,
             debug_overlays: self.debug_overlays,
             server_newer: self.server_newer,
+            landing: self.landing().map(|(block, _)| block.block_id.as_str()),
+            nothing_lifted: self.nothing_lifted,
         };
         // The window ground shows through the 8px round the panes (right and
         // bottom; the sidebar's own padding is the left) and between them.
@@ -3524,6 +3677,12 @@ impl App {
             screen
         };
 
+        // Always there, empty or not: a layer that came and went would have
+        // every widget under it start afresh, and the grid a drag started in
+        // forget that the button is held.
+        let carried = self.carried_view().unwrap_or_else(|| iced::widget::Space::new().into());
+        let screen: Element<'_, Message> = iced::widget::stack![screen, carried].into();
+
         // Notices float in the corner over the panes, and the tray drops from
         // the bell over those. Both lie under a question or a panel.
         let screen: Element<'_, Message> = match notices::corner(&self.notices, if self.shelf_shows() { shelf::TAKES } else { 0.0 }) {
@@ -3558,6 +3717,41 @@ impl App {
             Some(panel) => iced::widget::stack![screen, panel].into(),
             None => screen,
         }
+    }
+
+    /// What was dragged out of a pane, by the pointer, which shows whether it
+    /// can be let go of there. The desktop draws its own.
+    fn carried_view(&self) -> Option<Element<'_, Message>> {
+        let carry = self.carry.as_ref().filter(|carry| carry.from.is_some())?;
+        let label = components::muted(carry.label()?).wrapping(iced::widget::text::Wrapping::None);
+        let tokens = components::tokens();
+        let chip = iced::widget::container(label)
+            .padding(iced::Padding::from([theme::space::S1, theme::space::S2]))
+            .max_width(320.0)
+            .clip(true)
+            .style(move |_| iced::widget::container::Style {
+                background: Some(iced::Background::Color(components::rgb(tokens.term_bg))),
+                border: iced::Border {
+                    color: components::rgb(tokens.line),
+                    width: 1.0,
+                    radius: theme::metrics::RADIUS_PANE.into(),
+                },
+                ..Default::default()
+            });
+        let beside = Point::new(carry.at.x + 12.0, carry.at.y + 16.0);
+        let interaction = match self.landing() {
+            Some(_) => iced::mouse::Interaction::Copy,
+            None => iced::mouse::Interaction::NoDrop,
+        };
+        Some(
+            iced::widget::mouse_area(
+                iced::widget::container(iced::widget::pin(chip).position(beside))
+                    .width(Length::Fill)
+                    .height(Length::Fill),
+            )
+            .interaction(interaction)
+            .into(),
+        )
     }
 
     /// Whichever panel is open, over the panes.

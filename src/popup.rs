@@ -447,6 +447,8 @@ fn preview<'a>(view: &View<'a>) -> Element<'a, Message> {
                 focused: false,
                 staged_hover: false,
                 read_only: true,
+                drags: false,
+                nothing_lifted: None,
             }
             .into(),
             shown_of(screen, fit),

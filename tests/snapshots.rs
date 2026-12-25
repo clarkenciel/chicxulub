@@ -6414,3 +6414,198 @@ fn a_picture_stops_at_its_panes_edge() {
     assert_filled(&render, inset(strip(0.0, 24.0), 2.0), PICTURE[0], "what came back");
     assert_filled(&render, inset(strip(24.0, 32.0), 2.0), PICTURE[2], "and the rest, moved down");
 }
+
+/// Things dragged onto a pane, from the desktop or out of another pane.
+mod carrying {
+    use super::*;
+    use chicxulub::backend::{self, Command};
+    use chicxulub::carry::Thing;
+    use chicxulub::desktop_drag;
+    use chicxulub::paths::Item;
+    use chicxulub::proto::MouseAction;
+    use chicxulub::ui::Message;
+    use iced::keyboard::Modifiers;
+    use iced::keyboard::key::{Code, Named};
+    use iced::mouse::Interaction;
+    use snapshot::{Hand, Pointer, Wired};
+
+    const TOP: &str = "block:top";
+    const BOTTOM: &str = "block:bottom";
+
+    /// A browser over a pane that takes files, on another machine if asked.
+    fn window(bottom_host: &str) -> Wired {
+        let mut view = stacked(TOP);
+        for block in &mut view.windows[0].layers[0].blocks {
+            if block.block_id == TOP {
+                block.drag = true;
+                block.host_id = Some("here".to_owned());
+            } else {
+                block.drop = vec!["file".to_owned()];
+                block.host_id = Some(bottom_host.to_owned());
+            }
+        }
+        let grid = |id| Grid::filling(bounds_of(&view, id)).background(DARK);
+        let scene = Scene::new()
+            .sessions(&[("session:snap", "snap")], "session:snap")
+            .resized(WINDOW)
+            .view(view.clone())
+            .block(TOP, grid(TOP).feed(b"\x1b[?1000h\x1b[?1006ha row".to_vec()))
+            .block(BOTTOM, grid(BOTTOM));
+        let mut wired = Wired::new(scene);
+        wired.scene.send(backend::Event::Status(backend::Status::Online));
+        let _ = wired.drain();
+        wired
+    }
+
+    fn at(block: &str, col: usize, row: usize) -> Point {
+        let cell = cell_bounds(bounds_of(&stacked(TOP), block), col, row);
+        Point::new(cell.x + 2.0, cell.y + 2.0)
+    }
+
+    fn thing(kind: &str) -> Thing {
+        serde_json::from_value(serde_json::json!({"kind": kind, "name": "a.txt", "path": "/a.txt"})).unwrap()
+    }
+
+    /// One thing done with the pointer, with the app told of what came of it
+    /// before the next, as it is.
+    fn with<T>(wired: &mut Wired, hand: &mut Hand, act: impl FnOnce(&mut Pointer<'_>) -> T) -> T {
+        let mut pointer = Pointer::resume(&wired.scene, std::mem::take(hand));
+        let value = act(&mut pointer);
+        let (paused, messages) = pointer.pause();
+        *hand = paused;
+        for message in messages {
+            wired.scene.send_message(message);
+        }
+        value
+    }
+
+    /// Presses on the browser's first row and pulls.
+    fn pull(wired: &mut Wired) -> Hand {
+        let mut hand = Hand::default();
+        with(wired, &mut hand, |pointer| pointer.move_to(at(TOP, 3, 0)));
+        with(wired, &mut hand, |pointer| pointer.press());
+        assert!(mouse(&wired.drain()).is_empty(), "the press is held back");
+        with(wired, &mut hand, |pointer| pointer.move_to(at(TOP, 5, 0)));
+        assert!(wired.drain().contains(&Command::Lift { block_id: TOP.to_owned(), at: (3, 0) }));
+        hand
+    }
+
+    fn lifted(wired: &mut Wired, things: Vec<Thing>) {
+        wired.scene.send(backend::Event::Lifted { block_id: TOP.to_owned(), things });
+    }
+
+    /// The mouse events a program was sent.
+    fn mouse(sent: &[Command]) -> Vec<MouseAction> {
+        sent.iter()
+            .filter_map(|command| match command {
+                Command::Mouse { mouse, .. } => Some(mouse.action),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn drops(sent: Vec<Command>) -> Vec<Command> {
+        sent.into_iter().filter(|command| matches!(command, Command::Drop { .. })).collect()
+    }
+
+    #[test]
+    fn a_file_pulled_out_of_a_pane_lands_on_another() {
+        let mut wired = window("elsewhere");
+        let mut hand = pull(&mut wired);
+        lifted(&mut wired, vec![thing("file")]);
+        let over = with(&mut wired, &mut hand, |pointer| pointer.move_to(at(TOP, 6, 2)));
+        assert_ne!(over, Interaction::Copy);
+        with(&mut wired, &mut hand, |pointer| pointer.move_to(at(BOTTOM, 4, 2)));
+        let shape = with(&mut wired, &mut hand, |pointer| pointer.move_to(at(BOTTOM, 4, 2)));
+        assert_eq!(shape, Interaction::Copy, "it can be let go of here");
+        let render = wired.render("carried-over");
+        let accent = theme::Theme::dark().accent;
+        let edge = |block: &str| {
+            let pane = snapshot::pane_bounds(&pane_of(&stacked(TOP), block), WINDOW);
+            render.contains(Rectangle { width: 2.0, ..pane }, accent)
+        };
+        assert!(edge(BOTTOM) && !edge(TOP), "only the pane it would land on is marked");
+
+        with(&mut wired, &mut hand, |pointer| pointer.release());
+        let sent = wired.drain();
+        assert!(mouse(&sent).is_empty(), "the program it came from sees no click: {sent:?}");
+        assert!(sent.contains(&Command::FocusBlock(BOTTOM.to_owned())));
+        let landed = Command::Drop {
+            block_id: BOTTOM.to_owned(),
+            host: Some("elsewhere".to_owned()),
+            at: (4, 2),
+            things: vec![thing("file")],
+            from: Some("here".to_owned()),
+        };
+        assert_eq!(drops(sent), [landed]);
+    }
+
+    #[test]
+    fn what_a_pane_does_not_take_does_not_land_and_escape_calls_it_off() {
+        let mut wired = window("here");
+        let mut hand = pull(&mut wired);
+        lifted(&mut wired, vec![thing("directory")]);
+        with(&mut wired, &mut hand, |pointer| pointer.move_to(at(BOTTOM, 4, 2)));
+        let shape = with(&mut wired, &mut hand, |pointer| pointer.move_to(at(BOTTOM, 4, 2)));
+        assert_eq!(shape, Interaction::NoDrop);
+        with(&mut wired, &mut hand, |pointer| pointer.release());
+        assert_eq!(drops(wired.drain()), []);
+
+        let mut hand = pull(&mut wired);
+        lifted(&mut wired, vec![thing("file")]);
+        with(&mut wired, &mut hand, |pointer| pointer.move_to(at(BOTTOM, 4, 2)));
+        wired.press_named(Code::Escape, Named::Escape, Modifiers::empty());
+        with(&mut wired, &mut hand, |pointer| pointer.release());
+        let sent = wired.drain();
+        assert!(!sent.iter().any(|command| matches!(command, Command::Key { .. })), "{sent:?}");
+        assert_eq!(drops(sent), []);
+    }
+
+    /// Let go before the pane has said what is there: it lands once it does.
+    #[test]
+    fn a_quick_drag_waits_for_its_answer() {
+        let mut wired = window("here");
+        let mut hand = pull(&mut wired);
+        with(&mut wired, &mut hand, |pointer| pointer.move_to(at(BOTTOM, 4, 2)));
+        with(&mut wired, &mut hand, |pointer| pointer.release());
+        assert_eq!(drops(wired.drain()), []);
+        lifted(&mut wired, vec![thing("file")]);
+        assert_eq!(drops(wired.drain()).len(), 1);
+    }
+
+    #[test]
+    fn a_press_that_drags_nothing_is_the_programs_after_all() {
+        let mut wired = window("here");
+        let mut hand = Hand::default();
+        with(&mut wired, &mut hand, |pointer| pointer.move_to(at(TOP, 3, 0)));
+        with(&mut wired, &mut hand, |pointer| pointer.press());
+        with(&mut wired, &mut hand, |pointer| pointer.release());
+        assert_eq!(mouse(&wired.drain()), [MouseAction::Press, MouseAction::Release], "a click");
+
+        let mut hand = pull(&mut wired);
+        lifted(&mut wired, Vec::new());
+        with(&mut wired, &mut hand, |pointer| pointer.move_to(at(TOP, 7, 1)));
+        with(&mut wired, &mut hand, |pointer| pointer.release());
+        let sent = mouse(&wired.drain());
+        assert_eq!(sent, [MouseAction::Press, MouseAction::Motion, MouseAction::Release]);
+    }
+
+    #[test]
+    fn files_from_the_desktop_land_where_they_are_let_go_of() {
+        let mut wired = window("here");
+        let item = Item { path: "/no/such/a.txt".into(), directory: false };
+        let dropped = |at, items| Message::DesktopDrag(desktop_drag::Event::Dropped { at, items });
+        wired.scene.send_message(dropped(at(BOTTOM, 1, 1), vec![item.clone()]));
+        let sent = drops(wired.drain());
+        assert!(
+            matches!(&sent[..], [Command::Drop { block_id, from: None, at: (1, 1), .. }] if block_id == BOTTOM),
+            "{sent:?}"
+        );
+        wired.scene.send_message(dropped(at(TOP, 1, 1), vec![item]));
+        assert_eq!(drops(wired.drain()), [], "a pane that takes no files");
+
+        wired.scene.send_message(dropped(at(BOTTOM, 1, 1), Vec::new()));
+        let (_, _, told) = wired.scene.act("nothing-dropped", |ui| ui.find("Nothing was dropped").is_ok());
+        assert!(told);
+    }
+}

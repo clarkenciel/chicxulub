@@ -163,7 +163,8 @@ The server parses both Rex escape-sequence protocols itself, so the client reads
 | Title and working directory | `title`, `pwd` | Pane and tab labels |
 | Listening ports | `ports`, then `ports_changed` | Links to dev servers running in the terminal |
 | Clipboard writes | `clipboard_written` event, `clipboard_read` | Copies text a program sent with OSC 52 to the system clipboard |
-| File drop and download | `upload_begin`, `download_begin`, `rex.data.bytes.v1` streams | Drag a file onto a pane to upload it; the terminal types its path |
+| File drop and download | The block's own `drag` and `drop` methods; later `rex.data.bytes.v1` streams | Drag a file from the desktop, or out of the file browser, onto any pane that takes it; a terminal types its path. Copying between machines, and dragging out to the desktop, are still to come |
+| Opening files | `session.open_items` | "Open in new pane" and "Open with…" on a path or file link, and "Open File…" in the palette |
 | Lua prompts | `client_prompt_requested`, `client.reply` | Text-input and pick prompts that `rex.ui` actions ask for (needs control API revision 17) |
 | Undo close | `client.undo_close` | Brings back a pane, window or session closed in the last minute |
 

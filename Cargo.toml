@@ -20,6 +20,9 @@ rio-graphics = "0.5.32"
 rio-vt = { version = "0.5.32", features = ["graphics"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# iced's clipboard on Wayland, which is where files dragged from the desktop have
+# to be heard of. It is the copy in vendor/, whose CHICXULUB.md says why.
+smithay-clipboard = "0.7.3"
 tokio = { version = "1", features = [
   "rt-multi-thread", "macros", "net", "io-util", "sync", "time", "signal",
 ] }
@@ -32,3 +35,6 @@ iced_test = "0.14.0"
 # The headless snapshot suite. It renders the real widget tree through
 # `iced_test`, so it needs a renderer; `checks.unit` must not depend on one.
 snapshots = []
+
+[patch.crates-io]
+smithay-clipboard = { path = "vendor/smithay-clipboard" }

@@ -4,10 +4,12 @@
 pub mod backend;
 pub mod blockinfo;
 pub mod capture;
+pub mod carry;
 pub mod components;
 pub mod control;
 pub mod creators;
 pub mod data;
+pub mod desktop_drag;
 pub mod http;
 pub mod icons;
 pub mod keymap;

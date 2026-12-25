@@ -6,6 +6,7 @@
 
 use crate::actions::{self, Action, Direction};
 use crate::blockinfo::BlockInfo;
+use crate::carry::Thing;
 use crate::control::{CallResult, ControlClient, ControlConnection};
 use crate::creators::{Creators, SHELL_FLAVOR};
 use crate::data::{
@@ -121,6 +122,12 @@ pub enum Command {
     /// around it: the server runs `client.key` and `client.action` one at a
     /// time, in order, and `block.method` doesn't wait in that line.
     ServerAction { action: String, args: Option<Value>, origin: Origin },
+    /// Ask a block what can be dragged from a cell of it. The answer is
+    /// [`Event::Lifted`].
+    Lift { block_id: String, at: (u32, u32) },
+    /// Drop things on a cell of a block. `host` is the machine the block is
+    /// on, and `from` the one the things are on: `None` for this one.
+    Drop { block_id: String, host: Option<String>, at: (u32, u32), things: Vec<Thing>, from: Option<String> },
     /// Name the session being shown. The text is whatever was typed; it is
     /// made acceptable here, where it is sent.
     RenameSession(String),
@@ -198,6 +205,9 @@ pub enum Event {
     /// What the server can make blocks of. Sent at every attach, and again
     /// when a plugin is added, crashes or comes back.
     Creators(Arc<Creators>),
+    /// What a block said can be dragged from where it was asked, which is
+    /// often nothing.
+    Lifted { block_id: String, things: Vec<Thing> },
     /// Something the person asked for was refused, or could not be done.
     /// `what` says what they asked for, and `why` is a sentence to show.
     Refused { what: String, why: String },
@@ -1699,6 +1709,82 @@ impl Backend {
         self.split(beside, Direction::Auto, json!({ "block": block })).await
     }
 
+    fn block_method(&self, block_id: &str, method: &str, args: Value) -> Value {
+        json!({ "session_id": self.session_id, "block_id": block_id, "method": method, "args": args })
+    }
+
+    /// Asks a block what is under a cell, to be dragged. Nothing being there
+    /// is an ordinary answer.
+    fn lift(&self, block_id: String, (x, y): (u32, u32), output: &Output) {
+        let call = self.block_method(&block_id, "drag", json!({ "at": { "x": x, "y": y } }));
+        let control = self.control.clone();
+        let mut output = output.clone();
+        tokio::spawn(async move {
+            let things = match control.call("block.method", call).await {
+                Ok(answer) => answer
+                    .payload
+                    .get("items")
+                    .cloned()
+                    .and_then(|items| serde_json::from_value::<Option<Vec<Thing>>>(items).ok().flatten())
+                    .unwrap_or_default(),
+                Err(error) => {
+                    let what = "That can't be dragged".to_owned();
+                    let _ = output.send(Event::Refused { what, why: reason(&error) }).await;
+                    Vec::new()
+                }
+            };
+            let _ = output.send(Event::Lifted { block_id, things }).await;
+        });
+    }
+
+    /// Drops things on a block. Left to a task: a copy into a folder may take
+    /// a while to be answered.
+    fn drop_things(
+        &self,
+        block_id: String,
+        host: Option<String>,
+        (x, y): (u32, u32),
+        things: Vec<Thing>,
+        from: Option<String>,
+        output: &Output,
+    ) {
+        let what = match things.as_slice() {
+            [only] if !only.name.is_empty() => format!("{} wasn't dropped", only.name),
+            _ => "Nothing was dropped".to_owned(),
+        };
+        let control = self.control.clone();
+        let mut output = output.clone();
+        let call = |things: Vec<Value>| {
+            self.block_method(&block_id, "drop", json!({ "at": { "x": x, "y": y }, "items": things }))
+        };
+        // Both are made here, since which it is takes a question to settle.
+        let give = |same: bool| call(things.iter().map(|thing| thing.to_drop(same)).collect());
+        let (with_paths, without) = (give(true), give(false));
+        tokio::spawn(async move {
+            let from = match from {
+                // This machine is the server's, since every endpoint is a
+                // socket on it, so its id is the server's to say.
+                None => control
+                    .call("server.status", json!({}))
+                    .await
+                    .ok()
+                    .and_then(|status| Some(status.payload.get("host_id")?.as_str()?.to_owned())),
+                from => from,
+            };
+            let same = host.is_some() && host == from;
+            let why = match control.call("block.method", if same { with_paths } else { without }).await {
+                // The block wants the content sent, for something it can't
+                // read where it is.
+                Ok(answer) if answer.payload["send"].as_array().is_some_and(|send| !send.is_empty()) => {
+                    "The pane can't read it from where it is, and chicxulub can't send a copy yet.".to_owned()
+                }
+                Ok(_) => return,
+                Err(error) => reason(&error),
+            };
+            let _ = output.send(Event::Refused { what, why }).await;
+        });
+    }
+
     /// Opens an item in a new pane. Left to a task: a block may take seconds
     /// to accept it, and the server doesn't hold later requests back for it.
     fn open_item(&self, item: Item, opener: Option<String>, with: Option<String>, output: &Output) {
@@ -2585,6 +2671,14 @@ impl Backend {
                     let _ = output.send(Event::Refused { what, why: reason(error) }).await;
                 }
                 result
+            }
+            Command::Lift { block_id, at } => {
+                self.lift(block_id, at, output);
+                Ok(())
+            }
+            Command::Drop { block_id, host, at, things, from } => {
+                self.drop_things(block_id, host, at, things, from, output);
+                Ok(())
             }
             Command::OpenItem { item, beside, with } => {
                 self.open_item(item, beside.or(focused), with, output);

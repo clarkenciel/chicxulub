@@ -144,6 +144,8 @@ impl Item {
     }
 }
 
+// A menu has a dozen rows, so the room a separator wastes doesn't matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Row {
     Item(Item),

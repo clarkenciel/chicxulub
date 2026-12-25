@@ -26,6 +26,7 @@ use iced::{Color, Element, Event, Length, Pixels, Point, Rectangle, Renderer, Si
 use rio_vt::ansi::CursorShape;
 use rio_vt::ansi::graphics::KITTY_PLACEHOLDER;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Hack's advance, from its own `hmtx` table: 1233 units of a 2048-unit em.
@@ -114,6 +115,7 @@ struct State {
     /// The cell of the last move sent to the program, so a move within one
     /// cell is not sent again.
     reported_cell: Option<(u32, u32)>,
+    lift: Option<Lift>,
 }
 
 /// Draws one block's grid, and turns a click or the wheel over it into
@@ -136,7 +138,28 @@ pub(crate) struct GridBody<'a> {
     /// Draw only: no click, wheel or key reaches the block, nor a selection
     /// starts. The popup's preview.
     pub read_only: bool,
+    /// Whether the block says things can be dragged out of it.
+    pub drags: bool,
+    /// The last try at a drag that a block had nothing for, by the number it
+    /// was asked with.
+    pub nothing_lifted: Option<u64>,
 }
+
+/// A press on a block that things can be dragged out of, held back until it is
+/// known to be a click or a drag: a program sent the press would act on it.
+#[derive(Debug, Clone, Copy)]
+struct Lift {
+    from: Point,
+    /// The number the block was asked with, once the pointer had moved.
+    asked: Option<u64>,
+}
+
+/// How far the pointer goes with the button held before it is a drag.
+const DRAG_STARTS: f32 = 4.0;
+
+/// The next number to ask a block with. One count for the whole client, so an
+/// answer is never taken for another pane's.
+static LIFTS: AtomicU64 = AtomicU64::new(0);
 
 impl<'a> From<GridBody<'a>> for Element<'a, Message> {
     fn from(grid: GridBody<'a>) -> Self {
@@ -230,6 +253,46 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
         }
 
         let bounds = layout.bounds();
+        // A press that may be the start of a drag is followed wherever the
+        // pointer goes. Once it is known not to be one, it is made after all,
+        // where it was, and the event goes on below as for any press.
+        if let Some(lift) = &mut state.lift {
+            let nothing = lift.asked.is_some() && lift.asked == self.nothing_lifted;
+            match event {
+                Event::Mouse(mouse::Event::CursorMoved { position }) if !nothing => {
+                    if lift.asked.is_some() {
+                        shell.publish(Message::LiftMoved(*position));
+                    } else if position.distance(lift.from) >= DRAG_STARTS {
+                        let number = LIFTS.fetch_add(1, Ordering::Relaxed);
+                        lift.asked = Some(number);
+                        let cell = self.report_cell(lift.from, bounds);
+                        shell.publish(Message::Lift {
+                            block_id: self.block_id.clone(),
+                            number,
+                            cell,
+                            at: *position,
+                        });
+                    }
+                    shell.capture_event();
+                    return;
+                }
+                Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) if !nothing && lift.asked.is_some() => {
+                    state.lift = None;
+                    shell.publish(Message::LiftDropped);
+                    shell.capture_event();
+                    return;
+                }
+                Event::Mouse(
+                    mouse::Event::CursorMoved { .. } | mouse::Event::ButtonReleased(mouse::Button::Left),
+                ) => {
+                    let from = lift.from;
+                    state.lift = None;
+                    self.press_left(state, from, bounds, shell);
+                }
+                _ => {}
+            }
+        }
+
         // A button the program was sent goes on being the program's past the
         // pane's edge: its moves and its release go to the program, wherever
         // the pointer is, until the last held button comes up.
@@ -315,34 +378,13 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
                 if self.screen.is_none() {
                     return;
                 }
-                if self.program_has_mouse(state) {
-                    self.report_press(state, cursor, bounds, MouseButton::Left, shell);
+                let Some(position) = cursor.position() else { return };
+                if self.drags && !state.modifiers.shift() {
+                    state.lift = Some(Lift { from: position, asked: None });
+                    shell.capture_event();
                     return;
                 }
-                let Some(position) = cursor.position() else { return };
-                let (col, row, right, _) = self.locate(position, bounds);
-
-                let now = Instant::now();
-                let count = match state.last_press {
-                    Some((at, last_col, last_row, count))
-                        if now.duration_since(at) < MULTI_CLICK
-                            && (last_col, last_row) == (col, row) =>
-                    {
-                        count % 3 + 1
-                    }
-                    _ => 1,
-                };
-                state.last_press = Some((now, col, row, count));
-
-                let op = match count {
-                    1 if state.modifiers.shift() => SelectOp::Extend { col, row, right },
-                    1 => SelectOp::Start { kind: SelectKind::Simple, col, row, right },
-                    2 => SelectOp::Start { kind: SelectKind::Word, col, row, right },
-                    _ => SelectOp::Start { kind: SelectKind::Line, col, row, right },
-                };
-                state.dragging = true;
-                shell.publish(Message::Select { block_id: self.block_id.clone(), op });
-                shell.capture_event();
+                self.press_left(state, position, bounds, shell);
             }
             // The wheel goes to the pane under the pointer, focused or not,
             // the way every other terminal does it.
@@ -364,7 +406,8 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle))
                 if self.program_has_mouse(state) =>
             {
-                self.report_press(state, cursor, bounds, MouseButton::Middle, shell);
+                let Some(position) = cursor.position() else { return };
+                self.report_press(state, position, bounds, MouseButton::Middle, shell);
             }
             // A move with nothing held, for a program that wants every move
             // (mode 1003). One that wants only presses and drags is not sent
@@ -413,6 +456,38 @@ impl GridBody<'_> {
         self.screen.is_some_and(|screen| screen.mouse_reporting) && !state.modifiers.shift()
     }
 
+    /// The left button going down at a place in the grid: the program's, or the
+    /// start of a selection.
+    fn press_left(&self, state: &mut State, position: Point, bounds: Rectangle, shell: &mut Shell<'_, Message>) {
+        if self.program_has_mouse(state) {
+            self.report_press(state, position, bounds, MouseButton::Left, shell);
+            return;
+        }
+        let (col, row, right, _) = self.locate(position, bounds);
+
+        let now = Instant::now();
+        let count = match state.last_press {
+            Some((at, last_col, last_row, count))
+                if now.duration_since(at) < MULTI_CLICK
+                    && (last_col, last_row) == (col, row) =>
+            {
+                count % 3 + 1
+            }
+            _ => 1,
+        };
+        state.last_press = Some((now, col, row, count));
+
+        let op = match count {
+            1 if state.modifiers.shift() => SelectOp::Extend { col, row, right },
+            1 => SelectOp::Start { kind: SelectKind::Simple, col, row, right },
+            2 => SelectOp::Start { kind: SelectKind::Word, col, row, right },
+            _ => SelectOp::Start { kind: SelectKind::Line, col, row, right },
+        };
+        state.dragging = true;
+        shell.publish(Message::Select { block_id: self.block_id.clone(), op });
+        shell.capture_event();
+    }
+
     /// The cell a pointer position is over, as the program counts cells: from
     /// 0 at the top-left of the screen, clamped to it.
     fn report_cell(&self, position: Point, bounds: Rectangle) -> (u32, u32) {
@@ -437,12 +512,11 @@ impl GridBody<'_> {
     fn report_press(
         &self,
         state: &mut State,
-        cursor: Cursor,
+        position: Point,
         bounds: Rectangle,
         button: MouseButton,
         shell: &mut Shell<'_, Message>,
     ) {
-        let Some(position) = cursor.position() else { return };
         let cell = self.report_cell(position, bounds);
         state.reporting.set(button, true);
         state.reported_cell = Some(cell);

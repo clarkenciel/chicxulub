@@ -159,6 +159,13 @@ pub struct BlockInfo {
     /// Why the block can't be used right now. `None` while it can.
     #[serde(default)]
     pub availability: Option<Availability>,
+    /// Whether things can be dragged out of it.
+    #[serde(default)]
+    pub drag: bool,
+    /// What can be dropped on it: kinds of thing, such as `file`, and media
+    /// types.
+    #[serde(default, deserialize_with = "null_as_empty")]
+    pub drop: Vec<String>,
 }
 
 /// Why a block can't be used, as the server says it: its plugin crashed, or

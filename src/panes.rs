@@ -129,6 +129,13 @@ pub fn body_padding() -> Padding {
     }
 }
 
+/// Where a pane's grid starts, from the pane's own corner.
+pub fn grid_origin(zoomed: bool) -> iced::Vector {
+    let frame = if zoomed { FRAME_ZOOMED } else { FRAME };
+    let pad = body_padding();
+    iced::Vector::new(frame + pad.left, frame + metrics::PANE_HEADER_HEIGHT + pad.top)
+}
+
 /// The area a pane's grid gets: its rectangle less the frame, the header and
 /// the body padding. What the server has to be told the size is.
 pub fn grid_area(rect: Rectangle, zoomed: bool) -> Size {
@@ -1147,6 +1154,10 @@ pub(crate) struct Panes<'a> {
     pub scroll: &'a HashMap<String, f32>,
     /// The pane the pointer is over.
     pub hover: Option<&'a str>,
+    /// The pane that would take what is being dragged, were it let go of.
+    pub landing: Option<&'a str>,
+    /// The try at a drag that its pane had nothing for.
+    pub nothing_lifted: Option<u64>,
     /// This client's own ID, and what each client calls itself.
     pub client: Option<&'a str>,
     pub labels: &'a HashMap<String, String>,
@@ -1291,9 +1302,8 @@ impl<'a> Panes<'a> {
         };
         let head = menu::context(head, Target::PaneHeader(id.clone()));
 
-        let instead = window
-            .and_then(|window| window.block(&pane.block_id))
-            .and_then(|block| instead_of(block, self.server_newer));
+        let described = window.and_then(|window| window.block(&pane.block_id));
+        let instead = described.and_then(|block| instead_of(block, self.server_newer));
         let body: Element<_> = match instead {
             Some(lines) => notice(&pane.block_id, lines),
             None => GridBody {
@@ -1305,6 +1315,8 @@ impl<'a> Panes<'a> {
                 staged_hover: self.staged_link_hover && pane.focused,
                 owned: None,
                 read_only: false,
+                drags: described.is_some_and(|block| block.drag),
+                nothing_lifted: self.nothing_lifted,
             }
             .into(),
         };
@@ -1314,15 +1326,17 @@ impl<'a> Panes<'a> {
             .height(Length::Fill);
 
         let content = column![head, body].width(Length::Fill).height(Length::Fill);
+        let landing = self.landing == Some(pane.block_id.as_str());
         let framed: Element<_> = if pane.zoomed {
             // `border-style: double`, which iced has no such thing as: two
             // 1px `fg` lines with a 1px gap between, as two nested borders.
+            let line = if landing { tokens.accent } else { tokens.fg };
             let inner = container(content)
                 .padding(1.0)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .style(move |_| container::Style {
-                    border: Border { color: rgb(tokens.fg), width: 1.0, radius: 7.0.into() },
+                    border: Border { color: rgb(line), width: 1.0, radius: 7.0.into() },
                     ..container::Style::default()
                 });
             container(inner)
@@ -1332,7 +1346,7 @@ impl<'a> Panes<'a> {
                 .style(move |_| container::Style {
                     background: Some(Background::Color(rgb(tokens.term_bg))),
                     border: Border {
-                        color: rgb(tokens.fg),
+                        color: rgb(line),
                         width: 1.0,
                         radius: metrics::RADIUS_PANE.into(),
                     },
@@ -1340,7 +1354,9 @@ impl<'a> Panes<'a> {
                 })
                 .into()
         } else {
-            let (color, width) = if pane.focused || floating {
+            let (color, width) = if landing {
+                (tokens.accent, 2.0)
+            } else if pane.focused || floating {
                 (tokens.fg, 2.0)
             } else {
                 (tokens.line, 1.0)

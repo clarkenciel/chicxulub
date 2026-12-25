@@ -316,3 +316,64 @@ fn a_file_opens_beside_a_pane_in_the_servers_choice_of_block_or_ones_own() {
     });
     let _ = std::fs::remove_dir_all(&folder);
 }
+
+/// The file browser says what is on a row, and what it says can be dropped on
+/// a terminal, which pastes its path, and on the viewer, which shows it.
+#[test]
+#[ignore = "needs a rex binary; run with --ignored"]
+fn a_file_goes_from_the_browser_to_other_blocks() {
+    let server = plugin_server();
+    let folder = std::env::temp_dir().join(format!("chicxulub-carry-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).expect("a folder");
+    std::fs::write(folder.join("my notes.txt"), "what the notes say\n").expect("a file");
+    run(async {
+        let mut client = Harness::start(&server.endpoint);
+        client.wait_until("a pane", |client| client.grids.len() == 1).await;
+        let options = format!(r#"{{"working_dir":"{}"}}"#, folder.display());
+        server.rex(&["block", "new", "com.superlogical.fs.browser", &options]);
+        client.wait_until("the browser", |client| client.text().contains("my notes.txt")).await;
+        let block = |client: &Harness, flavor: &str| {
+            let window = client.view.as_ref()?.active_window()?;
+            let panes = window.panes();
+            let mut blocks = panes.iter().filter_map(|pane| window.block(&pane.block_id));
+            blocks.find(|block| block.flavor.as_deref() == Some(flavor)).cloned()
+        };
+        let browser = block(&client, "com.superlogical.fs.browser").expect("the browser");
+        assert!(browser.drag, "{browser:?}");
+
+        // The heading has nothing to drag, and the row under it has the file.
+        client.send(Command::Lift { block_id: browser.block_id.clone(), at: (4, 0) });
+        client.wait_until("an answer", |client| client.lifted.is_some()).await;
+        assert_eq!(client.lifted.take().expect("an answer"), []);
+        client.send(Command::Lift { block_id: browser.block_id.clone(), at: (4, 1) });
+        client.wait_until("the file", |client| client.lifted.is_some()).await;
+        let things = client.lifted.take().expect("the file");
+        assert_eq!((things.len(), things[0].name.as_str()), (1, "my notes.txt"));
+
+        let onto = |block: &chicxulub::session::BlockInfo, things: Vec<_>, from: Option<String>| Command::Drop {
+            block_id: block.block_id.clone(),
+            host: block.host_id.clone(),
+            at: (0, 0),
+            things,
+            from,
+        };
+        let terminal = block(&client, "com.superlogical.terminal.shell").expect("the terminal");
+        assert!(terminal.drop.iter().any(|kind| kind == "file"), "{terminal:?}");
+        client.send(onto(&terminal, things.clone(), browser.host_id.clone()));
+        client.wait_until("the path", |client| client.text().contains("notes.txt'") || client.text().contains("my\\ notes")).await;
+
+        // From the desktop, the machine is the server's own.
+        client.send(Command::NewBlock("com.superlogical.viewer.file".to_owned()));
+        client.wait_until("the viewer", |client| block(client, "com.superlogical.viewer.file").is_some()).await;
+        let viewer = block(&client, "com.superlogical.viewer.file").expect("the viewer");
+        client.send(onto(&viewer, things.clone(), None));
+        client.wait_until("the file", |client| client.text().contains("what the notes say")).await;
+        assert_eq!(client.refused, [] as [String; 0]);
+
+        // One whose content would have to be sent says so.
+        client.send(onto(&viewer, things, Some("another machine".to_owned())));
+        client.wait_until("the refusal", |client| client.refused.len() == 1).await;
+        assert!(client.refused[0].starts_with("my notes.txt wasn't dropped: "), "{:?}", client.refused);
+    });
+    let _ = std::fs::remove_dir_all(&folder);
+}

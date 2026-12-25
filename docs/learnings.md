@@ -19,6 +19,33 @@ repeat them.
 
 ---
 
+## 2026-12-24 — On Wayland, a drag is told only to the first data device a program makes
+
+**What we found.** winit 0.30 reports no file drags on Wayland; only its X11 half does. Listening on
+winit's own connection with a second `wl_data_device` hears nothing either: KWin 6.6 tells a drag to
+the first data device the client made, and iced's clipboard always makes that one.
+
+**Why it matters.** Nothing fails. The compositor shows "can't drop here" and the listener is silent,
+though it does hear the clipboard change.
+
+**What changed.** `vendor/smithay-clipboard` is the clipboard crate with a hook that passes drags on,
+put in place with `[patch.crates-io]`; `src/desktop_drag.rs` listens through it. Its `CHICXULUB.md`
+says when it can go. A drop must not be answered with `finish` unless an action was agreed on: that
+is a protocol error, and it closes the whole window.
+
+## 2026-12-24 — A layer that comes and goes makes every widget under it forget
+
+**What we found.** Dragging a file out of a pane showed its name beside the pointer in a layer added
+for the drag. The release then did nothing. Wrapping the screen in one more `stack!` changes the
+shape of the widget tree, so iced starts every widget below it afresh, and the grid no longer knew
+that the button was held.
+
+**Why it matters.** The first message of a drag is what adds the layer, so every drag was lost, and
+a test that draws one view and stops can't see it.
+
+**What changed.** The layer is always there, empty when nothing is dragged. The pointer tests can now
+carry what widgets remember from one view to the next (`Hand` in `tests/common/snapshot.rs`).
+
 ## 2026-12-24 — Raw pixels in the opening snapshot can hide the message that ends it
 
 **What we found.** The stream's opening snapshot carries every picture as uncompressed pixels. The

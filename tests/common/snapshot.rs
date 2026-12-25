@@ -943,6 +943,13 @@ pub fn window_ground() -> Rgb {
 // The pointer
 // ---------------------------------------------------------------------------
 
+/// A pointer between two views of the app, and what the widgets remember.
+#[derive(Default)]
+pub struct Hand {
+    cache: iced_test::runtime::user_interface::Cache,
+    cursor: iced::mouse::Cursor,
+}
+
 /// The UI held open with a pointer in it, to ask what the pointer looks like
 /// and to feed it a drag, event by event.
 ///
@@ -957,6 +964,12 @@ pub struct Pointer<'a> {
 
 impl<'a> Pointer<'a> {
     pub fn new(scene: &'a Scene) -> Self {
+        Self::resume(scene, Hand::default())
+    }
+
+    /// Goes on from where another left off: what the widgets remember is kept,
+    /// as it is in the app when a message changes the view under the pointer.
+    pub fn resume(scene: &'a Scene, hand: Hand) -> Self {
         use iced::advanced::renderer::Headless;
         let mut renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
             iced::Font::DEFAULT,
@@ -967,10 +980,15 @@ impl<'a> Pointer<'a> {
         let ui = iced_test::runtime::UserInterface::build(
             scene.app().view(),
             WINDOW,
-            iced_test::runtime::user_interface::Cache::default(),
+            hand.cache,
             &mut renderer,
         );
-        Self { ui, renderer, cursor: iced::mouse::Cursor::Unavailable, messages: Vec::new() }
+        Self { ui, renderer, cursor: hand.cursor, messages: Vec::new() }
+    }
+
+    /// What it takes to go on later, and the messages so far.
+    pub fn pause(self) -> (Hand, Vec<Message>) {
+        (Hand { cache: self.ui.into_cache(), cursor: self.cursor }, self.messages)
     }
 
     /// Moves the pointer, as the windowing system does: the position and the

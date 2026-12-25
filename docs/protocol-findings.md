@@ -319,6 +319,24 @@ The file viewer also sends its whole picture again after its `reload` method, no
 has room for. A resize only places the picture again, by ID. Nothing makes an ordinary shell program
 send its picture twice.
 
+## Opening and dragging files (rex 1.1.0-preview.4)
+
+- `session.open_items` opens files and folders beside a block. Without `with` the server picks the
+  flavor, by its `open` claims and the person's own `open.handlers`. `block_creator.list` gives each
+  flavor's claims as `open: [{types: ["*/*"], rank: "fallback"}]`; only the viewer has one by
+  default. A folder's type is `inode/directory`.
+- A block says in the view what it takes part in: `drag: true`, and `drop: ["file", "directory",
+  "text/plain"]`. An entry without a slash is a kind of item, and one with a slash is a media type.
+- `drag` (through `block.method`, `{"at": {"x", "y"}}`) answers with the items under a cell, or with
+  none. `drop` takes them. Their `path` goes along only when both blocks have the same `host_id`; for
+  a file from the desktop, that is the server's own, from `server.status`. An item's `ref` is never
+  passed on.
+- `drop` may answer with `send`, naming items whose content it wants over `rex.data.bytes.v1`.
+  chicxulub doesn't send any yet, and says so. On one machine that only happens for a file the block
+  can't read.
+- A `drag` block gets no press until chicxulub knows whether it is a click or a drag, since the file
+  browser would act on the press.
+
 ## Consequences for the design
 
 1. **The terminal core needs a pre-parser in front of rio-vt.** It splits the stream into the

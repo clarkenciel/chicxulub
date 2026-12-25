@@ -61,7 +61,7 @@ enum Command {
         #[arg(long, value_name = "MS", default_value = "2500")]
         screenshot_after: u64,
         /// Open a panel before the screenshot: `palette`, `palette:QUERY`,
-        /// `settings`, `rename`, `pick` or `input` (a demo prompt), or raise
+        /// `settings`, `rename`, `open-file`, `pick` or `input` (a demo prompt), or raise
         /// notices 1.5s in: `notice` (a restart), `danger` (connection lost),
         /// `notices` (both) or `tray` (both, the tray open), or a right-click
         /// menu 1.5s in: `menu:pane`, `menu:pane-edge`, `menu:header`,

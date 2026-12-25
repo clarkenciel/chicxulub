@@ -30,7 +30,7 @@ pub fn tokens() -> Tokens {
     Tokens::dark()
 }
 
-fn rgb(rgb: crate::terminal::Rgb) -> Color {
+pub(crate) fn rgb(rgb: crate::terminal::Rgb) -> Color {
     theme::color(rgb)
 }
 

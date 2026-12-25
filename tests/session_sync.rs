@@ -100,6 +100,7 @@ impl Harness {
             | Ok(Some(Event::Prompt(_)))
             | Ok(Some(Event::Creators(_)))
             | Ok(Some(Event::Refused { .. }))
+            | Ok(Some(Event::Lifted { .. }))
             | Ok(Some(Event::Preview { .. }))
             | Ok(Some(Event::PromptEnded { .. }))
             | Ok(Some(Event::Clipboard(_))) => {}
