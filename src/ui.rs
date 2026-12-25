@@ -1057,6 +1057,10 @@ impl App {
                 self.prune_info();
             }
             Message::Backend(backend::Event::Block { block_id, shared }) => {
+                // Its stream has been read since before now, and a redraw it asked
+                // for then found no block here. Clear before copying, as for a
+                // redraw, or it never asks again.
+                shared.clear_dirty();
                 let screen = shared
                     .terminal
                     .lock()
@@ -1076,6 +1080,7 @@ impl App {
             }
             Message::Backend(backend::Event::Preview { block_id, shared }) => match shared {
                 Some(shared) => {
+                    shared.clear_dirty();
                     let screen = shared.terminal.lock().map(|terminal| terminal.screen()).unwrap_or_else(|_| blank_screen());
                     self.preview = Some((block_id, BlockView { shared, screen }));
                 }
@@ -5468,6 +5473,28 @@ mod tests {
         assert!(app.state_dirty);
         let _ = app.update(Message::CloseRequested);
         assert!(!app.state_dirty, "and does not keep asking to");
+    }
+
+    /// A stream is read from the moment it opens, which is before the UI has
+    /// heard of its block. A redraw that arrives that early must not be the
+    /// last one.
+    #[test]
+    fn a_block_that_drew_before_it_was_announced_keeps_redrawing() {
+        let mut rig = Rig::with_sessions();
+        let shared = Arc::new(backend::Shared::new(crate::terminal::Terminal::new(80, 24)));
+        let (mut output, mut events) = iced::futures::channel::mpsc::channel(8);
+        let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        let mut print = |bytes: &[u8]| {
+            shared.terminal.lock().unwrap().feed(bytes);
+            runtime.block_on(backend::mark_dirty(&shared, "b1", &mut output));
+        };
+
+        print(b"$ ");
+        rig.send(Message::Backend(events.try_recv().expect("a redraw")));
+        rig.send(Message::Backend(backend::Event::Block { block_id: "b1".to_owned(), shared: Arc::clone(&shared) }));
+        print(b"ls");
+
+        rig.send(Message::Backend(events.try_recv().expect("the typing is drawn")));
     }
 
     /// A block whose program has turned on SGR mouse reporting, on the

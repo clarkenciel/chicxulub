@@ -3183,7 +3183,7 @@ async fn stream_task(mut task: StreamTask) {
 ///
 /// One redraw in flight at a time, so a busy program can't outrun the UI or
 /// make a stream task wait on it.
-async fn mark_dirty(shared: &Shared, block_id: &str, output: &mut Output) {
+pub(crate) async fn mark_dirty(shared: &Shared, block_id: &str, output: &mut Output) {
     if !shared.dirty.swap(true, Ordering::AcqRel) {
         let _ = output.send(Event::Redraw { block_id: block_id.to_owned() }).await;
     }
