@@ -243,7 +243,7 @@ The wire formats are the main unknown: the server's method reference describes w
 - [x] What `rex.data.terminal.v1` carries. Settled, and not what was assumed: a Ghostty snapshot, then VT bytes, with Rex's messages interleaved as APC sequences. See the stream entry in [learnings.md](./learnings.md).
 - [x] The payload shapes of `mouse` and `wheel` events for `block.event`. Recovered by probing a live server; written down in [protocol-findings.md](./protocol-findings.md).
 - [x] The full list of events and their fields. Block events are in `block_creator.list` under `api.events`, not in the method reference.
-- [ ] Whether the stream forwards Kitty graphics, and whether to render them with rio-vt's image events later.
+- [x] Whether the stream forwards Kitty graphics, and whether to render them. It does, and they are drawn; see open question 5 in [protocol-findings.md](./protocol-findings.md).
 
 **Risks:**
 

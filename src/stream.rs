@@ -1,7 +1,8 @@
 //! Splitting a `rex.data.terminal.v1` stream into its three parts.
 //!
 //! The stream is not raw VT bytes. It starts with a snapshot in Ghostty's
-//! snapshot format, which rio-vt cannot read, and carries Rex's own messages
+//! snapshot format, of which only the pictures are any use here (see
+//! [`crate::ghostty`]), and carries Rex's own messages
 //! as APC sequences mixed into the program's output:
 //!
 //! ```text
@@ -12,9 +13,14 @@
 //! real message from a look-alike a program printed, so a sequence whose nonce
 //! doesn't match is passed through to the emulator untouched.
 //!
-//! The snapshot has no announced length. The server sends a `resize` message
-//! right after it, so the first well-nonced `rex1` sequence is the boundary.
+//! The snapshot has no announced length, but its records say how long they are
+//! and one of them is the last. A snapshot whose framing this doesn't know ends
+//! at the `resize` message the server sends right after it: the first
+//! well-nonced `rex1` sequence. That is the poorer way to find it, since a
+//! picture's raw pixels can hold the two bytes that begin a sequence and hide
+//! the message behind them.
 
+use crate::ghostty::{Reader, Saved};
 use serde::Deserialize;
 
 /// APC starts with `ESC _`.
@@ -29,9 +35,10 @@ const MAX_APC_BYTES: usize = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum TerminalItem {
-    /// Part of the leading Ghostty snapshot. rio-vt cannot read it: discard it
-    /// and seed the grid from `com.superlogical.terminal.format` instead.
-    SnapshotChunk(Vec<u8>),
+    /// A picture out of the leading Ghostty snapshot, or a place one is shown.
+    /// The rest of the snapshot is dropped, and the grid is seeded from
+    /// `com.superlogical.terminal.format` instead.
+    Saved(Saved),
     /// Bytes for the emulator, including any APC sequence a program printed.
     Vt(Vec<u8>),
     /// One of Rex's own messages.
@@ -92,25 +99,41 @@ pub struct ChildExited {
 pub struct TerminalStream {
     nonce: u64,
     in_snapshot: bool,
+    /// Follows the snapshot, until it ends or stops making sense.
+    reader: Option<Reader>,
+    /// How many bytes of snapshot there have been.
+    snapshot_len: usize,
     buffer: Vec<u8>,
 }
 
 impl TerminalStream {
     /// `nonce` is the channel nonce from the data WELCOME.
     pub fn new(nonce: u64) -> Self {
-        Self { nonce, in_snapshot: true, buffer: Vec::new() }
+        Self {
+            nonce,
+            in_snapshot: true,
+            reader: Some(Reader::default()),
+            snapshot_len: 0,
+            buffer: Vec::new(),
+        }
     }
 
-    /// True until the first well-nonced Rex message ends the snapshot.
+    /// True until the snapshot's end.
     pub fn in_snapshot(&self) -> bool {
         self.in_snapshot
+    }
+
+    /// How many bytes the snapshot has come to so far.
+    pub fn snapshot_len(&self) -> usize {
+        self.snapshot_len
     }
 
     /// Feeds one chunk and returns what it completed. A sequence split across
     /// chunks is held until the rest arrives.
     pub fn feed(&mut self, bytes: &[u8]) -> Vec<TerminalItem> {
-        self.buffer.extend_from_slice(bytes);
         let mut items = Vec::new();
+        let bytes = self.follow_snapshot(bytes, &mut items);
+        self.buffer.extend_from_slice(bytes);
         let mut cursor = 0usize;
 
         loop {
@@ -158,17 +181,36 @@ impl TerminalStream {
         items
     }
 
-    /// Emits a range as snapshot or VT bytes, depending on where we are.
-    fn push(&self, items: &mut Vec<TerminalItem>, range: std::ops::Range<usize>) {
+    /// Reads the snapshot out of the front of a chunk and returns the rest.
+    fn follow_snapshot<'a>(&mut self, bytes: &'a [u8], items: &mut Vec<TerminalItem>) -> &'a [u8] {
+        let Some(reader) = self.reader.as_mut() else { return bytes };
+        match reader.feed(bytes) {
+            Ok(progress) => {
+                items.extend(progress.saved.into_iter().map(TerminalItem::Saved));
+                self.snapshot_len += progress.used;
+                if progress.finished {
+                    self.reader = None;
+                    self.in_snapshot = false;
+                }
+                &bytes[progress.used..]
+            }
+            Err(_) => {
+                self.reader = None;
+                bytes
+            }
+        }
+    }
+
+    /// Emits a range as VT bytes, or drops it as part of the snapshot.
+    fn push(&mut self, items: &mut Vec<TerminalItem>, range: std::ops::Range<usize>) {
         if range.is_empty() {
             return;
         }
-        let bytes = self.buffer[range].to_vec();
-        items.push(if self.in_snapshot {
-            TerminalItem::SnapshotChunk(bytes)
+        if self.in_snapshot {
+            self.snapshot_len += range.len();
         } else {
-            TerminalItem::Vt(bytes)
-        });
+            items.push(TerminalItem::Vt(self.buffer[range].to_vec()));
+        }
     }
 
     /// Parses an APC body as one of Rex's messages, or `None` if a program
@@ -222,7 +264,6 @@ mod tests {
         assert_eq!(
             items,
             vec![
-                TerminalItem::SnapshotChunk(b"ghostty-snapshot-bytes".to_vec()),
                 TerminalItem::Rex(RexMessage::Resize(Resize {
                     cols: 80,
                     rows: 24,
@@ -234,6 +275,34 @@ mod tests {
             ]
         );
         assert!(!stream.in_snapshot());
+        assert_eq!(stream.snapshot_len(), b"ghostty-snapshot-bytes".len());
+    }
+
+    /// Pixels can hold the bytes that begin a message, and one with no end hides
+    /// whatever comes after it.
+    #[test]
+    fn a_snapshots_own_framing_says_where_it_ends() {
+        let mut input = crate::ghostty::build::snapshot();
+        let len = input.len();
+        input.extend_from_slice(&resize());
+        input.extend_from_slice(b"hello");
+
+        for chunk in [5, input.len()] {
+            let mut stream = TerminalStream::new(NONCE);
+            let items: Vec<_> = input.chunks(chunk).flat_map(|part| stream.feed(part)).collect();
+            assert_eq!(stream.snapshot_len(), len);
+            let saved = items.iter().filter(|item| matches!(item, TerminalItem::Saved(_))).count();
+            assert_eq!(saved, 6);
+            assert!(matches!(items[saved], TerminalItem::Rex(RexMessage::Resize(_))));
+            let vt: Vec<u8> = items[saved + 1..]
+                .iter()
+                .flat_map(|item| match item {
+                    TerminalItem::Vt(bytes) => bytes.clone(),
+                    other => panic!("expected VT: {other:?}"),
+                })
+                .collect();
+            assert_eq!(vt, b"hello");
+        }
     }
 
     #[test]
@@ -254,7 +323,8 @@ mod tests {
         let items = stream.feed(&apc(999, r#"{"type":"resize","cols":1,"rows":1}"#));
 
         assert!(stream.in_snapshot());
-        assert!(matches!(items.as_slice(), [TerminalItem::SnapshotChunk(_)]));
+        assert_eq!(items, vec![]);
+        assert!(stream.snapshot_len() > 0);
     }
 
     #[test]

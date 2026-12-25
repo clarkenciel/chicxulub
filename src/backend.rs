@@ -10,6 +10,7 @@ use crate::control::{CallResult, ControlClient, ControlConnection};
 use crate::data::{
     self, DataConnection, RejectReason, StreamEnd, StreamItem,
 };
+use crate::ghostty::Saved;
 use crate::keymap::{KeyEvent, Keymap};
 use crate::prompt::{self, Prompt};
 use crate::proto::{
@@ -2231,10 +2232,8 @@ impl Backend {
         .await?;
 
         let mut terminal = Terminal::new(80, 24);
-        let Attached { data, splitter, seed, pending, state } = attached;
-        apply_state(&mut terminal, &state);
-        terminal.feed(&seed);
-        terminal.feed(&pending);
+        let Attached { data, splitter, screen } = attached;
+        screen.apply(&mut terminal);
 
         let shared = Arc::new(Shared::new(terminal));
         let task = tokio::spawn(stream_task(StreamTask {
@@ -2294,8 +2293,7 @@ impl Backend {
         let Ok(mut terminal) = stream.shared.terminal.lock() else {
             bail!("the block's grid is poisoned");
         };
-        terminal.reset();
-        terminal.feed(&bytes);
+        terminal.rebuild(&bytes);
         Ok(())
     }
 
@@ -2574,6 +2572,7 @@ impl Backend {
                 if let Some(stream) = self.streams.get(&block_id)
                     && let Ok(mut terminal) = stream.shared.terminal.lock()
                 {
+                    terminal.set_cell_size(cell_width_px, cell_height_px);
                     terminal.resize(cols as usize, rows as usize);
                 }
                 self.control
@@ -2707,8 +2706,17 @@ struct Attached {
     /// Already past the stream's opening snapshot, so it must be kept: a
     /// resumed connection carries on mid-sequence.
     splitter: TerminalStream,
+    screen: Opening,
+}
+
+/// Everything a grid starts from.
+#[derive(Default)]
+struct Opening {
     /// The server's screen, as escape sequences.
     seed: Vec<u8>,
+    /// The pictures on it, which those leave out. Any the snapshot still had
+    /// to send come on the stream.
+    saved: Vec<Saved>,
     /// What the stream sent while the screen was being read, to apply on top
     /// of it.
     pending: Vec<u8>,
@@ -2717,12 +2725,24 @@ struct Attached {
     state: Vec<RexMessage>,
 }
 
+impl Opening {
+    fn apply(self, terminal: &mut Terminal) {
+        apply_state(terminal, &self.state);
+        terminal.feed(&self.seed);
+        for saved in self.saved {
+            terminal.restore(saved);
+        }
+        terminal.feed(&self.pending);
+    }
+}
+
 /// Opens a block's stream and reads the screen to start its grid from.
 ///
 /// There is a seam here, and it is worth spelling out. A stream opens with a
 /// snapshot in Ghostty's format, which rio-vt cannot read, so the screen has
 /// to come from `com.superlogical.terminal.format` instead — two separate
-/// reads of the same terminal, with output flowing between them.
+/// reads of the same terminal, with output flowing between them. Only the
+/// pictures come from the snapshot, since nothing else has them.
 ///
 /// Reading the screen *first* and then opening the stream loses everything the
 /// program prints in between: those bytes are in the snapshot that gets
@@ -2746,13 +2766,12 @@ async fn attach_stream(
 ) -> Result<Attached> {
     let mut data = open_stream(transport, control, session_id, block_id, ticket).await?;
     let mut splitter = TerminalStream::new(data.channel_nonce());
-    let mut state = Vec::new();
-    let mut pending = Vec::new();
+    let mut screen = Opening::default();
 
     let reading = seed_bytes(control, session_id, block_id);
     tokio::pin!(reading);
 
-    let seed = loop {
+    screen.seed = loop {
         tokio::select! {
             // Biased, so a reply that is already there wins over more output.
             biased;
@@ -2761,10 +2780,9 @@ async fn attach_stream(
                 StreamItem::Bytes(chunk) => {
                     for item in splitter.feed(&chunk) {
                         match item {
-                            // Ghostty's format, which rio-vt can't read.
-                            TerminalItem::SnapshotChunk(_) => {}
-                            TerminalItem::Vt(bytes) => pending.extend_from_slice(&bytes),
-                            TerminalItem::Rex(message) => state.push(message),
+                            TerminalItem::Saved(saved) => screen.saved.push(saved),
+                            TerminalItem::Vt(bytes) => screen.pending.extend_from_slice(&bytes),
+                            TerminalItem::Rex(message) => screen.state.push(message),
                         }
                     }
                 }
@@ -2775,12 +2793,14 @@ async fn attach_stream(
 
     if std::env::var("CHICXULUB_TRACE").as_deref() == Ok("1") {
         eprintln!(
-            "trace attach {block_id}: seed {} bytes, {} pending, state {state:?}",
-            seed.len(),
-            pending.len(),
+            "trace attach {block_id}: seed {} bytes, {} saved, {} pending, state {:?}",
+            screen.seed.len(),
+            screen.saved.len(),
+            screen.pending.len(),
+            screen.state,
         );
     }
-    Ok(Attached { data, splitter, seed, pending, state })
+    Ok(Attached { data, splitter, screen })
 }
 
 /// Applies what a stream said about a terminal itself: its size, its colours.
@@ -2788,6 +2808,7 @@ fn apply_state(terminal: &mut Terminal, state: &[RexMessage]) {
     for message in state {
         match message {
             RexMessage::Resize(resize) => {
+                terminal.set_cell_size(resize.cell_width_px, resize.cell_height_px);
                 terminal.resize(resize.cols as usize, resize.rows as usize);
             }
             RexMessage::Theme(theme) => {
@@ -2912,16 +2933,14 @@ async fn stream_task(mut task: StreamTask) {
         .await
         {
             Ok(attached) => {
-                let Attached { data, splitter, seed, pending, state } = attached;
+                let Attached { data, splitter, screen } = attached;
                 task.data = data;
                 task.splitter = splitter;
                 {
                     // The lock is never held across an await.
                     let Ok(mut terminal) = task.shared.terminal.lock() else { return };
                     terminal.reset();
-                    apply_state(&mut terminal, &state);
-                    terminal.feed(&seed);
-                    terminal.feed(&pending);
+                    screen.apply(&mut terminal);
                 }
                 mark_dirty(&task.shared, &task.block_id, &mut task.output).await;
             }
@@ -3003,8 +3022,12 @@ async fn pump(task: &mut StreamTask) -> StreamEnd {
             let mut changed = false;
             for item in splitter.feed(&chunk) {
                 match item {
-                    // Ghostty's format, which rio-vt can't read.
-                    TerminalItem::SnapshotChunk(_) => {}
+                    // The snapshot's pixels can outlast the reading of the
+                    // screen by a long way.
+                    TerminalItem::Saved(saved) => {
+                        terminal.restore(saved);
+                        changed = true;
+                    }
                     TerminalItem::Vt(bytes) => {
                         terminal.feed(&bytes);
                         changed = true;

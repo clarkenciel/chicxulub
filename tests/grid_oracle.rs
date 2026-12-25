@@ -119,7 +119,6 @@ fn our_grid_matches_the_servers_screen() {
                 .expect("opening the data stream");
         let mut splitter = TerminalStream::new(data.channel_nonce());
 
-        let mut snapshot_bytes = 0usize;
         let mut saw_resize = false;
         let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
         while tokio::time::Instant::now() < deadline {
@@ -131,7 +130,7 @@ fn our_grid_matches_the_servers_screen() {
 
             for item in splitter.feed(&chunk) {
                 match item {
-                    TerminalItem::SnapshotChunk(bytes) => snapshot_bytes += bytes.len(),
+                    TerminalItem::Saved(_) => {}
                     TerminalItem::Vt(bytes) => terminal.feed(&bytes),
                     TerminalItem::Rex(RexMessage::Resize(resize)) => {
                         terminal.resize(resize.cols as usize, resize.rows as usize);
@@ -140,14 +139,14 @@ fn our_grid_matches_the_servers_screen() {
                     TerminalItem::Rex(_) => {}
                 }
             }
-            if saw_resize && snapshot_bytes > 0 {
+            if saw_resize {
                 break;
             }
         }
 
         // The stream really does open with a Ghostty snapshot, and a resize
         // really does mark where it ends.
-        assert!(snapshot_bytes > 0, "the stream sent no Ghostty snapshot");
+        assert!(splitter.snapshot_len() > 0, "the stream sent no Ghostty snapshot");
         assert!(saw_resize, "no resize message arrived to end the snapshot");
         assert!(!splitter.in_snapshot(), "still inside the snapshot");
 
@@ -210,7 +209,8 @@ fn our_grid_matches_the_servers_screen() {
         );
 
         println!(
-            "snapshot={snapshot_bytes}B  grid={}x{}  rows_compared={}",
+            "snapshot={}B  grid={}x{}  rows_compared={}",
+            splitter.snapshot_len(),
             screen.cols,
             screen.rows,
             theirs.lines().filter(|l| !l.trim().is_empty()).count()

@@ -150,8 +150,10 @@ rex message: Resize { cols: 80, rows: 24, cell_width_px: 8, cell_height_px: 16, 
 vt bytes for the emulator: 661     # starts 1b 5b 31 6d — ESC[1m, valid VT
 ```
 
-The `resize` arrives immediately after the snapshot, as the reference says, so **the first
-well-nonced `rex1` sequence is the snapshot's end marker**. No `theme` followed, because this
+The `resize` arrives immediately after the snapshot, as the reference says. Searching for that first
+well-nonced `rex1` sequence finds the end of a snapshot of text, but **not of one with a picture in
+it**: raw pixels can hold `ESC _`, which hides the message. The snapshot's own records say where it
+ends (see open question 5), and the search is only for a snapshot that can't be read. No `theme` followed, because this
 terminal used only built-in colours — the reference says `theme` comes "unless every color is built
 in", so a client must not wait for one.
 
@@ -282,35 +284,46 @@ what carries `block_event`. Confirmed live in `tests/rex_features.rs`.
 
 ## Open question 5 — Kitty graphics
 
-**Settled by construction, not worth v1 work.** The stream is "everything the terminal's program
-writes", with no framing that separates graphics from other output, so Kitty graphics sequences
-reach the client as ordinary VT bytes. Whether to *render* them is a rio-vt question, not a protocol
-one.
+**Settled: the stream carries pictures, and chicxulub draws them.** The stream is everything the
+terminal's program writes, so Kitty graphics commands reach the client as ordinary VT bytes.
+`src/pictures.rs` takes them from rio-vt and `src/grid.rs` draws them. Sixel is supported by neither
+the server nor the client.
+
+A program may name a file instead of sending the picture (`t=f` or `t=t`). The server reads the file
+and sends its contents on as `t=d`, so the name doesn't matter to a client on another machine. When
+it can't read the file, the command is passed on still naming it. A client must not act on that: the
+path is the server's, and `t=t` asks the terminal to delete the file. `PathGuard` drops them.
 
 ### Pictures that were already open (rex 1.1.0-preview.4)
 
 A client that attaches after a picture was shown gets the placeholder cells from `format`, and no
 picture in the VT output that follows. The picture is in the Ghostty snapshot that starts the
-stream, for a shell and for the file viewer alike. The snapshot is a header (`GHOSTSNP`, `u16`
-version 1) and then records of `u16` type, `u32` length, `u32` CRC and payload, all little-endian.
-What the picture records hold was worked out from captures, not from a specification:
+stream, for a shell and for the file viewer alike. Ghostty's public source documents the format, in
+`src/terminal/snapshot/`: a header (`GHOSTSNP`, `u16` version 1), then records of `u16` type, `u32`
+length, `u32` CRC32C (over the six bytes before it and the payload) and payload, all little-endian.
 
-- Type 8 comes before the pictures and carries their IDs, placements and sizes.
-- Type 9 is one picture: 18 bytes that start with the screen and the picture's ID, then its pixels
-  as uncompressed RGBA. A 1024×768 picture is 3,145,746 bytes.
+| Type | Record | |
+|---|---|---|
+| 1–4 | terminal, screen, page, history | skipped: the screen's text comes from `format` |
+| 5, 6 | ready, finish | empty markers: the screen is complete, the snapshot is complete |
+| 7 | continuation | the bytes of a sequence the program was part-way through; skipped, so a picture cut there is lost |
+| 8 | Kitty image storage | |
+| 9 | Kitty image payload | one picture, as uncompressed pixels |
+| 10 | Kitty image placements | where pictures sit |
 
-Two pictures read this way matched what was on screen. The libghostty documentation calls version 1
-of the format a work in progress with no compatibility promise, so a reader has to check the version
-and every length and CRC, and keep the "Picture not shown" panel for whatever it can't read.
+`src/ghostty.rs` reads types 8 to 10. The libghostty documentation calls version 1 a work in progress
+with no compatibility promise, so it checks the version and every length and CRC, and a picture it
+can't read leaves the "Picture not shown" panel.
 
-The file viewer also sends its whole picture again after its `reload` method. A resize only places
-the picture again, by ID. Nothing makes an ordinary shell program send its picture twice.
+The file viewer also sends its whole picture again after its `reload` method, no larger than its pane
+has room for. A resize only places the picture again, by ID. Nothing makes an ordinary shell program
+send its picture twice.
 
 ## Consequences for the design
 
 1. **The terminal core needs a pre-parser in front of rio-vt.** It splits the stream into the
    leading Ghostty snapshot, the Rex APC messages, and the VT bytes rio-vt should see. Implemented
-   in `src/stream.rs`. The snapshot is discarded and the grid seeded from
+   in `src/stream.rs`. The snapshot gives only its pictures, and the grid is seeded from
    `com.superlogical.terminal.format` with `format: "vt"` and the `extra_*` flags instead. This
    promotes the design doc's fallback ("if the stream does not start with the current screen, seed
    from `format`") to the primary path, and makes the resync action and the first attach the same
@@ -381,9 +394,9 @@ its timeout. Covered by `tests/keymap.rs`.
       before `server start` is loaded; `server.config_reload` picks up a later one.
 - [ ] How the server compares peer credentials, which decides the container tier's UID mapping.
       `server.status` reports `admission: peer_credentials` and `you: uid 1000 over unix`.
-- [ ] The Ghostty snapshot's internal framing. It is what would close the seam between the screen
-      read from `format` and the stream's own first bytes; see the learnings log for why that seam
-      cannot be closed without it.
+- [x] ~~The Ghostty snapshot's internal framing~~ — documented in Ghostty's source; see open
+      question 5. Reading its text records too would close the seam between the screen read from
+      `format` and the stream's own first bytes. Nothing does that yet.
 
 ## The Rex integration table checks out
 

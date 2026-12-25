@@ -1,6 +1,7 @@
 //! The terminal core: one rio-vt grid per block, behind this module.
 //!
-//! rio-vt is pre-1.0 and its API moves, so every use of it lives here. The
+//! rio-vt is pre-1.0 and its API moves, so every use of it lives here and in
+//! [`crate::pictures`], which is this module's too. The
 //! rest of the client sees only [`Terminal`] and the plain [`Screen`] it hands
 //! to the renderer.
 //!
@@ -9,7 +10,11 @@
 //! queries such as device attributes. Anything rio-vt would reply to a PTY is
 //! dropped, because sending it would answer the program twice.
 
+use crate::ghostty::Saved;
+use crate::pictures::{self, PathGuard, Picture, Pictures, Runs};
 use rio_vt::ansi::CursorShape;
+use rio_vt::ansi::graphics::KITTY_PLACEHOLDER;
+use rio_vt::ansi::kitty_virtual::IncompletePlacement;
 use rio_vt::config::colors::{AnsiColor, NamedColor};
 use rio_vt::crosswords::grid::row::Row;
 use rio_vt::crosswords::grid::{Dimensions, Scroll};
@@ -66,7 +71,7 @@ impl Cell {
 
 /// A flattened copy of the visible grid, for the renderer to draw without
 /// holding the grid's lock.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Screen {
     pub cols: usize,
     pub rows: usize,
@@ -104,6 +109,12 @@ pub struct Screen {
     pub selection: Option<Span>,
     /// Which visible cells a search matched, when one is open.
     pub search: Option<SearchMarks>,
+    /// The pictures on the visible rows and the row above them, the furthest
+    /// back first.
+    ///
+    /// A cell that holds a picture's place is blank when the picture is one of
+    /// these, and still [`KITTY_PLACEHOLDER`] when it isn't here to be drawn.
+    pub pictures: Vec<Picture>,
 }
 
 /// What a search looks like on the visible rows.
@@ -327,6 +338,11 @@ pub struct Terminal {
     seen: Option<String>,
     /// The search open on this grid, if one is.
     search: Option<Search>,
+    pictures: Pictures,
+    guard: PathGuard,
+    /// A cell's size in pixels, as the terminal's owner gave it: what a
+    /// program worked out how many cells a picture needs from.
+    cell: (u32, u32),
 }
 
 impl Terminal {
@@ -336,14 +352,23 @@ impl Terminal {
 
     pub fn with_scrollback(cols: usize, rows: usize, scrollback: usize) -> Self {
         let term = Crosswords::new(
-            CrosswordsSize::new(cols.max(1), rows.max(1)),
+            grid_size(cols, rows, pictures::CELL),
             CursorShape::Block,
             VoidListener,
             WindowId::from(0),
             0,
             scrollback,
         );
-        Self { term, parser: Processor::default(), palette: Palette::default(), seen: None, search: None }
+        Self {
+            term,
+            parser: Processor::default(),
+            palette: Palette::default(),
+            seen: None,
+            search: None,
+            pictures: Pictures::default(),
+            guard: PathGuard::default(),
+            cell: pictures::CELL,
+        }
     }
 
     /// Applies VT bytes. These must already have the Ghostty snapshot and Rex's
@@ -358,7 +383,8 @@ impl Terminal {
             self.seen = self.selection_text();
         }
         let history = self.term.history_size();
-        self.parser.advance(&mut self.term, bytes);
+        self.parser.advance(&mut self.term, &self.guard.pass(bytes));
+        self.pictures.collect(&mut self.term.graphics, pictures::MAX_BYTES);
         if self.search.is_some() {
             self.refresh_search(history);
         }
@@ -467,10 +493,49 @@ impl Terminal {
 
     pub fn resize(&mut self, cols: usize, rows: usize) {
         let history = self.term.history_size();
-        self.term.resize(CrosswordsSize::new(cols.max(1), rows.max(1)));
+        self.term.resize(grid_size(cols, rows, self.cell));
         if self.search.is_some() {
             self.refresh_search(history);
         }
+    }
+
+    /// Says how many pixels a cell is. 0 is not known, and changes nothing.
+    pub fn set_cell_size(&mut self, width: u32, height: u32) {
+        if width == 0 || height == 0 || (width, height) == self.cell {
+            return;
+        }
+        self.cell = (width, height);
+        let (cols, rows) = self.size();
+        self.resize(cols, rows);
+    }
+
+    /// Puts back something out of the snapshot the stream opened with. The
+    /// grid must have its text by now, since a picture is placed by its row.
+    pub fn restore(&mut self, saved: Saved) {
+        match saved {
+            Saved::Placement(place) => self.pictures.restore_place(place),
+            Saved::Picture(picture) => {
+                let (alternate, live) = (self.is_alt_screen(), self.live_row());
+                self.pictures.restore(&mut self.term.graphics, picture, alternate, self.cell, live);
+                self.pictures.collect(&mut self.term.graphics, pictures::MAX_BYTES);
+            }
+        }
+    }
+
+    /// How many bytes of pictures the grid holds.
+    pub fn picture_bytes(&self) -> usize {
+        self.pictures.bytes()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn trim_pictures(&mut self, cap: usize) {
+        self.pictures.collect(&mut self.term.graphics, cap);
+    }
+
+    /// rio-vt's number for the top row of the live screen, which goes on
+    /// counting the lines the scrollback has let go of.
+    fn live_row(&self) -> i64 {
+        self.term.lines_evicted() as i64 + self.term.history_size() as i64
     }
 
     pub fn size(&self) -> (usize, usize) {
@@ -528,12 +593,37 @@ impl Terminal {
         self.term.scroll_to_prompt(forward);
     }
 
-    /// Throws away the grid and its local scrollback, for a resync.
+    /// Throws away the grid and its local scrollback, for a stream that
+    /// starts over. The colours and the pictures come again with the stream.
     pub fn reset(&mut self) {
         let (cols, rows) = self.size();
         let search = self.search.take();
+        let cell = self.cell;
         *self = Self::with_scrollback(cols, rows, DEFAULT_SCROLLBACK);
+        self.set_cell_size(cell.0, cell.1);
         // A search is the person's, not the grid's: it goes on looking.
+        if let Some(search) = search {
+            self.search_set(&search.query, search.case_sensitive);
+        }
+    }
+
+    /// Replaces the grid with the server's own screen, for a resync. The
+    /// stream carries on, so what only it says is kept: the pictures, which
+    /// `screen` leaves out, and the colours.
+    pub fn rebuild(&mut self, screen: &[u8]) {
+        let (cols, rows) = self.size();
+        let mut fresh = Self::with_scrollback(cols, rows, DEFAULT_SCROLLBACK);
+        fresh.palette = self.palette;
+        fresh.set_cell_size(self.cell.0, self.cell.1);
+        fresh.feed(screen);
+
+        fresh.pictures = std::mem::take(&mut self.pictures);
+        let same_screen = fresh.is_alt_screen() == self.is_alt_screen();
+        let lines = (self.live_row(), fresh.live_row());
+        fresh.pictures.carry(&mut self.term.graphics, &mut fresh.term.graphics, same_screen, lines);
+
+        let search = self.search.take();
+        *self = fresh;
         if let Some(search) = search {
             self.search_set(&search.query, search.case_sensitive);
         }
@@ -690,8 +780,10 @@ impl Terminal {
         let mut cells = Vec::with_capacity(rows.len() * cols);
 
         let mut links = Vec::new();
-        for row in &rows {
+        let mut shown = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
             self.push_row(row, cols, &mut cells, &mut links);
+            self.push_pictures(row, index as i32, &mut cells[index * cols..], &mut shown);
         }
 
         let cursor = self.term.cursor();
@@ -706,7 +798,11 @@ impl Terminal {
         if display_offset < history {
             let line = Line(-(display_offset as i32) - 1);
             self.push_row(&self.term.grid[line], cols, &mut lead, &mut links);
+            self.push_pictures(&self.term.grid[line], -1, &mut lead, &mut shown);
         }
+        let top = self.live_row() - display_offset as i64;
+        shown.extend(self.pictures.placed(&self.term.graphics, self.cell, top, rows.len()));
+        shown.sort_by_key(|picture| picture.z);
         // The cursor belongs to the live screen, so scrolling back hides it.
         let cursor_pos = if display_offset == 0 {
             let col = cursor.pos.col.0;
@@ -748,6 +844,38 @@ impl Terminal {
             mouse_motion: self.term.mode().contains(Mode::MOUSE_MOTION),
             selection,
             search: self.search_marks(rows.len(), cols, display_offset),
+            pictures: shown,
+        }
+    }
+
+    /// Finds the pictures a row's placeholder characters stand for, and
+    /// blanks the cells of the ones that are here.
+    fn push_pictures(&self, row: &Row<Square>, at: i32, cells: &mut [Cell], shown: &mut Vec<Picture>) {
+        if cells.iter().all(|cell| cell.ch != KITTY_PLACEHOLDER) {
+            return;
+        }
+        let mut runs = Runs::default();
+        for col in 0..cells.len() {
+            let square = &row[Column(col)];
+            // Which picture it is, and which part of it, is said by the
+            // cell's colours and the marks combined with its character.
+            let cell = (square.c() == KITTY_PLACEHOLDER).then(|| {
+                let style = self.term.grid.style_of(square);
+                let extras = square.extras_id_checked().and_then(|id| self.term.grid.extras_table.get(id));
+                let marks = extras.map_or(&[][..], |extras| &extras.zerowidth);
+                IncompletePlacement::from_cell(style.fg, style.underline_color, marks)
+            });
+            runs.push(col, cell);
+        }
+        for run in runs.finish(at) {
+            let Some(found) = self.pictures.behind(&self.term.graphics, self.cell, &run) else { continue };
+            let (_, from, to) = run.cells();
+            for cell in &mut cells[from..to] {
+                cell.ch = ' ';
+            }
+            if let Some(picture) = found {
+                pictures::join(shown, picture);
+            }
         }
     }
 
@@ -799,6 +927,13 @@ impl Terminal {
             });
         }
     }
+}
+
+/// A grid's size, as rio-vt takes it.
+fn grid_size(cols: usize, rows: usize, (width, height): (u32, u32)) -> CrosswordsSize {
+    let (cols, rows) = (cols.max(1), rows.max(1));
+    let pixels = (cols as u32 * width, rows as u32 * height);
+    CrosswordsSize::new_with_dimensions(cols, rows, pixels.0, pixels.1, width, height)
 }
 
 #[cfg(test)]

@@ -243,7 +243,6 @@ async fn spike(
 
     println!("\n== stream ==");
     let mut terminal = TerminalStream::new(data.channel_nonce());
-    let mut snapshot = 0usize;
     let mut vt = Vec::new();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(seconds);
 
@@ -263,7 +262,7 @@ async fn spike(
 
         for item in terminal.feed(&chunk) {
             match item {
-                TerminalItem::SnapshotChunk(bytes) => snapshot += bytes.len(),
+                TerminalItem::Saved(saved) => println!("saved: {}", saved.summary()),
                 TerminalItem::Vt(bytes) => vt.extend_from_slice(&bytes),
                 TerminalItem::Rex(message) => println!("rex message: {message:?}"),
             }
@@ -271,7 +270,7 @@ async fn spike(
     }
 
     println!("\nstream bytes received: {}", data.received());
-    println!("ghostty snapshot bytes: {snapshot}");
+    println!("ghostty snapshot bytes: {}", terminal.snapshot_len());
     println!("still inside the snapshot: {}", terminal.in_snapshot());
     println!("vt bytes for the emulator: {}", vt.len());
     if !vt.is_empty() {

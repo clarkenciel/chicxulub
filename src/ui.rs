@@ -4322,6 +4322,7 @@ fn blank_screen() -> Screen {
         mouse_motion: false,
         selection: None,
         search: None,
+        pictures: Vec::new(),
     }
 }
 

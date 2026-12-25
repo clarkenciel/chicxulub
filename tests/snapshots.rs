@@ -6207,3 +6207,118 @@ fn a_pane_that_cannot_draw_its_block_says_so() {
         assert!((ink.center_y() - bounds.center_y()).abs() < 12.0, "{block_id}: {ink:?}");
     }
 }
+
+const PICTURE: [Rgb; 4] = [[200, 30, 30], [30, 200, 30], [30, 30, 200], [200, 200, 30]];
+
+/// The commands that send a picture 64 pixels square, of four squares of
+/// colour: `PICTURE`, read across.
+fn quarters(keys: &str) -> String {
+    use base64::Engine as _;
+    let pixels: Vec<u8> = (0..64 * 64)
+        .flat_map(|at| {
+            let [red, green, blue] = PICTURE[at % 64 / 32 + 2 * (at / 64 / 32)];
+            [red, green, blue]
+        })
+        .collect();
+    let data = base64::engine::general_purpose::STANDARD.encode(pixels);
+    format!("\x1b_G{keys},f=24,s=64,v=64;{data}\x1b\\")
+}
+
+/// The squares of colour of a picture drawn over these cells.
+fn assert_quarters(render: &snapshot::Render, picture: Rectangle, what: &str) {
+    let (width, height) = (picture.width / 2.0, picture.height / 2.0);
+    for (index, rgb) in PICTURE.into_iter().enumerate() {
+        let square = Rectangle {
+            x: picture.x + width * (index % 2) as f32,
+            y: picture.y + height * (index / 2) as f32,
+            width,
+            height,
+        };
+        assert_filled(render, inset(square, 2.0), rgb, &format!("{what}: square {index}"));
+    }
+}
+
+/// Both ways a program shows a picture: at the cursor, over whatever text is
+/// there, and behind placeholder characters it prints.
+#[test]
+fn pictures_are_drawn_over_the_cells_they_were_given() {
+    let view = stacked("block:top");
+    let bounds = bounds_of(&view, "block:top");
+    let mut feed = String::from("\x1b[?25l");
+    feed.push_str(&"#".repeat(20));
+    feed.push_str("\x1b[1;3H");
+    feed.push_str(&quarters("a=T,i=1,c=8,r=4"));
+    feed.push_str(&quarters("a=T,U=1,i=2,c=8,r=4"));
+    for row in 0..4 {
+        let mark = |index| rio_vt::ansi::kitty_virtual::index_to_diacritic(index).unwrap();
+        let cells: String =
+            (0..8).map(|col| format!("\u{10EEEE}{}{}", mark(row), mark(col))).collect();
+        feed.push_str(&format!("\x1b[{};31H\x1b[38;5;2m{cells}\x1b[39m|", row + 2));
+    }
+    // Under the text, which is written over it afterwards.
+    feed.push_str("\x1b[2;51H");
+    feed.push_str(&quarters("a=T,i=3,c=8,r=4,z=-1"));
+    feed.push_str("\x1b[2;51HWWWW");
+    let scene = Scene::new()
+        .resized(WINDOW)
+        .view(view.clone())
+        .block("block:top", Grid::filling(bounds).background(DARK).foreground(INK).feed(feed))
+        .block("block:bottom", Grid::filling(bounds_of(&view, "block:bottom")).background(DARK));
+    let render = scene.render("pictures");
+
+    let cells = |col: usize, row: usize, cols: usize, rows: usize| {
+        cell_bounds(bounds, col, row).union(&cell_bounds(bounds, col + cols - 1, row + rows - 1))
+    };
+    assert_quarters(&render, cells(2, 0, 8, 4), "at the cursor, over the text");
+    assert!(render.contains(cells(0, 0, 2, 1), INK), "the text beside it");
+    assert_quarters(&render, cells(30, 1, 8, 4), "behind placeholders");
+    assert!(render.contains(cells(38, 1, 1, 4), INK), "what follows the placeholders");
+    let under = cells(50, 1, 8, 4);
+    assert!(render.contains(cells(50, 1, 4, 1), INK), "text over a picture sent under it");
+    assert!(render.contains(under, PICTURE[0]), "and the picture round it");
+    assert_filled(&render, inset(cells(50, 3, 4, 2), 2.0), PICTURE[2], "and below it");
+}
+
+/// A picture bigger than its pane, or scrolled part of the way out of it,
+/// stops at the pane's edge.
+#[test]
+fn a_picture_stops_at_its_panes_edge() {
+    let view = stacked("block:top");
+    let bounds = bounds_of(&view, "block:top");
+    let rows = Grid::filling(bounds).rows;
+    let huge = quarters("a=T,i=1,c=300,r=200,C=1");
+    let small = quarters("a=T,i=1,c=8,r=4");
+    let scene = |feed: String| {
+        Scene::new()
+            .resized(WINDOW)
+            .view(view.clone())
+            .block("block:top", Grid::filling(bounds).background(DARK).foreground(INK).feed(feed))
+            .block("block:bottom", Grid::filling(bounds_of(&view, "block:bottom")).background(DARK))
+    };
+
+    let render = scene(format!("\x1b[?25l{huge}")).render("picture-huge");
+    let below = bounds_of(&view, "block:bottom");
+    assert_filled(&render, inset(bounds, 2.0), PICTURE[0], "the pane, all of it one square");
+    assert_filled(&render, inset(below, 2.0), DARK, "the pane below");
+    let whole = render.colors(Rectangle::with_size(WINDOW));
+    let (_, drawn) = whole.iter().find(|(rgb, _)| *rgb == PICTURE[0]).expect("the picture");
+    let inside = render.colors(bounds).iter().find(|(rgb, _)| *rgb == PICTURE[0]).expect("the picture").1;
+    assert!(*drawn <= inside + inside / 50, "{drawn} pixels of it, {inside} in its pane");
+
+    // Two of its four rows have gone off the top, and half of a row more is
+    // back with a scroll that isn't a whole number of rows.
+    let mut scene = scene(format!("\x1b[?25l{small}{}", "\r\n".repeat(rows - 2)));
+    let render = scene.render("picture-scrolled");
+    let left = cell_bounds(bounds, 0, 0).union(&cell_bounds(bounds, 7, 0));
+    assert_filled(&render, inset(Rectangle { width: left.width / 2.0, ..left }, 2.0), PICTURE[2], "the third row");
+    scene.send_message(Message::Wheel {
+        block_id: "block:top".to_owned(),
+        delta: iced::mouse::ScrollDelta::Pixels { x: 0.0, y: 24.0 },
+        cell: (0, 0),
+        shift: false,
+    });
+    let render = scene.render("picture-scrolled-part");
+    let strip = |y: f32, height: f32| Rectangle { x: bounds.x, y: bounds.y + y, width: 32.0, height };
+    assert_filled(&render, inset(strip(0.0, 24.0), 2.0), PICTURE[0], "what came back");
+    assert_filled(&render, inset(strip(24.0, 32.0), 2.0), PICTURE[2], "and the rest, moved down");
+}

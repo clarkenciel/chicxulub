@@ -19,6 +19,32 @@ repeat them.
 
 ---
 
+## 2026-12-24 — Raw pixels in the opening snapshot can hide the message that ends it
+
+**What we found.** The stream's opening snapshot carries every picture as uncompressed pixels. The
+splitter found the snapshot's end by looking for the first `ESC _ rex1` message, and pixels can hold
+`ESC _`. A picture that did swallowed the first `resize`.
+
+**Why it matters.** It depends on the colours of a picture, so it would show up as a pane that is
+now and then the wrong size.
+
+**What changed.** The snapshot's end is read from its own records (`src/ghostty.rs`), and the search
+is kept only for a snapshot that can't be read. The tests use pictures of noise, which hold every
+pair of bytes.
+
+## 2026-12-24 — A picture test that prints while attaching tests the seam, not the picture
+
+**What we found.** Two picture tests failed about once in ten runs under load. The seam below had
+printed one line twice, which put the picture a row lower in one client than in the other. The
+second cause was the test's own: the terminal answers each picture, and the echo of that answer
+landed in the middle of the next picture's data, which then couldn't be decoded.
+
+**Why it matters.** Both look like lost or misplaced pictures. A picture placed below a doubled line
+does stay a row out until the program redraws, as the text beside it does.
+
+**What changed.** The tests' program turns its echo off, and no client attaches until the server's
+own screen shows the program waiting.
+
 ## 2026-12-24 — Claiming a new API revision changes the arguments, not only what is on offer
 
 **What we found.** The server translates every message into the revision the client claims, so

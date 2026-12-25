@@ -221,6 +221,7 @@ pub fn newest_rows(screen: &Screen, rows: usize) -> Screen {
         lead,
         selection: None,
         search: None,
+        pictures: screen.pictures.iter().map(|picture| picture.up(cut)).collect(),
         ..screen.clone()
     }
 }

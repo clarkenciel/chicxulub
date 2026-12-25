@@ -8,19 +8,17 @@
 //! cargo test --test custom_blocks -- --ignored --nocapture
 //! ```
 
+#[path = "common/client.rs"]
+mod client;
 #[path = "common/mod.rs"]
 mod server;
 
-use chicxulub::backend::{self, Command, Event, Origin, Shared};
-use chicxulub::blockinfo::BlockInfo;
-use chicxulub::keymap::{self, Dispatch, Dispatcher, KeyAction, Keymap, Pressed};
-use chicxulub::session::SessionView;
-use iced::futures::StreamExt;
-use iced::futures::channel::mpsc;
-use iced::keyboard::key::{Code, Named, Physical};
+use chicxulub::backend::{Command, Origin};
+use chicxulub::keymap::{Dispatch, Dispatcher, Pressed};
+use client::{Harness, run};
+use iced::keyboard::key::{Code, Physical};
 use iced::keyboard::{Key, Modifiers};
 use server::TestServer;
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -55,99 +53,6 @@ rex.plugin{ name = "demo", module = "demo" }
 rex.bind("ctrl+g", "com.example.rename")
 "#;
 
-struct Harness {
-    events: mpsc::Receiver<Event>,
-    commands: Option<tokio::sync::mpsc::UnboundedSender<Command>>,
-    keymap: Option<Arc<Keymap>>,
-    view: Option<Arc<SessionView>>,
-    grids: HashMap<String, Arc<Shared>>,
-    info: HashMap<String, Arc<BlockInfo>>,
-    revision: u32,
-}
-
-impl Harness {
-    fn start(endpoint: &str) -> Self {
-        let (output, events) = mpsc::channel::<Event>(256);
-        let endpoint = endpoint.to_owned();
-        tokio::spawn(async move { backend::run(endpoint, None, output).await });
-        Self {
-            events,
-            commands: None,
-            keymap: None,
-            view: None,
-            grids: HashMap::new(),
-            info: HashMap::new(),
-            revision: 0,
-        }
-    }
-
-    async fn wait_until(&mut self, what: &str, mut ok: impl FnMut(&Harness) -> bool) {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
-        while !ok(self) {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            assert!(!remaining.is_zero(), "timed out waiting for {what}: {}", self.text());
-            // Short, because a grid says it changed once until it is drawn, and
-            // nothing draws these.
-            let step = remaining.min(Duration::from_millis(100));
-            match tokio::time::timeout(step, self.events.next()).await {
-                Ok(Some(Event::Ready { commands })) => self.commands = Some(commands),
-                Ok(Some(Event::Keymap(keymap))) => self.keymap = Some(keymap),
-                Ok(Some(Event::View(view))) => self.view = Some(view),
-                Ok(Some(Event::Server { revision })) => self.revision = revision,
-                Ok(Some(Event::Block { block_id, shared })) => {
-                    self.grids.insert(block_id, shared);
-                }
-                Ok(Some(Event::BlockGone { block_id })) => {
-                    self.grids.remove(&block_id);
-                }
-                Ok(Some(Event::Info { block_id, info })) => {
-                    self.info.insert(block_id, info);
-                }
-                Ok(Some(Event::Failed(error))) => panic!("failed waiting for {what}: {error}"),
-                Ok(Some(_)) | Err(_) => {}
-                Ok(None) => panic!("the backend stopped while waiting for {what}"),
-            }
-        }
-    }
-
-    /// Every drawn grid's text.
-    fn text(&self) -> String {
-        self.grids
-            .values()
-            .map(|shared| {
-                let screen = shared.terminal.lock().expect("the grid").screen();
-                (0..screen.rows).map(|row| screen.row_text(row)).collect::<Vec<_>>().join("\n")
-            })
-            .collect::<Vec<_>>()
-            .join("\n--\n")
-    }
-
-    fn send(&self, command: Command) {
-        self.commands.as_ref().expect("the command sender").send(command).expect("sending");
-    }
-
-    fn focused_block(&self) -> Option<&chicxulub::session::BlockInfo> {
-        let window = self.view.as_ref()?.active_window()?;
-        window.block(window.focused_block_id.as_deref()?)
-    }
-
-    fn press(&self, code: Code, key: Key, text: Option<&str>) {
-        let event = keymap::key_event(
-            Physical::Code(code),
-            &key,
-            Modifiers::empty(),
-            text,
-            KeyAction::Press,
-        );
-        self.send(Command::Key { event, prefix: Vec::new() });
-    }
-
-    fn answer(&self, letter: &str, code: Code) {
-        self.press(code, Key::Character(letter.into()), Some(letter));
-        self.press(Code::Enter, Key::Named(Named::Enter), None);
-    }
-}
-
 fn plugin_server() -> TestServer {
     let Some(server) = TestServer::with_config("") else {
         panic!("no rex binary: set $REX_BIN or put rex on PATH");
@@ -169,10 +74,6 @@ fn open_note(server: &TestServer) -> String {
         std::thread::sleep(Duration::from_millis(100));
     }
     panic!("the plugin's block never became available");
-}
-
-fn run(test: impl Future<Output = ()>) {
-    tokio::runtime::Runtime::new().expect("a tokio runtime").block_on(test);
 }
 
 #[test]

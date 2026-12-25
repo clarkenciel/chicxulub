@@ -9,10 +9,12 @@
 //! `with_layer` does clip, text included, and only a widget can reach it.
 
 use crate::terminal::{Cell, Link, MARK_CURRENT, MARK_MATCH, Rgb, Screen, SelectKind};
+use crate::pictures::{CellRect, Picture};
 use crate::theme::{self, TERMINAL};
 use crate::proto::{Buttons, Mouse, MouseAction, MouseButton};
 use crate::ui::Message;
 use iced::advanced::graphics::geometry::Renderer as _;
+use iced::advanced::image::{self, Renderer as _};
 use iced::advanced::renderer::Renderer as _;
 use iced::advanced::widget::{Tree, Widget, tree};
 use iced::advanced::{Clipboard, Layout, Shell, layout, renderer};
@@ -178,9 +180,26 @@ impl Widget<Message, Theme, Renderer> for GridBody<'_> {
         // last move, so a wheel turn under a still pointer, or output that
         // scrolls a link away, is right on the very next frame.
         let hovered = self.hovered_link(cursor, bounds).map_or(0, |(number, _)| number);
-        draw_in(renderer, bounds, |frame| {
-            draw_screen(frame, screen, self.cell, bounds.width, bounds.height, offset, hovered);
+        // Two layers, because within one the renderer always puts text over
+        // pictures and pictures over shapes: a picture meant to cover the
+        // text needs a layer of its own.
+        let (over, under): (Vec<_>, Vec<_>) =
+            screen.pictures.iter().partition(|picture| picture.z >= 0);
+        renderer.with_layer(bounds, |renderer| {
+            draw_in(renderer, bounds, |frame| {
+                draw_screen(frame, screen, self.cell, bounds.width, bounds.height, offset, hovered);
+            });
+            for picture in under {
+                draw_picture(renderer, picture, self.cell, bounds, offset);
+            }
         });
+        if !over.is_empty() {
+            renderer.with_layer(bounds, |renderer| {
+                for picture in over {
+                    draw_picture(renderer, picture, self.cell, bounds, offset);
+                }
+            });
+        }
     }
 
     fn update(
@@ -495,18 +514,35 @@ impl GridBody<'_> {
     }
 }
 
-/// Draws into `region`, clipped to it, with the origin at its top-left.
+/// Draws into `region`, with the origin at its top-left.
 ///
-/// `with_layer` is what makes the clip real: a glyph a fractional scroll cuts
-/// in half is drawn past the pane's edge and the layer is what stops it there.
+/// The caller's `with_layer` is what clips to it: a glyph a fractional scroll
+/// cuts in half is drawn past the pane's edge, and the layer stops it there.
 fn draw_in(renderer: &mut Renderer, region: Rectangle, draw: impl FnOnce(&mut Frame)) {
-    renderer.with_layer(region, |renderer| {
-        renderer.with_translation(Vector::new(region.x, region.y), |renderer| {
-            let mut frame = Frame::new(renderer, region.size());
-            draw(&mut frame);
-            renderer.draw_geometry(frame.into_geometry());
-        });
+    renderer.with_translation(Vector::new(region.x, region.y), |renderer| {
+        let mut frame = Frame::new(renderer, region.size());
+        draw(&mut frame);
+        renderer.draw_geometry(frame.into_geometry());
     });
+}
+
+/// Draws the part of a picture that shows in `region`, the pane's grid, pushed
+/// down by `offset` like everything else in it.
+fn draw_picture(
+    renderer: &mut Renderer,
+    picture: &Picture,
+    (cell_w, cell_h): (f32, f32),
+    region: Rectangle,
+    offset: f32,
+) {
+    let place = |rect: CellRect| Rectangle {
+        x: region.x + rect.x * cell_w,
+        y: region.y + rect.y * cell_h + offset,
+        width: rect.width * cell_w,
+        height: rect.height * cell_h,
+    };
+    let Some(shown) = place(picture.shown).intersection(&region) else { return };
+    renderer.draw_image(image::Image::new(picture.image.handle.clone()), place(picture.whole), shown);
 }
 
 pub(crate) fn color(rgb: Rgb) -> Color {
@@ -694,20 +730,21 @@ fn draw_screen(
         }
     }
 
-    draw_pictures(frame, screen, (cell_w, cell_h), cols, height, offset);
+    draw_missing(frame, screen, (cell_w, cell_h), cols, height, offset);
     draw_cursor(frame, screen, (cell_w, cell_h), cols, height, offset);
 }
 
-/// What stands where a picture would be, which this client can't draw yet.
+/// What stands where a picture would be that isn't here to be drawn.
 const PICTURE: &str = "Picture not shown";
 
-/// Marks the cells a program left for a picture.
+/// Marks the cells a program left for a picture that never came, or was too
+/// big to keep.
 ///
-/// A program that shows one in a terminal prints a placeholder character in
-/// every cell the picture covers, and sends the picture itself beside the
-/// text. No font has that character, so without this a picture is a field of
-/// missing-glyph boxes.
-fn draw_pictures(
+/// A program can show a picture by printing a placeholder character in every
+/// cell it covers, and sending the picture itself beside the text. No font has
+/// that character, so without this a lost picture is a field of missing-glyph
+/// boxes.
+fn draw_missing(
     frame: &mut Frame,
     screen: &Screen,
     (cell_w, cell_h): (f32, f32),
