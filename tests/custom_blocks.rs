@@ -233,3 +233,51 @@ fn a_block_hears_this_clients_colours() {
         client.wait_until("the background", |client| client.text().contains(&wanted)).await;
     });
 }
+
+/// The palette's list of blocks to make follows the plugins, and makes them
+/// beside the focused pane.
+#[test]
+#[ignore = "needs a rex binary; run with --ignored"]
+fn any_block_the_server_offers_can_be_made() {
+    let server = plugin_server();
+    run(async {
+        let mut client = Harness::start(&server.endpoint);
+        let offers = |client: &Harness, name: &str| {
+            client.creators.offered().any(|(_, flavor)| flavor.flavor == name)
+        };
+        client.wait_until("the plugin's block", |client| offers(client, "com.example.note")).await;
+        client.wait_until("a pane", |client| client.grids.len() == 1).await;
+        client.send(Command::NewBlock("com.example.note".to_owned()));
+        client.wait_until("the note", |client| client.text().contains("Name: untitled")).await;
+        client
+            .wait_until("its focus", |client| {
+                client.focused_block().is_some_and(|block| !block.is_shell())
+            })
+            .await;
+
+        // A file browser made beside a shell starts in the shell's directory.
+        let folder = std::env::temp_dir().join(format!("chicxulub-browse-{}", std::process::id()));
+        std::fs::create_dir_all(folder.join("found it")).expect("a folder");
+        let shell = client.view.as_ref().expect("a view").windows[0].layers[0].blocks.iter();
+        let shell = shell.clone().find(|block| block.is_shell()).expect("the shell").block_id.clone();
+        let cd = format!("cd '{}' && exec cat", folder.display());
+        server.rex(&["window", "new", "--", "sh", "-c", &cd]);
+        client
+            .wait_until("the new tab", |client| {
+                client.focused_block().is_some_and(|block| block.block_id != shell && block.is_shell())
+            })
+            .await;
+        client.send(Command::NewBlock("com.superlogical.fs.browser".to_owned()));
+        client.wait_until("the folder", |client| client.text().contains("found it")).await;
+        let _ = std::fs::remove_dir_all(&folder);
+
+        // The list follows the plugins, and one that has gone is refused.
+        server.write_config("init.lua", "");
+        server.reload();
+        client.wait_until("the plugin to go", |client| !offers(client, "com.example.note")).await;
+        assert!(client.refused.is_empty(), "{:?}", client.refused);
+        client.send(Command::NewBlock("com.example.note".to_owned()));
+        client.wait_until("the refusal", |client| !client.refused.is_empty()).await;
+        assert!(client.refused[0].contains("wasn't opened: Block flavor not found"), "{:?}", client.refused);
+    });
+}

@@ -57,6 +57,9 @@ pub enum Cause {
     Connection,
     /// One restart of the server, named by the new `instance_id`.
     Restart(String),
+    /// The last thing the person asked for that was refused. The next one takes
+    /// its place: an old refusal is of no use once something else was tried.
+    Refused,
     /// Something about one pane, named by its block id: that it is blocked
     /// and waiting for the person, that it reported an error, or that its
     /// program is done (see [`Notices::sync_panes`]).
@@ -378,6 +381,17 @@ pub fn connection_lost(
         text,
         detail: format!("Attempt {attempt}; next try in {wait}{why}. {effect}"),
         action: Some(("Retry now".to_owned(), Do::RetryNow)),
+    }
+}
+
+/// Something the person asked for was refused: what it was, and why.
+pub fn refused(what: &str, why: &str) -> Content {
+    Content {
+        kind: Kind::Danger,
+        lead: String::new(),
+        text: what.to_owned(),
+        detail: why.to_owned(),
+        action: Some(("Got it".to_owned(), Do::Acknowledge)),
     }
 }
 

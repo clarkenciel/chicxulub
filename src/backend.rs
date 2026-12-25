@@ -7,6 +7,7 @@
 use crate::actions::{self, Action, Direction};
 use crate::blockinfo::BlockInfo;
 use crate::control::{CallResult, ControlClient, ControlConnection};
+use crate::creators::{Creators, SHELL_FLAVOR};
 use crate::data::{
     self, DataConnection, RejectReason, StreamEnd, StreamItem,
 };
@@ -99,6 +100,8 @@ pub enum Command {
     },
     /// One of this client's own actions, bound to a key.
     Act(Action),
+    /// Make a block of this flavor in a new pane beside the focused one.
+    NewBlock(String),
     /// One of this client's own actions, applied to this block instead of the
     /// focused one: what a pane's own controls ask for, which is not always
     /// the pane that has focus.
@@ -188,6 +191,12 @@ pub enum Event {
     /// What each key does, from `client.keymap`. Sent at every attach and
     /// whenever the server's configuration file is read again.
     Keymap(Arc<Keymap>),
+    /// What the server can make blocks of. Sent at every attach, and again
+    /// when a plugin is added, crashes or comes back.
+    Creators(Arc<Creators>),
+    /// Something the person asked for was refused, or could not be done.
+    /// `what` says what they asked for, and `why` is a sentence to show.
+    Refused { what: String, why: String },
     /// A question a Lua action wants put to the person using this client.
     Prompt(Arc<Prompt>),
     /// A prompt that ended without this client's answer: another client
@@ -435,6 +444,7 @@ async fn serve(
         tickets: bootstrap_tickets(&bootstrap),
         streams: HashMap::new(),
         keymap_hash: String::new(),
+        creators: Arc::default(),
         info: HashMap::new(),
         client_id,
         outlines: Outlines::default(),
@@ -456,6 +466,7 @@ async fn serve(
     // new `instance_id`, and its configuration file may have changed while we
     // were away.
     state.send_keymap(output).await;
+    state.send_creators(output).await;
     state.send_clients(output).await;
     let _ = output.send(Event::Status(Status::Online)).await;
 
@@ -649,7 +660,7 @@ async fn add_window(control: &ControlClient, view: SessionView) -> Result<Sessio
             "session.new_window",
             json!({
                 "session_id": view.session_id,
-                "layout": { "block": { "flavor": "com.superlogical.terminal.shell" } },
+                "layout": { "block": { "flavor": SHELL_FLAVOR } },
                 "focus": true,
             }),
         )
@@ -675,7 +686,7 @@ async fn create_session(control: &ControlClient) -> Result<SessionView> {
             "session.create",
             json!({
                 "initial_windows": [{
-                    "layout": { "block": { "flavor": "com.superlogical.terminal.shell" } }
+                    "layout": { "block": { "flavor": SHELL_FLAVOR } }
                 }]
             }),
         )
@@ -738,6 +749,7 @@ struct Backend {
     /// The hash of the configuration file the held keymap came from, so a
     /// `keymap_changed` event that changes nothing can be ignored.
     keymap_hash: String,
+    creators: Arc<Creators>,
     /// What the server knows about each terminal in every session, shown or
     /// not, besides its screen.
     info: HashMap<String, BlockInfo>,
@@ -819,6 +831,21 @@ impl Backend {
                 .unwrap_or_default();
             if hash != self.keymap_hash {
                 self.send_keymap(output).await;
+            }
+            return Ok(());
+        }
+
+        // Every client hears of this, attached to a session or not.
+        if event.payload.name == "block_creators_changed" {
+            let generation = event
+                .payload
+                .payload
+                .as_ref()
+                .and_then(|payload| payload.get("generation"))
+                .and_then(Value::as_u64)
+                .unwrap_or_default();
+            if generation > self.creators.generation {
+                self.send_creators(output).await;
             }
             return Ok(());
         }
@@ -1329,35 +1356,8 @@ impl Backend {
 
         match action {
             Action::Split(direction) => {
-                // `auto` is the client's call: split the long way, so panes
-                // stay as square as the window allows.
-                let direction = match direction {
-                    Direction::Auto => {
-                        if self.canvas_is_wide() { Direction::Right } else { Direction::Down }
-                    }
-                    other => other,
-                };
-                let (axis, side) = match direction {
-                    Direction::Left => ("horizontal", "before"),
-                    Direction::Right => ("horizontal", "after"),
-                    Direction::Up => ("vertical", "before"),
-                    Direction::Down | Direction::Auto => ("vertical", "after"),
-                };
                 let shell = self.shell_beside(focused.as_deref()).await;
-                self.control
-                    .call(
-                        "session.new_split",
-                        json!({
-                            "session_id": session_id,
-                            "anchor_id": focused,
-                            "direction": axis,
-                            "side": side,
-                            "layout": shell,
-                            "focus": true,
-                        }),
-                    )
-                    .await
-                    .map(|_| ())
+                self.split(focused.as_deref(), direction, shell).await
             }
 
             // A tiled pane floats, and a floating one docks: one key does
@@ -1649,10 +1649,55 @@ impl Backend {
         }
     }
 
+    /// Puts a new `layout` in half of a pane, and gives it the focus.
+    async fn split(&self, anchor: Option<&str>, direction: Direction, layout: Value) -> Result<()> {
+        // `auto` is the client's call: split the long way, so panes stay as
+        // square as the window allows.
+        let direction = match direction {
+            Direction::Auto => {
+                if self.canvas_is_wide() { Direction::Right } else { Direction::Down }
+            }
+            other => other,
+        };
+        let (axis, side) = match direction {
+            Direction::Left => ("horizontal", "before"),
+            Direction::Right => ("horizontal", "after"),
+            Direction::Up => ("vertical", "before"),
+            Direction::Down | Direction::Auto => ("vertical", "after"),
+        };
+        self.control
+            .call(
+                "session.new_split",
+                json!({
+                    "session_id": self.session_id,
+                    "anchor_id": anchor,
+                    "direction": axis,
+                    "side": side,
+                    "layout": layout,
+                    "focus": true,
+                }),
+            )
+            .await
+            .map(|_| ())
+    }
+
+    /// Makes a block of any kind the server offers, beside the focused pane
+    /// and in its directory if the block has an option for one.
+    async fn new_block(&self, flavor: &str, beside: Option<&str>) -> Result<()> {
+        let mut block = json!({ "flavor": flavor });
+        if let (Some(known), Some(beside)) = (self.creators.flavor(flavor), beside)
+            && let Some(cwd) = self.pane_cwd(beside).await
+            && let Some(options) = known.options_in(&cwd)
+        {
+            block["options"] = options;
+        }
+        self.split(beside, Direction::Auto, json!({ "block": block })).await
+    }
+
     /// A `layout` of one new shell, started in the directory of the pane it
     /// is opened from, when that is known.
     async fn shell_beside(&self, block_id: Option<&str>) -> Value {
-        let mut block = json!({ "flavor": "com.superlogical.terminal.shell" });
+        let mut block = json!({ "flavor": SHELL_FLAVOR });
         if let Some(cwd) = match block_id {
             Some(block_id) => self.pane_cwd(block_id).await,
             None => None,
@@ -1900,6 +1945,23 @@ impl Backend {
         }
         self.keymap_hash = keymap.config.hash.clone();
         let _ = output.send(Event::Keymap(Arc::new(keymap))).await;
+    }
+
+    /// Tells the UI what the server can make blocks of. Best effort: a server
+    /// too old to say has only shells, which need no list.
+    async fn send_creators(&mut self, output: &mut Output) {
+        let creators = self
+            .control
+            .call("block_creator.list", json!({}))
+            .await
+            .and_then(|reply| serde_json::from_value::<Creators>(reply.payload).map_err(Into::into));
+        match creators {
+            Ok(creators) => {
+                self.creators = Arc::new(creators);
+                let _ = output.send(Event::Creators(Arc::clone(&self.creators))).await;
+            }
+            Err(error) => eprintln!("chicxulub: reading the kinds of block: {error:#}"),
+        }
     }
 
     /// Tells the UI every session on the server, and which one it is showing.
@@ -2474,7 +2536,7 @@ impl Backend {
                     json!({
                         "session_id": session_id,
                         "layout": {
-                            "block": { "flavor": "com.superlogical.terminal.shell" }
+                            "block": { "flavor": SHELL_FLAVOR }
                         },
                         "focus": true,
                     }),
@@ -2483,6 +2545,15 @@ impl Backend {
                 .map(|_| ()),
 
             Command::Act(action) => self.act(action, output).await,
+            Command::NewBlock(flavor) => {
+                let result = self.new_block(&flavor, focused.as_deref()).await;
+                if let Err(error) = &result {
+                    let title = self.creators.flavor(&flavor).map_or(&*flavor, |known| known.title());
+                    let what = format!("{title} wasn't opened");
+                    let _ = output.send(Event::Refused { what, why: reason(error) }).await;
+                }
+                result
+            }
             // Nothing is waiting to be cut short while connected.
             Command::RetryNow => Ok(()),
             Command::Preview(target) => self.preview(target, output).await,
@@ -2628,6 +2699,21 @@ fn plugin_method(action: &str) -> Option<(&str, &str)> {
     action
         .rsplit_once('.')
         .filter(|(creator, _)| *creator != crate::session::TERMINAL_CREATOR)
+}
+
+/// Why a call failed, as a sentence for the person: the server's own message,
+/// which for a refusal is written for them.
+fn reason(error: &anyhow::Error) -> String {
+    match error.downcast_ref::<proto::ApiError>() {
+        Some(error) if !error.message.is_empty() => sentence(&error.message),
+        _ => sentence(&format!("{error:#}")),
+    }
+}
+
+/// The server's messages start in lower case and end without a stop.
+fn sentence(message: &str) -> String {
+    let mut chars = message.trim().chars();
+    chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
 }
 
 /// Whether a call failed because the block has no method by that name.

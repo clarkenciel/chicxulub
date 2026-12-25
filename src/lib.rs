@@ -6,6 +6,7 @@ pub mod blockinfo;
 pub mod capture;
 pub mod components;
 pub mod control;
+pub mod creators;
 pub mod data;
 pub mod http;
 pub mod icons;

@@ -188,6 +188,15 @@ pub enum Renderer {
     Terminal,
 }
 
+/// The first kind of user interface in a block's or a flavor's `ui` that this
+/// client knows how to draw.
+pub fn renderer_of(ui: &[String]) -> Option<Renderer> {
+    ui.iter().find_map(|kind| match kind.as_str() {
+        "terminal" => Some(Renderer::Terminal),
+        _ => None,
+    })
+}
+
 /// The creator of every ordinary shell.
 pub const TERMINAL_CREATOR: &str = "com.superlogical.terminal";
 
@@ -200,10 +209,7 @@ impl BlockInfo {
             // the reference says to go by the creator then.
             return self.is_shell().then_some(Renderer::Terminal);
         }
-        self.ui.iter().find_map(|kind| match kind.as_str() {
-            "terminal" => Some(Renderer::Terminal),
-            _ => None,
-        })
+        renderer_of(&self.ui)
     }
 
     /// Whether the block is drawn as a terminal, whoever makes it: a shell, a

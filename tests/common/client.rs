@@ -5,6 +5,7 @@
 
 use chicxulub::backend::{self, Command, Event, Shared};
 use chicxulub::blockinfo::BlockInfo;
+use chicxulub::creators::Creators;
 use chicxulub::keymap::{self, KeyAction, Keymap};
 use chicxulub::session::SessionView;
 use iced::futures::StreamExt;
@@ -19,6 +20,9 @@ pub struct Harness {
     pub events: mpsc::Receiver<Event>,
     pub commands: Option<tokio::sync::mpsc::UnboundedSender<Command>>,
     pub keymap: Option<Arc<Keymap>>,
+    pub creators: Arc<Creators>,
+    /// Everything the server refused, as the person would be told it.
+    pub refused: Vec<String>,
     pub view: Option<Arc<SessionView>>,
     pub grids: HashMap<String, Arc<Shared>>,
     pub info: HashMap<String, Arc<BlockInfo>>,
@@ -34,6 +38,8 @@ impl Harness {
             events,
             commands: None,
             keymap: None,
+            creators: Arc::default(),
+            refused: Vec::new(),
             view: None,
             grids: HashMap::new(),
             info: HashMap::new(),
@@ -52,6 +58,8 @@ impl Harness {
             match tokio::time::timeout(step, self.events.next()).await {
                 Ok(Some(Event::Ready { commands })) => self.commands = Some(commands),
                 Ok(Some(Event::Keymap(keymap))) => self.keymap = Some(keymap),
+                Ok(Some(Event::Creators(creators))) => self.creators = creators,
+                Ok(Some(Event::Refused { what, why })) => self.refused.push(format!("{what}: {why}")),
                 Ok(Some(Event::View(view))) => self.view = Some(view),
                 Ok(Some(Event::Server { revision })) => self.revision = revision,
                 Ok(Some(Event::Block { block_id, shared })) => {

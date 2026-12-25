@@ -15,6 +15,7 @@
 //! what appear here.
 
 use crate::actions::{self, Action};
+use crate::creators::Creators;
 use crate::keymap::{Keymap, chip_keys, describe_keys};
 use serde_json::Value;
 use std::borrow::Borrow;
@@ -27,6 +28,8 @@ pub enum Run {
     Here(Action),
     /// An action of the server's, performed with `client.action`.
     There(String),
+    /// Make a block of this flavor in a new pane, beside the focused one.
+    Make(String),
     /// Show this session, window or pane and give it the focus. Only the
     /// entries for the things themselves carry it, and they cannot be built
     /// without it: the constructors take the place and make the entry from it.
@@ -193,8 +196,8 @@ pub struct Entry {
     pub keys: Vec<String>,
     /// The same keys as chips: one list per binding, one label per key.
     pub chips: Vec<Vec<String>>,
-    /// Where a configuration file declared the action (`init.lua:12`). Empty
-    /// for every other.
+    /// Where a configuration file declared the action (`init.lua:12`), or the
+    /// plugin a block to make comes from. Empty for every other.
     pub source: String,
     pub run: Run,
     /// What the search matches against, normalised at construction.
@@ -393,13 +396,44 @@ pub fn entries(keymap: &Keymap, focused: Option<&str>) -> Vec<Entry> {
         all.push(entry);
     }
 
+    sort(&mut all);
+    all
+}
+
+/// The kinds of block the server can make, as commands that make one.
+pub fn blocks(creators: &Creators) -> Vec<Entry> {
+    let offered = creators.offered().map(|(creator, flavor)| {
+        let mut entry = Entry::new(
+            flavor.flavor.clone(),
+            format!("New pane: {}", flavor.title()),
+            flavor.description.clone(),
+            "Pane".to_owned(),
+            "open create block",
+            Vec::new(),
+            Run::Make(flavor.flavor.clone()),
+        );
+        // Two plugins may well use the same title.
+        entry.source = creator.plugin.clone().unwrap_or_default();
+        entry
+    });
+    offered.collect()
+}
+
+/// Every command the palette lists: the actions, and the blocks to make.
+pub fn commands(keymap: &Keymap, focused: Option<&str>, creators: &Creators) -> Vec<Entry> {
+    let mut all = entries(keymap, focused);
+    all.extend(blocks(creators));
+    sort(&mut all);
+    all
+}
+
+fn sort(all: &mut [Entry]) {
     all.sort_by(|one, two| {
         category_rank(&one.category)
             .cmp(&category_rank(&two.category))
             .then_with(|| one.category.cmp(&two.category))
             .then_with(|| one.title.cmp(&two.title))
     });
-    all
 }
 
 /// Where a group of actions belongs in a list.
@@ -791,6 +825,31 @@ mod tests {
             // The configuration file's own go anywhere.
             assert!(named(&all, "ask_name").is_some());
         }
+    }
+
+    #[test]
+    fn a_block_to_make_is_a_command_among_the_others() {
+        let creators: Creators = serde_json::from_value(json!({ "creators": [
+            { "name": "com.superlogical.fs", "flavors": [
+                { "flavor": "com.superlogical.fs.browser", "title": "File browser", "ui": ["terminal"] },
+            ] },
+            { "name": "com.example", "plugin": "demo", "flavors": [
+                { "flavor": "com.example.note", "title": "Note", "description": "Keeps a name.", "ui": ["terminal"] },
+            ] },
+        ] }))
+        .unwrap();
+        let all = commands(&resolved(), None, &creators);
+        let note = named(&all, "com.example.note").expect("the plugin's block");
+        assert_eq!(note.title, "New pane: Note");
+        assert_eq!(note.label(), "Pane \u{b7} demo");
+        assert_eq!(note.subtitle(), "Keeps a name.");
+        assert_eq!(note.run, Run::Make("com.example.note".to_owned()));
+        assert_eq!(named(&all, "com.superlogical.fs.browser").unwrap().label(), "Pane");
+        assert_eq!(search(&all, "browser")[0].name, "com.superlogical.fs.browser");
+        // With the rest of its group, not after everything else.
+        let at = |name: &str| all.iter().position(|entry| entry.name == name).unwrap();
+        assert!(at("com.example.note") < at("client.settings"));
+        assert_eq!(all.len(), entries(&resolved(), None).len() + 2);
     }
 
     #[test]

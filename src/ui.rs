@@ -3,6 +3,7 @@
 use crate::backend::{self, Command, Origin, Shared};
 use crate::blockinfo::{BlockInfo, State};
 use crate::actions::{Action, Direction, Scroll};
+use crate::creators::Creators;
 use crate::{components, theme};
 use crate::keymap::{self, Dispatch, Dispatcher, KeyAction, Pressed};
 use crate::matcher;
@@ -369,6 +370,8 @@ pub struct App {
     sent_targets: Option<Vec<palette::Target>>,
     /// The kind of block the commands sent to the matcher were listed for.
     commands_for: Option<String>,
+    /// What the server can make blocks of.
+    creators: Arc<Creators>,
     /// The server speaks a newer API than this client, so it may hide things
     /// from us, such as a kind of `ui`.
     server_newer: bool,
@@ -714,6 +717,7 @@ impl App {
             matcher: matcher::Matcher::default(),
             sent_targets: None,
             commands_for: None,
+            creators: Arc::default(),
             server_newer: false,
             submit_pending: false,
             state: state::State::default(),
@@ -1337,6 +1341,16 @@ impl App {
                 self.keys.set_keymap(keymap);
                 self.sync_commands();
             }
+            Message::Backend(backend::Event::Creators(creators)) => {
+                self.creators = creators;
+                self.sync_commands();
+            }
+            Message::Backend(backend::Event::Refused { what, why }) => {
+                // Cleared first, so that one like it that was dismissed doesn't
+                // keep this one out of the corner.
+                self.notices.clear(&Cause::Refused);
+                self.notices.post(Cause::Refused, notices::refused(&what, &why));
+            }
             Message::Matcher(matcher::Event::Ready { jobs }) => {
                 // A new worker knows nothing: it is given the whole corpus,
                 // and the question the palette is in the middle of asking.
@@ -1613,6 +1627,11 @@ impl App {
                 });
                 Task::none()
             }
+            Run::Make(flavor) => {
+                self.remember_action(&entry.id);
+                self.send(Command::NewBlock(flavor.clone()));
+                Task::none()
+            }
             Run::Focus(place) => {
                 // The focus arriving in a view is what usually records a pane
                 // as used, but a pane that already has it sends no view.
@@ -1708,7 +1727,8 @@ impl App {
     fn sync_commands(&mut self) {
         if self.matcher.is_ready() {
             let focused = self.focused_type().map(str::to_owned);
-            self.matcher.commands(palette::entries(self.keys.keymap(), focused.as_deref()));
+            let keymap = self.keys.keymap();
+            self.matcher.commands(palette::commands(keymap, focused.as_deref(), &self.creators));
             self.commands_for = focused;
         }
     }
@@ -3495,7 +3515,7 @@ impl App {
         row.emphasis = ranges_of(&found.marks(Field::Title));
         row.selected = selected;
         match &entry.run {
-            Run::Here(_) | Run::There(_) => {
+            Run::Here(_) | Run::There(_) | Run::Make(_) => {
                 row.label = entry.label();
                 // The key that runs it, which is the other half of what a
                 // palette is for: it teaches the shortcut while you use the
